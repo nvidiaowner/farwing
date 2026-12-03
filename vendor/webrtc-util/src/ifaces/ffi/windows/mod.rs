@@ -7,7 +7,9 @@ use winapi::shared::winerror::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
 use winapi::shared::ws2def::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKET_ADDRESS};
 use winapi::shared::ws2ipdef::SOCKADDR_IN6;
 use winapi::um::iphlpapi::GetAdaptersAddresses;
-use winapi::um::iptypes::{IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_PREFIX_XP};
+use winapi::um::iptypes::{
+    GAA_FLAG_INCLUDE_GATEWAYS, IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_PREFIX_XP,
+};
 
 use crate::ifaces::{Interface, Kind};
 
@@ -20,7 +22,7 @@ pub fn ifaces() -> io::Result<Vec<Interface>> {
         let status = unsafe {
             GetAdaptersAddresses(
                 AF_UNSPEC as u32,
-                0x1e,
+                0x1e | GAA_FLAG_INCLUDE_GATEWAYS,
                 ptr::null_mut(),
                 adapters,
                 &mut byte_count,
@@ -48,19 +50,20 @@ unsafe fn collect_adapters(mut adapter: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<I
         let name = network_index.to_string();
         network_index += 1;
         let description = wide_string(current.Description);
-        // The adapter index still advances for
-        // ignored adapters; the normal NetworkManager snapshot excludes them.
+        // Keep host-only virtual adapters out, but retain a routed LAN on an
+        // external virtual switch, where the host IP is on the virtual NIC.
         let lower_description = description.to_ascii_lowercase();
-        if [
-            "vmware",
-            "hyper-v",
-            "virtualbox",
-            "vmnet",
-            "parallels",
-            "qemu",
-        ]
-        .iter()
-        .any(|part| lower_description.contains(part))
+        if current.FirstGatewayAddress.is_null()
+            && [
+                "vmware",
+                "hyper-v",
+                "virtualbox",
+                "vmnet",
+                "parallels",
+                "qemu",
+            ]
+            .iter()
+            .any(|part| lower_description.contains(part))
         {
             continue;
         }
