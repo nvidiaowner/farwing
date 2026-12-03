@@ -174,7 +174,7 @@ impl DeviceCenterApp {
             egui::Align2::LEFT_CENTER,
             t().common.signed_out,
             FontId::proportional(theme::BODY),
-            TEXT,
+            text_color(),
         );
         let button = egui::Rect::from_min_max(
             egui::pos2(right - 64.0, bounds.top() + 16.0),

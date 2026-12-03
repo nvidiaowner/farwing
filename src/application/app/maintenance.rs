@@ -270,7 +270,7 @@ impl crate::ui::App for Maintenance {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG)
+                    .fill(theme::bg_color())
                     .inner_margin(theme::DIALOG_MARGIN),
             )
             .show(ui, |ui| {
@@ -285,18 +285,18 @@ impl crate::ui::App for Maintenance {
                 ui.add_space(theme::DIALOG_HEADER_GAP);
                 if !self.uninstall {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(text.current_version).color(theme::MUTED));
+                        ui.label(egui::RichText::new(text.current_version).color(theme::muted_color()));
                         ui.label(
                             self.installed_version
                                 .as_ref()
                                 .map(|v| format!("v{v}"))
                                 .unwrap_or_else(|| t().common.unknown.into()),
                         );
-                        ui.label(egui::RichText::new("→").color(theme::MUTED));
-                        ui.label(egui::RichText::new(text.this_version).color(theme::MUTED));
+                        ui.label(egui::RichText::new("→").color(theme::muted_color()));
+                        ui.label(egui::RichText::new(text.this_version).color(theme::muted_color()));
                         ui.label(
                             egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                .color(theme::ACCENT),
+                                .color(theme::accent_color()),
                         );
                     });
                     ui.add_space(12.);
@@ -318,7 +318,7 @@ impl crate::ui::App for Maintenance {
                             ui.checkbox(&mut self.removal.remove_audio_driver, text.remove_audio_driver);
                             ui.checkbox(&mut self.removal.remove_data, text.remove_data);
                             if self.removal.remove_data {
-                                ui.label(egui::RichText::new(text.remove_data_notice).color(theme::AMBER));
+                                ui.label(egui::RichText::new(text.remove_data_notice).color(theme::amber_color()));
                             }
                         } else if ui.link(text.open_installed).clicked() {
                             self.open_installed(ui.ctx());
@@ -338,7 +338,7 @@ impl crate::ui::App for Maintenance {
                         egui::ScrollArea::vertical()
                             .max_height(body_height)
                             .show(ui, |ui| {
-                                ui.colored_label(theme::RED, error);
+                                ui.colored_label(theme::red_color(), error);
                             });
                     } else if self.pending.is_some() {
                         ui.horizontal(|ui| {

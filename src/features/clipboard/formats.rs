@@ -36,6 +36,18 @@ pub(super) fn file_format(id: u32, name: &str) -> bool {
         .iter()
         .any(|s| s.eq_ignore_ascii_case(name))
 }
+pub(super) fn webp(name: &str) -> bool {
+    name.eq_ignore_ascii_case("WebP") || name.eq_ignore_ascii_case("image/webp")
+}
+pub(super) fn image(id: u32, name: &str) -> bool {
+    matches!(id, 8 | 17) || webp(name) || name.eq_ignore_ascii_case("PNG") || name.eq_ignore_ascii_case("image/png")
+}
+
+pub(super) fn rich_text(name: &str) -> bool {
+    ["HTML Format", "Rich Text Format", "Rich Text Format Without Objects", "text/html", "text/rtf"]
+        .iter().any(|known| name.eq_ignore_ascii_case(known))
+}
+
 pub(super) fn supported(id: u32, name: &str, files: bool) -> bool {
     if name.eq_ignore_ascii_case("Farwing.Clipboard.Remote")
         || name.eq_ignore_ascii_case("DataObject")

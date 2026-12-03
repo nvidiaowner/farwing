@@ -20,8 +20,8 @@ pub(crate) fn viewer_fullscreen_handle(ui: &mut egui::Ui) -> (egui::Response, eg
     ui.painter().rect(
         line,
         theme::CONTROL_RADIUS,
-        if hovered { theme::TEXT } else { theme::MUTED },
-        egui::Stroke::new(1.0, theme::VIEWER_SCRIM),
+        if hovered { theme::text_color() } else { theme::muted_color() },
+        egui::Stroke::new(1.0, theme::viewer_scrim_color()),
         egui::StrokeKind::Outside,
     );
     response.widget_info(|| {
@@ -101,7 +101,7 @@ pub(crate) fn viewer_participants_button(
         let badge =
             egui::Rect::from_min_size(egui::pos2(rect.right() - size.x, rect.top() + 1.0), size);
         ui.painter()
-            .rect_filled(badge, size.y / 2.0, crate::ui::theme::ACCENT);
+            .rect_filled(badge, size.y / 2.0, crate::ui::theme::accent_color());
         ui.painter().galley(
             badge.center() - text.size() / 2.0,
             text,
@@ -123,21 +123,21 @@ fn paint_caption_button(
     } else if matches!(icon, ViewerCaptionIcon::Close) && response.hovered() {
         crate::ui::theme::DANGER_FILL
     } else if selected {
-        crate::ui::theme::SELECTED
+        crate::ui::theme::selected_color()
     } else if response.hovered() {
-        theme::HOVER
+        theme::hover_color()
     } else {
         egui::Color32::TRANSPARENT
     };
     ui.painter().rect_filled(rect, theme::CONTROL_RADIUS, fill);
     let color = if !ui.is_enabled() {
-        theme::DISABLED
+        theme::disabled_color()
     } else if selected {
-        crate::ui::theme::ACCENT
+        crate::ui::theme::accent_color()
     } else if response.hovered() {
-        theme::TEXT
+        theme::text_color()
     } else {
-        crate::ui::theme::MUTED
+        crate::ui::theme::muted_color()
     };
     paint_caption_icon(ui.painter(), rect, icon, color);
 }
@@ -293,7 +293,7 @@ fn paint_caption_icon(
             );
             let front = back.translate(egui::vec2(-2.5, 2.5));
             painter.rect_stroke(back, 0.5, stroke, egui::StrokeKind::Inside);
-            painter.rect_filled(front, 0.0, crate::ui::theme::SIDEBAR);
+            painter.rect_filled(front, 0.0, crate::ui::theme::sidebar_color());
             painter.rect_stroke(front, 0.5, stroke, egui::StrokeKind::Inside);
         }
         ViewerCaptionIcon::Close => {

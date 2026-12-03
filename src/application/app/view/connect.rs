@@ -36,7 +36,7 @@ fn parse_target(text: &str) -> Result<Target, String> {
 }
 
 fn detail(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(RichText::new(text).size(theme::SMALL).color(MUTED)).wrap());
+    ui.add(egui::Label::new(RichText::new(text).size(theme::SMALL).color(muted_color())).wrap());
 }
 
 
@@ -83,7 +83,7 @@ impl DeviceCenterApp {
                         egui::Spinner::new().size(18.0),
                     );
                 } else if enabled {
-                    refresh = assist_components::glyph(ui, Icon::Refresh, t().common.refresh, MUTED)
+                    refresh = assist_components::glyph(ui, Icon::Refresh, t().common.refresh, muted_color())
                         .clicked();
                 } else {
                     ui.allocate_exact_size(
@@ -203,7 +203,7 @@ impl DeviceCenterApp {
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(text.access_code).size(theme::SMALL).color(MUTED));
+                ui.label(RichText::new(text.access_code).size(theme::SMALL).color(muted_color()));
                 let response = ui
                     .add_enabled_ui(!self.direct.ask, |ui| {
                         ui.add_sized(
@@ -455,7 +455,7 @@ impl DeviceCenterApp {
                 .wallpapers
                 .texture(ui.ctx(), &device.device_id, &device.wallpaper_url);
         let chips: Vec<(&str, Color32)> = if on_lan {
-            vec![(t().center.on_lan, GREEN)]
+            vec![(t().center.on_lan, green_color())]
         } else {
             Vec::new()
         };
@@ -589,7 +589,7 @@ impl DeviceCenterApp {
                 let paired = trusted.is_some_and(|d| d.paired) || (admits && trusted.is_some());
                 let own_device = own.iter().any(|d| d.device_id == announce.device_id);
                 if own_device {
-                    chips.push((text.this_account, GREEN));
+                    chips.push((text.this_account, green_color()));
                 } else if let Some(device) = friend {
                     owner_chip = (text.shared_by)(
                         device
@@ -597,11 +597,11 @@ impl DeviceCenterApp {
                             .as_ref()
                             .map_or(text.friend, |o| o.display_name()),
                     );
-                    chips.push((owner_chip.as_str(), AMBER));
+                    chips.push((owner_chip.as_str(), amber_color()));
                 } else if paired {
-                    chips.push((text.paired, GREEN));
+                    chips.push((text.paired, green_color()));
                 } else if admits {
-                    chips.push((text.trusts_this_device, BLUE));
+                    chips.push((text.trusts_this_device, blue_color()));
                 } else {
                     chips.push((
                         if methods(farwing_protocol::direct::method::ASSIST) {
@@ -609,7 +609,7 @@ impl DeviceCenterApp {
                         } else {
                             text.access_code_off
                         },
-                        MUTED,
+                        muted_color(),
                     ));
                 }
                 let accepts_code = methods(farwing_protocol::direct::method::ASSIST);
@@ -627,7 +627,7 @@ impl DeviceCenterApp {
                                 pictures.get(&announce.device_id),
                                 Tile::Platform(announce.platform),
                             ),
-                            status: Some((t().common.online, GREEN)),
+                            status: Some((t().common.online, green_color())),
                             chips: &chips,
                             grants: None,
                             detail: &detail,
@@ -763,7 +763,7 @@ impl DeviceCenterApp {
                                 RichText::new(format!("{} {}", &code[..split], &code[split..]))
                                     .size(theme::DIALOG_TITLE)
                                     .strong()
-                                    .color(BLUE),
+                                    .color(blue_color()),
                             );
                             detail(
                                 ui,
@@ -975,13 +975,13 @@ impl DeviceCenterApp {
                 if row.trusted {
                     let paired = row.device_id.as_ref().is_some_and(|id| trusting.contains(id));
                     chips.push(if paired {
-                        (text.paired, GREEN)
+                        (text.paired, green_color())
                     } else {
-                        (text.trusts_this_device, BLUE)
+                        (text.trusts_this_device, blue_color())
                     });
                 }
                 if row.saved.as_ref().is_some_and(|s| s.is_favorite) {
-                    chips.push((text.favorite, AMBER));
+                    chips.push((text.favorite, amber_color()));
                 }
                 let mut parts = Vec::new();
                 if let Some(id) = &row.device_id {

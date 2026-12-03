@@ -89,6 +89,14 @@ impl ScreenPlayback {
         }
     }
 
+    pub(crate) fn set_idle(&self, idle: bool) {
+        self.control.viewer_idle.send_if_modified(|previous| {
+            if *previous == idle { return false; }
+            *previous = idle;
+            true
+        });
+    }
+
     pub(crate) fn topology(&self) -> crate::features::stream_control::DisplayTopologyStatus {
         self.control.snapshot().topology
     }

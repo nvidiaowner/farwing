@@ -503,6 +503,7 @@ impl ThreadedWindowsApp {
         let resize_aspect = self.current_presentation_size();
         let plugin_video_size = self.current_presentation_size();
         let camera = self.stream_control.shows_camera(self._session.track_index);
+        crate::ui::theme::refresh(&self.egui_context);
         let output = self.egui_context.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
             if fullscreen {
@@ -576,6 +577,18 @@ impl ThreadedWindowsApp {
                 crate::application::viewer::stream_menu::menu_style,
                 egui::vec2(-148.0 - menu_inset, 52.0),
             );
+            // Dismiss on release: the gesture belongs to the menu, not the remote desktop.
+            if (self.stream_control_ui.open || self.plugin_menu_open)
+                && !ctx.any_popup_open()
+                && ctx.input(|i| i.pointer.primary_clicked())
+                && let Some(pos) = ctx.pointer_interact_pos()
+                && picture_area.contains(pos)
+                && ctx.layer_id_at(pos) == Some(ui.layer_id())
+            {
+                self.stream_control_ui.open = false;
+                self.plugin_menu_open = false;
+                ctx.request_repaint();
+            }
             let size = window.inner_size();
             let top = title_bar_height_pixels(window);
             // The picture's rectangle in points, for overlays.

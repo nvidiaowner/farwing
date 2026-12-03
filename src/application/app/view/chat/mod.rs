@@ -327,7 +327,7 @@ impl DeviceCenterApp {
         chat.set_hidden(!ui.ctx().input(|i| i.viewport().focused.unwrap_or(true)));
 
         let full = ui.max_rect();
-        ui.painter().rect_filled(full, 0.0, BG);
+        ui.painter().rect_filled(full, 0.0, bg_color());
         if state.snap.is_none() {
             ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| {
                 ui.centered_and_justified(|ui| {
@@ -358,10 +358,10 @@ impl DeviceCenterApp {
         let main = egui::Rect::from_min_max(egui::pos2(side.right(), full.top()), egui::pos2(full.right() - right_w, full.bottom()));
         let right = egui::Rect::from_min_max(egui::pos2(main.right(), full.top()), full.max);
 
-        ui.painter().rect_filled(rail, 0.0, SIDEBAR);
+        ui.painter().rect_filled(rail, 0.0, sidebar_color());
         ui.painter().rect_filled(side, 0.0, SIDE_BG);
-        ui.painter().vline(rail.right(), rail.y_range(), Stroke::new(1.0, LINE));
-        ui.painter().vline(side.right(), side.y_range(), Stroke::new(1.0, LINE));
+        ui.painter().vline(rail.right(), rail.y_range(), Stroke::new(1.0, line_color()));
+        ui.painter().vline(side.right(), side.y_range(), Stroke::new(1.0, line_color()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(rail).id_salt("chat-rail"), |ui| {
             sidebar::rail(ui, &chat, &state, &mut self.chat_ui);
         });
@@ -373,7 +373,7 @@ impl DeviceCenterApp {
         });
         if right_w > 0.0 {
             ui.painter().rect_filled(right, 0.0, SIDE_BG);
-            ui.painter().vline(right.left(), right.y_range(), Stroke::new(1.0, LINE));
+            ui.painter().vline(right.left(), right.y_range(), Stroke::new(1.0, line_color()));
             ui.scope_builder(egui::UiBuilder::new().max_rect(right).id_salt("chat-right"), |ui| match self.chat_ui.panel {
                 Some(Panel::Search) => panels::search(ui, &chat, &state, &mut self.chat_ui),
                 Some(Panel::Pins) => panels::pins(ui, &chat, &state, &mut self.chat_ui),
@@ -402,12 +402,12 @@ impl DeviceCenterApp {
             if at.elapsed() > std::time::Duration::from_millis(2500) {
                 self.chat_ui.toast = None;
             } else {
-                let galley = ui.painter().layout_no_wrap(text.clone(), egui::FontId::proportional(13.0), TEXT);
+                let galley = ui.painter().layout_no_wrap(text.clone(), egui::FontId::proportional(13.0), text_color());
                 let size = galley.size() + vec2(28.0, 14.0);
                 let rect = egui::Rect::from_center_size(egui::pos2(full.center().x, full.bottom() - 90.0), size);
                 let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("chat-toast")));
-                painter.rect(rect, 8.0, SURFACE, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
-                painter.galley(rect.center() - galley.size() / 2.0, galley, TEXT);
+                painter.rect(rect, 8.0, surface_color(), Stroke::new(1.0, line_color()), egui::StrokeKind::Inside);
+                painter.galley(rect.center() - galley.size() / 2.0, galley, text_color());
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
             }
         }
@@ -428,7 +428,7 @@ impl DeviceCenterApp {
         let (channel, group, dm) = (channel.clone(), group.cloned(), dm.cloned());
         let head = egui::Rect::from_min_size(rect.min, vec2(rect.width(), 48.0));
         let mut body = egui::Rect::from_min_max(egui::pos2(rect.left(), head.bottom()), rect.max);
-        ui.painter().hline(rect.x_range(), head.bottom(), Stroke::new(1.0, LINE));
+        ui.painter().hline(rect.x_range(), head.bottom(), Stroke::new(1.0, line_color()));
         if state.connection != Connection::Ready {
             let banner = egui::Rect::from_min_size(body.min, vec2(body.width(), 26.0));
             ui.painter().rect_filled(banner, 0.0, Color32::from_rgb(74, 58, 28));
@@ -437,7 +437,7 @@ impl DeviceCenterApp {
                 egui::Align2::LEFT_CENTER,
                 if state.connection == Connection::Elsewhere { t().chat.elsewhere } else { t().chat.offline },
                 egui::FontId::proportional(12.5),
-                AMBER,
+                amber_color(),
             );
             body.min.y = banner.bottom();
         }
@@ -485,16 +485,16 @@ impl DeviceCenterApp {
         let here = state.my_voice.as_ref().is_some_and(|m| m.call.as_deref() == Some(call.id.as_str()));
         let (text, color) = if call.state == "ringing" {
             if call.caller.user_id == me {
-                (v.calling.to_owned(), crate::ui::theme::AMBER)
+                (v.calling.to_owned(), crate::ui::theme::amber_color())
             } else {
-                ((v.incoming)(call.caller.display_name()), crate::ui::theme::AMBER)
+                ((v.incoming)(call.caller.display_name()), crate::ui::theme::amber_color())
             }
         } else if here {
             let seconds = call.answered_at.map_or(0, |at| ((chrono::Utc::now().timestamp_millis() - at).max(0) / 1000) as u64);
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-            (format!("{} · {:02}:{:02}", v.in_call, seconds / 60, seconds % 60), crate::ui::theme::GREEN)
+            (format!("{} · {:02}:{:02}", v.in_call, seconds / 60, seconds % 60), crate::ui::theme::green_color())
         } else {
-            (v.in_call_elsewhere.to_owned(), MUTED)
+            (v.in_call_elsewhere.to_owned(), muted_color())
         };
         let (rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
         parts::paint_glyph(ui.painter(), rect, Glyph::Phone, color);
@@ -564,7 +564,7 @@ impl DeviceCenterApp {
                 ui.add_space(8.0);
                 parts::avatar(ui, &chat, &call.caller, 64.0, None);
                 ui.add_space(8.0);
-                ui.label(RichText::new((v.incoming)(call.caller.display_name())).size(16.0).strong().color(TEXT));
+                ui.label(RichText::new((v.incoming)(call.caller.display_name())).size(16.0).strong().color(text_color()));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() - 8.0) / 2.0;
@@ -608,7 +608,7 @@ impl DeviceCenterApp {
                 ui.add_space(8.0);
                 parts::avatar(ui, chat, &request.from, 56.0, None);
                 ui.add_space(8.0);
-                ui.label(RichText::new((v.control_ask)(request.from.display_name())).size(15.0).strong().color(TEXT));
+                ui.label(RichText::new((v.control_ask)(request.from.display_name())).size(15.0).strong().color(text_color()));
                 ui.add_space(8.0);
             });
             ui.horizontal(|ui| {
@@ -657,7 +657,7 @@ impl DeviceCenterApp {
             let status = state.presences.get(&dm.user.user_id).copied();
             parts::avatar(ui, chat, &dm.user, 26.0, status);
             ui.add_space(6.0);
-            ui.label(RichText::new(parts::display_name(&dm.user, "")).strong().color(TEXT));
+            ui.label(RichText::new(parts::display_name(&dm.user, "")).strong().color(text_color()));
             let shared: Vec<DeviceInfo> = self
                 .devices
                 .as_ref()
@@ -686,9 +686,9 @@ impl DeviceCenterApp {
                 ChannelKind::Announcement => Glyph::Megaphone,
                 _ => Glyph::Hash,
             };
-            parts::paint_glyph(ui.painter(), rect, glyph, MUTED);
+            parts::paint_glyph(ui.painter(), rect, glyph, muted_color());
             ui.add_space(4.0);
-            ui.label(RichText::new(&channel.name).strong().color(TEXT));
+            ui.label(RichText::new(&channel.name).strong().color(text_color()));
             if !channel.topic.is_empty() {
                 ui.add_space(8.0);
                 ui.label(parts::muted(&channel.topic));

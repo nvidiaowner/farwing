@@ -51,7 +51,7 @@ fn person_header(
                     ui.label(
                         RichText::new(format!("@{}", user.username))
                             .size(theme::SMALL)
-                            .color(MUTED),
+                            .color(muted_color()),
                     );
                 }
             });
@@ -89,7 +89,7 @@ fn friend_default() -> Vec<String> {
 }
 
 fn detail(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(theme::SMALL).color(MUTED));
+    ui.label(RichText::new(text).size(theme::SMALL).color(muted_color()));
 }
 
 impl DeviceCenterApp {
@@ -125,7 +125,7 @@ impl DeviceCenterApp {
                             egui::Spinner::new().size(18.0),
                         );
                     } else if blocker.is_none() {
-                        refresh = assist_components::glyph(ui, Icon::Refresh, t().common.refresh, MUTED)
+                        refresh = assist_components::glyph(ui, Icon::Refresh, t().common.refresh, muted_color())
                             .clicked();
                     } else {
                         ui.allocate_exact_size(

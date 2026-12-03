@@ -24,7 +24,7 @@ const WIDTH: f32 = 280.0;
 const ROW_HEIGHT: f32 = crate::ui::theme::MENU_HEIGHT;
 const ROW_GAP: f32 = 2.0;
 const SECTION_GAP: f32 = 4.0;
-use crate::ui::theme::{ACCENT, HOVER, LINE, MUTED, TEXT};
+use crate::ui::theme::{accent_color, hover_color, line_color, muted_color, text_color};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Page {
@@ -100,10 +100,10 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, hint: &str) -> egui::Response {
     }
     let (rect, response) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
     if response.hovered() && ui.is_enabled() {
-        ui.painter().rect_filled(rect, 4.0, HOVER);
+        ui.painter().rect_filled(rect, 4.0, hover_color());
     }
     let center = rect.center();
-    let stroke = Stroke::new(1.3, if response.hovered() { TEXT } else { MUTED });
+    let stroke = Stroke::new(1.3, if response.hovered() { text_color() } else { muted_color() });
     let point = |x, y| center + vec2(x, y);
     match icon {
         Icon::Back => {
@@ -121,7 +121,7 @@ fn separator(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().line_segment(
         [rect.left_center(), rect.right_center()],
-        Stroke::new(1.0, LINE),
+        Stroke::new(1.0, line_color()),
     );
 }
 
@@ -179,7 +179,7 @@ fn switch_row(ui: &mut egui::Ui, label: &str, value: &mut bool) -> egui::Respons
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, label)
     });
     if enabled && response.hovered() {
-        ui.painter().rect_filled(row, 4.0, HOVER);
+        ui.painter().rect_filled(row, 4.0, hover_color());
     }
     ui.painter().text(
         row.left_center() + vec2(10.0, 0.0),
@@ -187,9 +187,9 @@ fn switch_row(ui: &mut egui::Ui, label: &str, value: &mut bool) -> egui::Respons
         label,
         FontId::proportional(crate::ui::theme::COMPACT_TEXT),
         if enabled {
-            TEXT
+            text_color()
         } else {
-            crate::ui::theme::DISABLED
+            crate::ui::theme::disabled_color()
         },
     );
     let rect = egui::Rect::from_center_size(row.right_center() - vec2(25.0, 0.0), vec2(34.0, 20.0));
@@ -197,9 +197,9 @@ fn switch_row(ui: &mut egui::Ui, label: &str, value: &mut bool) -> egui::Respons
         rect,
         10.0,
         if *value && enabled {
-            ACCENT
+            accent_color()
         } else {
-            crate::ui::theme::LINE
+            crate::ui::theme::line_color()
         },
     );
     let center = egui::pos2(
@@ -211,7 +211,7 @@ fn switch_row(ui: &mut egui::Ui, label: &str, value: &mut bool) -> egui::Respons
         rect.center().y,
     );
     ui.painter()
-        .circle_filled(center, 7.0, crate::ui::theme::TEXT);
+        .circle_filled(center, 7.0, crate::ui::theme::text_color());
     response
 }
 
@@ -230,7 +230,7 @@ fn speaker_button(ui: &mut egui::Ui, volume: u8, muted: &mut bool) {
         )
     });
     if response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect, 4.0, HOVER);
+        ui.painter().rect_filled(rect, 4.0, hover_color());
     }
     let stage = if *muted || volume == 0 {
         0
@@ -241,7 +241,7 @@ fn speaker_button(ui: &mut egui::Ui, volume: u8, muted: &mut bool) {
     } else {
         3
     };
-    let color = if stage == 0 { MUTED } else { TEXT };
+    let color = if stage == 0 { muted_color() } else { text_color() };
     let stroke = Stroke::new(1.3, color);
     let center = rect.center();
     ui.painter().add(egui::Shape::closed_line(
@@ -399,29 +399,29 @@ fn volume_bar(
         });
         let rect = response.rect;
         // Keep the full row as the hit target, but draw only a slim rail.
-        ui.painter().rect_filled(rect, 0.0, crate::ui::theme::BG);
+        ui.painter().rect_filled(rect, 0.0, crate::ui::theme::bg_color());
         let track = egui::Rect::from_center_size(rect.center(), vec2(rect.width(), 6.0));
         ui.painter()
-            .rect_filled(track, 3.0, crate::ui::theme::SIDEBAR);
+            .rect_filled(track, 3.0, crate::ui::theme::sidebar_color());
         let normal_width = track.width() * 100.0 / (100.0 + gain_span);
         let unity_x = track.left() + normal_width;
         let gain_track = egui::Rect::from_min_max(egui::pos2(unity_x, track.top()), track.max);
         ui.painter().rect_filled(
             gain_track,
             3.0,
-            crate::ui::theme::AMBER.gamma_multiply(0.18),
+            crate::ui::theme::amber_color().gamma_multiply(0.18),
         );
         if *volume > 100 && !*muted {
             let boost_width = gain_track.width() * f32::from(*volume - 100) / gain_range;
             ui.painter().rect_filled(
                 egui::Rect::from_min_size(gain_track.min, vec2(boost_width, gain_track.height())),
                 2.0,
-                crate::ui::theme::AMBER,
+                crate::ui::theme::amber_color(),
             );
         }
         for (level, color) in [
-            (levels[0], crate::ui::theme::MUTED),
-            (levels[1], crate::ui::theme::GREEN),
+            (levels[0], crate::ui::theme::muted_color()),
+            (levels[1], crate::ui::theme::green_color()),
         ] {
             if level > 0.0 {
                 let fill = egui::Rect::from_min_max(
@@ -438,7 +438,7 @@ fn volume_bar(
                 egui::pos2(unity_x, track.top() - 2.0),
                 egui::pos2(unity_x, track.bottom() + 2.0),
             ],
-            Stroke::new(1.0, MUTED),
+            Stroke::new(1.0, muted_color()),
         );
         let handle_x = (rect.left() + rect.width() * position / (100.0 + gain_span))
             .clamp(rect.left() + 2.0, rect.right() - 2.0);
@@ -446,16 +446,16 @@ fn volume_bar(
             egui::Rect::from_center_size(egui::pos2(handle_x, rect.center().y), vec2(2.5, 14.0)),
             1.0,
             if *volume > 100 {
-                crate::ui::theme::AMBER
+                crate::ui::theme::amber_color()
             } else {
-                TEXT
+                text_color()
             },
         );
         if response.hovered() || response.dragged() || response.has_focus() {
             ui.painter().rect_stroke(
                 track,
                 3.0,
-                Stroke::new(1.0, ACCENT),
+                Stroke::new(1.0, accent_color()),
                 egui::StrokeKind::Inside,
             );
         }
@@ -509,13 +509,13 @@ fn bitrate_editor(ui: &mut egui::Ui, value: &mut u32, multi_screen: bool, limit:
         ui.label(
             RichText::new("1")
                 .size(crate::ui::theme::MICRO)
-                .color(MUTED),
+                .color(muted_color()),
         );
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 RichText::new(limit.to_string())
                     .size(crate::ui::theme::MICRO)
-                    .color(MUTED),
+                    .color(muted_color()),
             );
         });
     });
@@ -689,8 +689,8 @@ pub(super) fn show_stream_control_window(
         .default_width(menu_width + 24.0)
         .frame(
             egui::Frame::new()
-                .fill(crate::ui::theme::BG)
-                .stroke(Stroke::new(1.0, LINE))
+                .fill(crate::ui::theme::bg_color())
+                .stroke(Stroke::new(1.0, line_color()))
                 .corner_radius(crate::ui::theme::PANEL_RADIUS)
                 .inner_margin(egui::Margin::symmetric(12, 6)),
         )
@@ -880,7 +880,7 @@ pub(super) fn show_stream_control_window(
                                     let label = ui.label(
                                         RichText::new(t().viewer.frame_rate_limit)
                                             .size(crate::ui::theme::TINY)
-                                            .color(MUTED),
+                                            .color(muted_color()),
                                     );
                                     if let Some(notice) = snapshot.last_notice.as_deref() {
                                         label.on_hover_text(notice);
@@ -891,7 +891,7 @@ pub(super) fn show_stream_control_window(
                                             ui.label(
                                                 RichText::new("FPS")
                                                     .size(crate::ui::theme::MICRO)
-                                                    .color(MUTED),
+                                                    .color(muted_color()),
                                             );
                                         },
                                     );
@@ -936,7 +936,7 @@ pub(super) fn show_stream_control_window(
                                     ui.label(
                                         RichText::new(t().viewer.chroma_subsampling)
                                             .size(crate::ui::theme::TINY)
-                                            .color(MUTED),
+                                            .color(muted_color()),
                                     );
                                     ui.add_space(ROW_GAP);
                                     ui.add_enabled_ui(
@@ -1066,7 +1066,7 @@ pub(super) fn show_stream_control_window(
                                     }
                                 }
                                 if outputs.loaded && outputs.devices.is_empty() && outputs.error.is_none() {
-                                    ui.label(RichText::new(t().viewer.no_output_devices).color(MUTED));
+                                    ui.label(RichText::new(t().viewer.no_output_devices).color(muted_color()));
                                 }
 crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().viewer.audio_device_disconnected, crate::ui::controls::DialogIcon::Warning, (outputs.loaded && selected.as_ref().is_some_and(|id| !outputs.devices.iter().any(|device| &device.id == id))).then_some(t().viewer.selected_device_disconnected));
                             });
@@ -1152,7 +1152,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().v
                                 }
                                 if mic.enabled {
                                     let label=if mic.pending {t().viewer.mic_waiting_remote}else if mic.capturing {t().viewer.mic_sending}else if mic.remote_active {t().viewer.mic_opening}else{t().viewer.mic_waiting_app};
-                                    ui.label(RichText::new(label).color(MUTED));
+                                    ui.label(RichText::new(label).color(muted_color()));
                                     if mic.capturing {
                                         ui.add(egui::ProgressBar::new(mic.level.clamp(0.0,1.0)).text(&mic.device));
                                         ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1266,7 +1266,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", t().viewer.clip
                                         width, height,
                                     ))
                                     .size(crate::ui::theme::TINY)
-                                    .color(MUTED),
+                                    .color(muted_color()),
                                 )
                                 .wrap(),
                             );
@@ -1275,9 +1275,9 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", t().viewer.clip
                     Page::Microphone => {
                         let microphone=handle.microphone();
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(t().controls.audio_quality).size(crate::ui::theme::SMALL).color(MUTED));
+                            ui.label(RichText::new(t().controls.audio_quality).size(crate::ui::theme::SMALL).color(muted_color()));
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new("kbps").size(crate::ui::theme::SMALL).color(MUTED));
+                                ui.label(RichText::new("kbps").size(crate::ui::theme::SMALL).color(muted_color()));
                             });
                         });
                         let mut quality=microphone.quality();
@@ -1285,10 +1285,10 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", t().viewer.clip
                             if let Err(error)=microphone.set_quality(quality) {state.local_error=Some(error.to_string());}
                         }
                         if let Some(bitrate)=microphone.target_bitrate() {
-                            if bitrate<quality.kbps*1000 {ui.label(RichText::new((t().viewer.mic_target_bitrate)(bitrate/1000)).color(MUTED));}
+                            if bitrate<quality.kbps*1000 {ui.label(RichText::new((t().viewer.mic_target_bitrate)(bitrate/1000)).color(muted_color()));}
                         }
                         ui.add_space(crate::ui::theme::MENU_GROUP_GAP);
-                        ui.label(RichText::new(t().viewer.input_devices).size(crate::ui::theme::SMALL).color(MUTED));
+                        ui.label(RichText::new(t().viewer.input_devices).size(crate::ui::theme::SMALL).color(muted_color()));
                         let selected=microphone.selected_input();
                         let inputs=microphone.input_devices();
                         ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -1298,7 +1298,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", t().viewer.clip
                                 if menu_row(ui,t().viewer.follow_system_default,"",Some(selected.is_none()),true,false).clicked() {
                                     microphone.set_input_device(None);
                                 }
-                                if inputs.updated.is_none() {ui.label(RichText::new(t().viewer.reading_microphones).color(MUTED));}
+                                if inputs.updated.is_none() {ui.label(RichText::new(t().viewer.reading_microphones).color(muted_color()));}
                                 for input in &inputs.devices {
                                     if menu_row(ui,&input.name,"",Some(selected.as_ref()==Some(&input.id)),true,false)
                                         .on_hover_text(&input.name).clicked() {
@@ -1306,10 +1306,10 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", t().viewer.clip
                                     }
                                 }
                                 if inputs.updated.is_some() && inputs.devices.is_empty() && inputs.error.is_none() {
-                                    ui.label(RichText::new(t().viewer.no_microphones).color(MUTED));
+                                    ui.label(RichText::new(t().viewer.no_microphones).color(muted_color()));
                                 }
                                 if inputs.error.is_none() && selected.as_ref().is_some_and(|id| inputs.updated.is_some() && !inputs.devices.iter().any(|d|&d.id==id)) {
-                                    ui.label(RichText::new(t().viewer.selected_microphone_disconnected).color(MUTED));
+                                    ui.label(RichText::new(t().viewer.selected_microphone_disconnected).color(muted_color()));
                                 }
                             });
                         crate::ui::controls::observe_notice(ui.ctx(),"microphone-device-query",t().viewer.microphone_devices,crate::ui::controls::DialogIcon::Error,inputs.error.as_deref());
@@ -1369,7 +1369,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", t().viewer.clip
                                 ),
                             ))
                             .size(crate::ui::theme::TINY)
-                            .color(MUTED),
+                            .color(muted_color()),
                         );
                     }
                     Page::Custom => {
@@ -1388,14 +1388,14 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", t().viewer.clip
                                 ui.label(
                                     RichText::new(if state.dirty { t().viewer.not_applied } else { "" })
                                         .size(crate::ui::theme::TINY)
-                                        .color(MUTED),
+                                        .color(muted_color()),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                     if ui
                                         .add_enabled(
                                             can_apply,
                                             egui::Button::new(t().common.apply)
-                                                .fill(if can_apply { ACCENT } else { HOVER })
+                                                .fill(if can_apply { accent_color() } else { hover_color() })
                                                 .stroke(Stroke::NONE)
                                                 .min_size(vec2(76.0, 30.0)),
                                         )

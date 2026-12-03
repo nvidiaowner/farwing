@@ -50,14 +50,14 @@ fn button(ui: &mut Ui, rect: Rect, title: &str, kind: ButtonKind, enabled: bool)
     child.spacing_mut().button_padding = vec2(8., 3.);
     let mut button = egui::Button::new(RichText::new(title).size(theme::SMALL).color(
         if matches!(kind, ButtonKind::Danger) {
-            theme::RED
+            theme::red_color()
         } else {
-            theme::TEXT
+            theme::text_color()
         },
     ))
     .min_size(rect.size());
     if matches!(kind, ButtonKind::Primary) {
-        button = button.fill(theme::ACCENT).stroke(egui::Stroke::NONE);
+        button = button.fill(theme::accent_color()).stroke(egui::Stroke::NONE);
     }
     child.add_enabled(enabled, button).clicked()
 }
@@ -74,7 +74,7 @@ fn header(ui: &mut Ui, card: &Card) -> bool {
             "{}s",
             (card.expires_at - chrono::Utc::now().timestamp()).max(0)
         );
-        let galley = text(ui, &seconds, theme::SMALL, theme::MUTED, 48., 1);
+        let galley = text(ui, &seconds, theme::SMALL, theme::muted_color(), 48., 1);
         let r = Rect::from_min_size(
             pos2(
                 end - galley.size().x,
@@ -95,7 +95,7 @@ fn header(ui: &mut Ui, card: &Card) -> bool {
         Some(at) => format!("{} · {}", card.title, at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S")),
         None => card.title.clone(),
     };
-    let galley = text(ui, &title, theme::SMALL, theme::MUTED, end - left, 1);
+    let galley = text(ui, &title, theme::SMALL, theme::muted_color(), end - left, 1);
     label(
         ui,
         Rect::from_min_size(
@@ -131,7 +131,7 @@ pub(crate) fn host_notice(ui: &mut Ui, card: &Card) -> Option<Verb> {
     ui.push_id(&card.ticket, |ui| {
         let mut action = None;
         egui::Frame::new()
-            .fill(theme::BG)
+            .fill(theme::bg_color())
             .inner_margin(theme::NOTIFICATION_PADDING)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing =
@@ -139,7 +139,7 @@ pub(crate) fn host_notice(ui: &mut Ui, card: &Card) -> Option<Verb> {
                 if header(ui, card) {
                     action = Some(Verb::Dismiss);
                 }
-                line(ui, &card.body, theme::BODY, theme::TEXT, 2);
+                line(ui, &card.body, theme::BODY, theme::text_color(), 2);
                 let mut detail = card.detail.clone();
                 if let Some(progress) = card.transfer.as_ref().and_then(|t| t.progress) {
                     let fraction = f32::from(progress.min(1000)) / 1000.;
@@ -147,7 +147,7 @@ pub(crate) fn host_notice(ui: &mut Ui, card: &Card) -> Option<Verb> {
                         vec2(ui.available_width(), theme::NOTIFICATION_PROGRESS_HEIGHT),
                         Sense::hover(),
                     );
-                    ui.painter().rect_filled(rect, 2., theme::LINE);
+                    ui.painter().rect_filled(rect, 2., theme::line_color());
                     if fraction > 0. {
                         ui.painter().rect_filled(
                             Rect::from_min_size(
@@ -155,12 +155,12 @@ pub(crate) fn host_notice(ui: &mut Ui, card: &Card) -> Option<Verb> {
                                 vec2(rect.width() * fraction, rect.height()),
                             ),
                             2.,
-                            theme::ACCENT,
+                            theme::accent_color(),
                         );
                     }
                     detail = format!("{} · {:.0}%", detail, fraction * 100.);
                 }
-                line(ui, &detail, theme::SMALL, theme::MUTED, 2);
+                line(ui, &detail, theme::SMALL, theme::muted_color(), 2);
                 if let Some(clicked) = actions(ui, card) {
                     action = Some(clicked);
                 }

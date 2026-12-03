@@ -274,6 +274,7 @@ impl DesktopWindow {
             winit::dpi::LogicalSize::new(size.x, size.y).to_physical(self.window.scale_factor())
         });
         crate::ui::video_textures::sync(&mut self.presenter);
+        crate::ui::theme::refresh(&self.context);
         let output = self.context.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
             super::chrome::resize_regions(ui, &self.window, |response, direction| {

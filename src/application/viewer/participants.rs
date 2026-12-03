@@ -171,7 +171,7 @@ pub(super) fn paint_turn_hint(ctx: &egui::Context, control: &StreamControlHandle
     let galley = painter.layout(
         (t().viewer.participant_in_control)(display_name(&holder.nickname)),
         FontId::proportional(theme::SMALL),
-        theme::TEXT,
+        theme::text_color(),
         (picture.width() - 64.0).max(1.0),
     );
     let size = galley.size() + vec2(38.0, 12.0);
@@ -179,13 +179,13 @@ pub(super) fn paint_turn_hint(ctx: &egui::Context, control: &StreamControlHandle
         pos2(picture.center().x - size.x / 2.0, picture.top() + 12.0),
         size,
     );
-    painter.rect_filled(rect, theme::PANEL_RADIUS, theme::VIEWER_SCRIM);
+    painter.rect_filled(rect, theme::PANEL_RADIUS, theme::viewer_scrim_color());
     painter.circle_filled(
         pos2(rect.left() + 15.0, rect.center().y),
         4.0,
         participant_color(holder.color),
     );
-    painter.galley(rect.min + vec2(26.0, 6.0), galley, theme::TEXT);
+    painter.galley(rect.min + vec2(26.0, 6.0), galley, theme::text_color());
 }
 
 /// Toolbar hint for the participants button.
@@ -218,7 +218,7 @@ pub(super) fn menu(response: &egui::Response, members: &[Member], forwarded: Opt
                 egui::Align2::LEFT_CENTER,
                 (t().viewer.participants_header)(members.len()),
                 FontId::proportional(theme::SMALL),
-                theme::MUTED,
+                theme::muted_color(),
             );
             if let Some(e2ee) = forwarded {
                 let (line, _) = ui.allocate_exact_size(
@@ -235,7 +235,7 @@ pub(super) fn menu(response: &egui::Response, members: &[Member], forwarded: Opt
                         viewer.participants_forwarded_compatible
                     },
                     FontId::proportional(theme::SMALL),
-                    theme::MUTED,
+                    theme::muted_color(),
                 );
             }
             for member in members {
@@ -251,9 +251,9 @@ fn participant_row(ui: &mut egui::Ui, member: &Member) {
     );
     let painter = ui.painter();
     if member.controlling {
-        painter.rect_filled(rect, theme::CONTROL_RADIUS, theme::SURFACE);
+        painter.rect_filled(rect, theme::CONTROL_RADIUS, theme::surface_color());
     } else if response.hovered() {
-        painter.rect_filled(rect, theme::CONTROL_RADIUS, theme::HOVER);
+        painter.rect_filled(rect, theme::CONTROL_RADIUS, theme::hover_color());
     }
     let y = rect.center().y;
     painter.circle_filled(
@@ -263,11 +263,11 @@ fn participant_row(ui: &mut egui::Ui, member: &Member) {
     );
 
     let (status, status_color) = if member.controlling {
-        (t().viewer.status_in_control, theme::GREEN)
+        (t().viewer.status_in_control, theme::green_color())
     } else if member.control {
-        (t().viewer.status_can_control, theme::MUTED)
+        (t().viewer.status_can_control, theme::muted_color())
     } else {
-        (t().viewer.status_view_only, theme::MUTED)
+        (t().viewer.status_view_only, theme::muted_color())
     };
     let status = painter.layout_no_wrap(
         status.into(),
@@ -278,14 +278,14 @@ fn participant_row(ui: &mut egui::Ui, member: &Member) {
     painter.galley(pos2(right, y - status.size().y / 2.0), status, status_color);
     if member.controlling {
         right -= 20.0;
-        paint_keyboard(painter, pos2(right + 7.0, y), theme::GREEN);
+        paint_keyboard(painter, pos2(right + 7.0, y), theme::green_color());
     }
 
     let badge = relation_label(&member.relation).map(|label| {
         painter.layout_no_wrap(
             label.into(),
             FontId::proportional(theme::TINY),
-            theme::MUTED,
+            theme::muted_color(),
         )
     });
     let badge_width = badge.as_ref().map_or(0.0, |g| g.size().x + 10.0 + 6.0);
@@ -294,13 +294,13 @@ fn participant_row(ui: &mut egui::Ui, member: &Member) {
     job.append(
         display_name(&member.nickname),
         0.0,
-        egui::TextFormat::simple(FontId::proportional(theme::COMPACT_TEXT), theme::TEXT),
+        egui::TextFormat::simple(FontId::proportional(theme::COMPACT_TEXT), theme::text_color()),
     );
     if member.you {
         job.append(
             t().viewer.participant_you,
             4.0,
-            egui::TextFormat::simple(FontId::proportional(theme::COMPACT_TEXT), theme::MUTED),
+            egui::TextFormat::simple(FontId::proportional(theme::COMPACT_TEXT), theme::muted_color()),
         );
     }
     job.wrap.max_width = (right - 10.0 - badge_width - name_left).max(0.0);
@@ -308,7 +308,7 @@ fn participant_row(ui: &mut egui::Ui, member: &Member) {
     job.wrap.break_anywhere = true;
     let name = painter.layout_job(job);
     let name_right = name_left + name.size().x;
-    painter.galley(pos2(name_left, y - name.size().y / 2.0), name, theme::TEXT);
+    painter.galley(pos2(name_left, y - name.size().y / 2.0), name, theme::text_color());
     if let Some(badge) = badge {
         let pill = Rect::from_min_size(
             pos2(name_right + 6.0, y - badge.size().y / 2.0 - 1.0),
@@ -318,10 +318,10 @@ fn participant_row(ui: &mut egui::Ui, member: &Member) {
             pill,
             theme::CONTROL_RADIUS,
             Color32::TRANSPARENT,
-            Stroke::new(1.0, theme::LINE),
+            Stroke::new(1.0, theme::line_color()),
             egui::StrokeKind::Inside,
         );
-        painter.galley(pill.min + vec2(5.0, 1.0), badge, theme::MUTED);
+        painter.galley(pill.min + vec2(5.0, 1.0), badge, theme::muted_color());
     }
     response.widget_info(|| {
         egui::WidgetInfo::labeled(

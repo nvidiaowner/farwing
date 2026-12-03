@@ -76,7 +76,7 @@ impl DeviceCenterApp {
         let nav = egui::Rect::from_min_size(full.min, vec2(200.0, full.height()));
         let content = egui::Rect::from_min_max(egui::pos2(nav.right() + 29.0, full.top()), full.max);
         ui.painter()
-            .vline(nav.right() + 14.0, full.y_range(), Stroke::new(1.0, LINE));
+            .vline(nav.right() + 14.0, full.y_range(), Stroke::new(1.0, line_color()));
         let current = self.center_ui.settings_tab;
         let mut chosen = None;
         ui.scope_builder(
@@ -89,7 +89,7 @@ impl DeviceCenterApp {
                 ui.add_space(14.0);
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for (group, tabs) in SettingsTab::groups() {
-                    ui.label(RichText::new(group).small().color(MUTED));
+                    ui.label(RichText::new(group).small().color(muted_color()));
                     for tab in tabs {
                         if nav_item(ui, tab.icon(), tab.label(), None, false, current == *tab) {
                             chosen = Some(*tab);
@@ -308,7 +308,7 @@ impl DeviceCenterApp {
                             ui.painter().circle_stroke(
                                 rect.center(),
                                 10.0,
-                                egui::Stroke::new(2.0, crate::ui::theme::TEXT),
+                                egui::Stroke::new(2.0, crate::ui::theme::text_color()),
                             );
                         }
                         response.clicked()
@@ -600,6 +600,17 @@ impl DeviceCenterApp {
             Choice::ZhCn => Language::ZhCn.name(),
             Choice::En => Language::En.name(),
         };
+        let before = theme::light_mode();
+        let mut light = before;
+        form_row(ui, t().settings.light_mode, "", |ui| {
+            crate::ui::controls::switch(ui, &mut light);
+        });
+        if light != before {
+            if let Err(error) = theme::set_light_mode(light) {
+                self.status = StatusMessage::error(error.to_string());
+            }
+            ui.ctx().request_repaint();
+        }
         // The saved choice, read from disk once rather than every frame.
         let id = egui::Id::new("settings-language-choice");
         let current = ui

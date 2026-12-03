@@ -7,7 +7,7 @@ use crate::features::chat::ChatService;
 use crate::features::chat::state::{Answer, ChatState, ordered};
 use crate::i18n::t;
 use crate::ui::controls::{DialogIcon, dialog_frame, dialog_header};
-use crate::ui::theme::{HOVER, MUTED, SELECTED, TEXT};
+use crate::ui::theme::{hover_color, muted_color, selected_color, text_color};
 use egui::{RichText, Sense, vec2};
 use farwing_protocol::chat::{Channel, ChannelKind, GroupState, Id, Notify, Role, perm};
 use reqwest::Method;
@@ -97,16 +97,16 @@ enum Mark {
 fn list_item(ui: &mut egui::Ui, selected: bool, text: &str, mark: Mark, indent: f32) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
     if selected {
-        ui.painter().rect_filled(rect, 5.0, SELECTED);
+        ui.painter().rect_filled(rect, 5.0, selected_color());
     } else if response.hovered() {
-        ui.painter().rect_filled(rect, 5.0, HOVER);
+        ui.painter().rect_filled(rect, 5.0, hover_color());
     }
     let left = rect.left_center() + vec2(indent, 0.0);
     match mark {
         Mark::Color(c) => {
             ui.painter().circle_filled(left + vec2(10.0, 0.0), 5.0, c);
         }
-        Mark::Glyph(g) => parts::paint_glyph(ui.painter(), egui::Rect::from_center_size(left + vec2(10.0, 0.0), vec2(16.0, 16.0)), g, MUTED),
+        Mark::Glyph(g) => parts::paint_glyph(ui.painter(), egui::Rect::from_center_size(left + vec2(10.0, 0.0), vec2(16.0, 16.0)), g, muted_color()),
         Mark::Nothing => {}
     }
     ui.painter().text(
@@ -114,7 +114,7 @@ fn list_item(ui: &mut egui::Ui, selected: bool, text: &str, mark: Mark, indent: 
         egui::Align2::LEFT_CENTER,
         text,
         egui::FontId::proportional(13.5),
-        if selected { TEXT } else { MUTED },
+        if selected { text_color() } else { muted_color() },
     );
     response.clicked()
 }
@@ -302,13 +302,13 @@ fn overview(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &
                 chat.ask("transfer", Method::POST, format!("/api/v2/chat/groups/{id}/transfer"), Some(json!({"user": u})));
             }
         });
-        if ui.add(egui::Button::new(RichText::new(c.dissolve).color(crate::ui::theme::RED))).clicked() {
+        if ui.add(egui::Button::new(RichText::new(c.dissolve).color(crate::ui::theme::red_color()))).clicked() {
             chat_ui.dialog = Some(Dialog::Confirm {
                 title: (c.dissolve_question)(&g.group.name),
                 action: Confirmed::Dissolve(id),
             });
         }
-    } else if ui.add(egui::Button::new(RichText::new(c.leave).color(crate::ui::theme::RED))).clicked() {
+    } else if ui.add(egui::Button::new(RichText::new(c.leave).color(crate::ui::theme::red_color()))).clicked() {
         chat_ui.dialog = Some(Dialog::Confirm {
             title: (c.leave_question)(&g.group.name),
             action: Confirmed::Leave(id),
@@ -357,7 +357,7 @@ fn roles(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut ChatUi, g: &GroupS
             let others: Vec<Id> = sorted.iter().filter(|r| r.id != id).map(|r| r.id).collect();
             for r in &sorted {
                 let label = if r.id == id { c.everyone.to_owned() } else { r.name.clone() };
-                let color = if r.color != 0 { parts::rgb(r.color) } else { crate::ui::theme::DISABLED };
+                let color = if r.color != 0 { parts::rgb(r.color) } else { crate::ui::theme::disabled_color() };
                 ui.horizontal(|ui| {
                     if list_item(ui, s.role == Some(r.id), &label, Mark::Color(color), 0.0) {
                         s.role = Some(r.id);
@@ -390,9 +390,9 @@ fn roles(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut ChatUi, g: &GroupS
                 ui.horizontal(|ui| {
                     for col in COLORS {
                         let (r, response) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
-                        ui.painter().circle_filled(r.center(), 10.0, if col == 0 { crate::ui::theme::SURFACE } else { parts::rgb(col) });
+                        ui.painter().circle_filled(r.center(), 10.0, if col == 0 { crate::ui::theme::surface_color() } else { parts::rgb(col) });
                         if draft.color == col {
-                            ui.painter().circle_stroke(r.center(), 11.0, egui::Stroke::new(2.0, TEXT));
+                            ui.painter().circle_stroke(r.center(), 11.0, egui::Stroke::new(2.0, text_color()));
                         }
                         if response.clicked() {
                             draft.color = col;
@@ -419,7 +419,7 @@ fn roles(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut ChatUi, g: &GroupS
                         })),
                     );
                 }
-                if !everyone && ui.button(RichText::new(c.delete_role).color(crate::ui::theme::RED)).clicked() {
+                if !everyone && ui.button(RichText::new(c.delete_role).color(crate::ui::theme::red_color())).clicked() {
                     confirm = Some((draft.id, draft.name.clone()));
                 }
             });
@@ -571,7 +571,7 @@ fn channels(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &
                         })),
                     );
                 }
-                if ui.button(RichText::new(c.delete_channel).color(crate::ui::theme::RED)).clicked() {
+                if ui.button(RichText::new(c.delete_channel).color(crate::ui::theme::red_color())).clicked() {
                     confirm = Some((draft.id, draft.name.clone()));
                 }
             });
@@ -691,7 +691,7 @@ fn members(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &m
                     if g.group.owner_id == uid {
                         name = format!("{name} · {}", c.owner);
                     }
-                    ui.label(RichText::new(name).color(TEXT));
+                    ui.label(RichText::new(name).color(text_color()));
                     let roles: Vec<String> = g.roles.iter().filter(|r| m.roles.contains(&r.id)).map(|r| r.name.clone()).collect();
                     if !roles.is_empty() {
                         ui.label(parts::muted(roles.join(" · ")));
@@ -768,7 +768,7 @@ fn members(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &m
                     }
                 });
                 ui.horizontal(|ui| {
-                    if ui.button(RichText::new(c.ban).color(crate::ui::theme::RED)).clicked() {
+                    if ui.button(RichText::new(c.ban).color(crate::ui::theme::red_color())).clicked() {
                         chat.fire(Method::PUT, format!("/api/v2/chat/groups/{id}/bans/{uid}"), Some(json!({"reason": reason, "delete_hours": hours})));
                         done = true;
                     }
@@ -814,7 +814,7 @@ fn invites(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, g: &GroupSt
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(format!("{base}/chat/invite/{code}")).monospace().color(if revoked { MUTED } else { TEXT }));
+                    ui.label(RichText::new(format!("{base}/chat/invite/{code}")).monospace().color(if revoked { muted_color() } else { text_color() }));
                     let uses = i["uses"].as_u64().unwrap_or(0);
                     let max = i["max_uses"].as_u64().map_or(c.unlimited.to_owned(), |m| m.to_string());
                     let expires = i["expires_at"].as_i64().map_or(c.never.to_owned(), date);
@@ -849,7 +849,7 @@ fn bans(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, g: &GroupState
     for b in list {
         let uid = b["user"]["user_id"].as_str().unwrap_or_default().to_owned();
         ui.horizontal(|ui| {
-            ui.label(RichText::new(user_name(&b["user"])).color(TEXT));
+            ui.label(RichText::new(user_name(&b["user"])).color(text_color()));
             let reason = b["reason"].as_str().unwrap_or_default();
             ui.label(parts::muted(format!("{} · {}{}", user_name(&b["by"]), date(b["at"].as_i64().unwrap_or(0)), if reason.is_empty() { String::new() } else { format!(" · {reason}") })));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -874,7 +874,7 @@ fn requests(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, g: &GroupS
     for r in list {
         let uid = r["user"]["user_id"].as_str().unwrap_or_default().to_owned();
         ui.horizontal(|ui| {
-            ui.label(RichText::new(user_name(&r["user"])).color(TEXT));
+            ui.label(RichText::new(user_name(&r["user"])).color(text_color()));
             ui.label(parts::muted(date(r["at"].as_i64().unwrap_or(0))));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 for (answer, label) in [("reject", c.reject), ("approve", c.approve)] {
@@ -898,7 +898,7 @@ fn audit(ui: &mut egui::Ui, state: &ChatState) {
         let text = (t().chat.audit_action)(action);
         ui.horizontal(|ui| {
             ui.label(parts::muted(date(e["at"].as_i64().unwrap_or(0))));
-            ui.label(RichText::new(user_name(&e["actor"])).strong().color(TEXT));
+            ui.label(RichText::new(user_name(&e["actor"])).strong().color(text_color()));
             ui.label(if text.is_empty() { action } else { text });
             if let Some(name) = e["details"]["name"].as_str() {
                 ui.label(parts::muted(name));

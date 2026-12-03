@@ -36,7 +36,7 @@ pub(super) fn system_icon(p: &egui::Painter, rect: egui::Rect, platform: farwing
                         r.min + vec2(r.width() * x, r.height() * 0.3),
                         r.min + vec2(r.width() * x, r.height() * 0.43),
                     ],
-                    Stroke::new(1.4, BG),
+                    Stroke::new(1.4, bg_color()),
                 );
             }
             p.add(egui::Shape::line(
@@ -45,7 +45,7 @@ pub(super) fn system_icon(p: &egui::Painter, rect: egui::Rect, platform: farwing
                     r.min + vec2(r.width() * 0.5, r.height() * 0.75),
                     r.min + vec2(r.width() * 0.76, r.height() * 0.66),
                 ],
-                Stroke::new(1.4, BG),
+                Stroke::new(1.4, bg_color()),
             ));
         }
         Platform::Android => {
@@ -68,7 +68,7 @@ pub(super) fn system_icon(p: &egui::Painter, rect: egui::Rect, platform: farwing
                 p.circle_filled(
                     r.min + vec2(r.width() * x, r.height() * 0.48),
                     r.width() * 0.045,
-                    BG,
+                    bg_color(),
                 );
                 p.line_segment(
                     [
@@ -86,7 +86,7 @@ pub(super) fn system_icon(p: &egui::Painter, rect: egui::Rect, platform: farwing
                 egui::Align2::CENTER_CENTER,
                 "iOS",
                 FontId::proportional(r.width() * 0.35),
-                BG,
+                bg_color(),
             );
         }
         Platform::Web => {
@@ -109,7 +109,7 @@ pub(super) fn system_icon(p: &egui::Painter, rect: egui::Rect, platform: farwing
                 stroke,
             ));
         }
-        _ => paint_icon(p, r, Icon::Monitor, MUTED),
+        _ => paint_icon(p, r, Icon::Monitor, muted_color()),
     }
 }
 

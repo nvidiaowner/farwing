@@ -156,7 +156,7 @@ impl DeviceCenterApp {
         diagnostics_row(ui, text.last_sent, &stamp(wol.last_sent_at));
         diagnostics_row(ui, text.packets_sent, &wol.packets_sent.to_string());
         if let Some(error) = wol.error.as_ref().or(state.wol_error.as_ref()) {
-            ui.colored_label(theme::AMBER, error);
+            ui.colored_label(theme::amber_color(), error);
         }
     }
 
@@ -222,7 +222,7 @@ impl DeviceCenterApp {
             }
         });
         if let Some(error) = &state.publication_error {
-            ui.colored_label(theme::RED, error);
+            ui.colored_label(theme::red_color(), error);
         }
         ui.add_space(theme::DIAGNOSTICS_GAP);
         let snapshot = reporting::snapshot();
@@ -289,7 +289,7 @@ impl DeviceCenterApp {
                 },
             );
             for error in hardware.errors {
-                ui.colored_label(theme::AMBER, error);
+                ui.colored_label(theme::amber_color(), error);
             }
         }
         ui.separator();
@@ -422,7 +422,7 @@ impl DeviceCenterApp {
                 text.column_max_size,
             ],
             &rows,
-            |_, _| TEXT,
+            |_, _| text_color(),
         );
     }
 
@@ -524,14 +524,14 @@ impl DeviceCenterApp {
             |row, column| {
                 use crate::media::decoder::diagnostics::Status;
                 if column == 0 {
-                    return TEXT;
+                    return text_color();
                 }
                 match backend.rows[row].cells[column - 1].status {
-                    Status::Passed => theme::GREEN,
-                    Status::Failed => theme::RED,
-                    Status::Busy => theme::AMBER,
-                    Status::Pending => theme::ACCENT,
-                    Status::Unsupported | Status::Unchecked => theme::MUTED,
+                    Status::Passed => theme::green_color(),
+                    Status::Failed => theme::red_color(),
+                    Status::Busy => theme::amber_color(),
+                    Status::Pending => theme::accent_color(),
+                    Status::Unsupported | Status::Unchecked => theme::muted_color(),
                 }
             },
         );
@@ -596,7 +596,7 @@ impl DeviceCenterApp {
                 diagnostics_row(ui, text.transfer_status, error);
             }
             if let Some(error) = &host.clipboard.error {
-                ui.colored_label(theme::RED, error);
+                ui.colored_label(theme::red_color(), error);
             }
             if let Some(error) = &host.input_error {
                 diagnostics_row(ui, text.input_status, error);

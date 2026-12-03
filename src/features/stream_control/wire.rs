@@ -622,6 +622,9 @@ pub(crate) mod stream_reason {
 /// What the controller receives, decodes and shows of the active video.
 #[derive(Clone, PartialEq, prost::Message)]
 pub(crate) struct ReceiverStats {
+    /// No desktop viewing window is in the foreground; keep sparse previews.
+    #[prost(bool, tag = "6")]
+    pub(crate) viewer_idle: bool,
     #[prost(float, tag = "1")]
     pub(crate) receive_fps: f32,
     #[prost(float, tag = "2")]
@@ -822,6 +825,7 @@ mod receiver_stats_tests {
     #[test]
     fn receiver_stats_push_round_trips() {
         let frame = push(SessionBody::ReceiverStats(ReceiverStats {
+            viewer_idle: false,
             receive_fps: 144.0,
             decode_fps: 143.5,
             render_fps: 143.0,

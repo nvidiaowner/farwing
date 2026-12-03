@@ -2,30 +2,66 @@
 //! Layout is page-specific; palette, typography and control density live here.
 use egui::{Color32, FontId, Stroke};
 
-pub const BG: Color32 = Color32::from_rgb(22, 26, 33);
-pub const SIDEBAR: Color32 = Color32::from_rgb(16, 20, 26);
-pub const SURFACE: Color32 = Color32::from_rgb(31, 37, 47);
-pub const LINE: Color32 = Color32::from_rgb(45, 53, 66);
-pub const TEXT: Color32 = Color32::from_rgb(231, 235, 242);
-pub const MUTED: Color32 = Color32::from_rgb(156, 167, 184);
-pub const ACCENT: Color32 = Color32::from_rgb(75, 136, 235);
-pub const GREEN: Color32 = Color32::from_rgb(102, 207, 156);
-pub const AMBER: Color32 = Color32::from_rgb(238, 190, 111);
-pub const RED: Color32 = Color32::from_rgb(241, 125, 132);
+pub fn bg_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(245, 247, 250) } else { Color32::from_rgb(22, 26, 33) }
+}
+pub fn sidebar_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(233, 237, 243) } else { Color32::from_rgb(16, 20, 26) }
+}
+pub fn surface_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(255, 255, 255) } else { Color32::from_rgb(31, 37, 47) }
+}
+pub fn line_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(196, 205, 218) } else { Color32::from_rgb(45, 53, 66) }
+}
+pub fn text_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(26, 35, 49) } else { Color32::from_rgb(231, 235, 242) }
+}
+pub fn muted_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(78, 91, 111) } else { Color32::from_rgb(156, 167, 184) }
+}
+pub fn accent_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(35, 96, 183) } else { Color32::from_rgb(75, 136, 235) }
+}
+pub fn green_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(20, 111, 75) } else { Color32::from_rgb(102, 207, 156) }
+}
+pub fn amber_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(140, 86, 10) } else { Color32::from_rgb(238, 190, 111) }
+}
+pub fn red_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(172, 52, 65) } else { Color32::from_rgb(241, 125, 132) }
+}
 pub const DANGER_FILL: Color32 = Color32::from_rgb(161, 56, 67);
 pub const CONTROLLED_TITLE_BG: Color32 = Color32::from_rgb(85, 34, 43);
 pub const CONTROLLED_TITLE_LINE: Color32 = Color32::from_rgb(140, 59, 72);
 pub const CONTROLLED_TITLE_TEXT: Color32 = Color32::from_rgb(255, 235, 238);
 pub const CONTROLLED_TITLE_BRAND_MAX: f32 = 210.0;
 pub const CONTROLLED_TITLE_GAP: f32 = 12.0;
-pub const HOVER: Color32 = Color32::from_rgb(44, 54, 69);
-pub const WINDOW_BORDER: Color32 = Color32::from_rgb(78, 101, 139);
-pub const BORDER_FOCUS: Color32 = Color32::from_rgb(81, 107, 142);
-pub const SELECTED: Color32 = Color32::from_rgb(33, 51, 77);
-pub const SELECTION: Color32 = Color32::from_rgb(40, 70, 112);
-pub const ACTIVE: Color32 = Color32::from_rgb(36, 60, 92);
-pub const DISABLED: Color32 = Color32::from_gray(90);
-pub const VIEWER_SCRIM: Color32 = Color32::from_rgba_premultiplied(8, 10, 14, 232);
+pub fn hover_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(222, 231, 245) } else { Color32::from_rgb(44, 54, 69) }
+}
+pub fn window_border_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(140, 155, 177) } else { Color32::from_rgb(78, 101, 139) }
+}
+pub fn border_focus_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(82, 121, 180) } else { Color32::from_rgb(81, 107, 142) }
+}
+pub fn selected_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(212, 226, 248) } else { Color32::from_rgb(33, 51, 77) }
+}
+pub fn selection_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(191, 216, 250) } else { Color32::from_rgb(40, 70, 112) }
+}
+pub fn active_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(196, 218, 246) } else { Color32::from_rgb(36, 60, 92) }
+}
+pub fn disabled_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(130, 136, 145) } else { Color32::from_gray(90) }
+}
+pub fn viewer_scrim_color() -> Color32 {
+    if light_mode() { Color32::from_rgb(244, 247, 251) } else { Color32::from_rgba_premultiplied(8, 10, 14, 232) }
+}
 pub const CONNECTION_WALLPAPER_DIM: u8 = 166;
 pub const CONNECTION_WALLPAPER_DETAIL_DIM: u8 = 212;
 
@@ -171,24 +207,51 @@ pub fn typography(style: &mut egui::Style, height: f32) {
         .insert(egui::TextStyle::Heading, FontId::proportional(TITLE));
 }
 
+static LIGHT: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+
+fn preference() -> &'static std::sync::atomic::AtomicBool {
+    LIGHT.get_or_init(|| std::sync::atomic::AtomicBool::new(
+        crate::product::local_data_dir().is_ok_and(|p| p.join("light-theme").is_file())
+    ))
+}
+
+pub fn light_mode() -> bool {
+    preference().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_light_mode(light: bool) -> anyhow::Result<()> {
+    let dir = crate::product::local_data_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("light-theme");
+    if light { std::fs::write(file, b"")?; }
+    else if file.exists() { std::fs::remove_file(file)?; }
+    preference().store(light, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+pub fn refresh(ctx: &egui::Context) {
+    if (ctx.theme() == egui::Theme::Light) != light_mode() { configure(ctx); }
+}
+
 pub fn configure(ctx: &egui::Context) {
-    ctx.set_theme(egui::ThemePreference::Dark);
-    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
-    style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = BG;
-    style.visuals.window_fill = BG;
-    style.visuals.extreme_bg_color = SIDEBAR;
-    style.visuals.override_text_color = Some(TEXT);
-    style.visuals.weak_text_color = Some(MUTED);
-    style.visuals.error_fg_color = RED;
-    style.visuals.warn_fg_color = AMBER;
-    style.visuals.selection.bg_fill = SELECTION;
-    style.visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+    let theme = if light_mode() { egui::Theme::Light } else { egui::Theme::Dark };
+    ctx.set_theme(theme);
+    let mut style = (*ctx.style_of(theme)).clone();
+    style.visuals = if light_mode() { egui::Visuals::light() } else { egui::Visuals::dark() };
+    style.visuals.panel_fill = bg_color();
+    style.visuals.window_fill = bg_color();
+    style.visuals.extreme_bg_color = sidebar_color();
+    style.visuals.override_text_color = Some(text_color());
+    style.visuals.weak_text_color = Some(muted_color());
+    style.visuals.error_fg_color = red_color();
+    style.visuals.warn_fg_color = amber_color();
+    style.visuals.selection.bg_fill = selection_color();
+    style.visuals.selection.stroke = Stroke::new(1.0, accent_color());
     style.visuals.window_corner_radius = PANEL_RADIUS.into();
     super::controls::configure(&mut style, CONTROL_HEIGHT);
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.interaction.selectable_labels = false;
-    ctx.set_style_of(egui::Theme::Dark, style);
+    ctx.set_style_of(theme, style);
 }
 
 /// Graph colors communicate different node/port meanings within the same theme.

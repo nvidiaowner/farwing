@@ -7,7 +7,7 @@ use crate::features::chat::state::{Answer, ChatState};
 use crate::features::chat::{ChatService, ImageKey};
 use crate::i18n::t;
 use crate::ui::controls::{DialogAction, DialogIcon, dialog_actions, dialog_frame, dialog_header};
-use crate::ui::theme::TEXT;
+use crate::ui::theme::text_color;
 use egui::{RichText, vec2};
 use farwing_protocol::chat::{GroupPreview, Id, Prefs, Status};
 use reqwest::Method;
@@ -43,7 +43,7 @@ fn preview_card(ui: &mut egui::Ui, chat: &ChatService, g: &GroupPreview, note: O
         ui.horizontal(|ui| {
             parts::group_icon(ui, chat, g.id, &g.name, &g.icon, 44.0, false);
             ui.vertical(|ui| {
-                ui.label(RichText::new(&g.name).strong().color(TEXT));
+                ui.label(RichText::new(&g.name).strong().color(text_color()));
                 let mut line = (t().chat.member_count)(g.member_count);
                 if g.join_approval {
                     line = format!("{line} · {}", t().chat.needs_approval);
@@ -53,7 +53,7 @@ fn preview_card(ui: &mut egui::Ui, chat: &ChatService, g: &GroupPreview, note: O
                     ui.add(egui::Label::new(parts::muted(&g.description)).truncate());
                 }
                 if let Some(n) = note {
-                    ui.label(RichText::new(n).size(12.0).color(crate::ui::theme::AMBER));
+                    ui.label(RichText::new(n).size(12.0).color(crate::ui::theme::amber_color()));
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -220,7 +220,7 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
                     let server = chat.server_base();
                     let link = format!("{server}/chat/invite/{code}");
                     ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(RichText::new(&link).monospace().color(TEXT)).truncate());
+                        ui.add(egui::Label::new(RichText::new(&link).monospace().color(text_color())).truncate());
                         if ui.button(t().chat.copy_link).clicked() {
                             ui.ctx().copy_text(link.clone());
                             copied = true;
@@ -443,7 +443,7 @@ fn dialog(ctx: &egui::Context, chat: &ChatService, state: &ChatState, chat_ui: &
                 if dialog_header(ui, c.link_title, DialogIcon::Warning, true) {
                     keep = false;
                 }
-                ui.add(egui::Label::new(RichText::new(href.as_str()).monospace().color(TEXT)).wrap());
+                ui.add(egui::Label::new(RichText::new(href.as_str()).monospace().color(text_color())).wrap());
                 ui.checkbox(trust, c.link_trust);
                 let (open, cancel) = dialog_actions(ui, Some(DialogAction::new(t().chat.open)), Some(t().common.cancel));
                 if open {
@@ -561,7 +561,7 @@ pub(super) fn image_viewer(ctx: &egui::Context, chat: &ChatService, chat_ui: &mu
             }
             let bar = egui::Rect::from_min_size(rect.min, vec2(rect.width(), 44.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(14.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-                ui.label(RichText::new(&a.name).color(TEXT));
+                ui.label(RichText::new(&a.name).color(text_color()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if parts::glyph_button(ui, parts::Glyph::Cross, t().common.close, false).clicked() {
                         close = true;
@@ -618,12 +618,12 @@ fn voice_settings(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut ChatUi) {
             // The microphone's level, in voice or not.
             let level = chat.input_meter();
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 3.0, crate::ui::theme::SURFACE);
+            ui.painter().rect_filled(rect, 3.0, crate::ui::theme::surface_color());
             let db = if level > 0.0 { 20.0 * level.log10() } else { -90.0 };
             let fill = ((db + 70.0) / 70.0).clamp(0.0, 1.0);
             let bar = egui::Rect::from_min_size(rect.min, vec2(rect.width() * fill, rect.height()));
             let open = s.mode == Mode::Activity && s.threshold_db.is_none_or(|t| db > t);
-            ui.painter().rect_filled(bar, 3.0, if open && db > -60.0 { crate::ui::theme::GREEN } else { crate::ui::theme::MUTED });
+            ui.painter().rect_filled(bar, 3.0, if open && db > -60.0 { crate::ui::theme::green_color() } else { crate::ui::theme::muted_color() });
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             {
                 use crate::features::chat::MicTest;
@@ -751,7 +751,7 @@ fn voice_settings(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut ChatUi) {
                 }
             });
             ui.add_space(6.0);
-            ui.label(RichText::new(v.sounds).strong().color(TEXT));
+            ui.label(RichText::new(v.sounds).strong().color(text_color()));
             ui.horizontal(|ui| {
                 ui.label(parts::muted(v.sound_volume));
                 let mut volume = u32::from(s.sound_volume);

@@ -123,14 +123,14 @@ impl crate::ui::App for Window {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG)
+                    .fill(theme::bg_color())
                     .inner_margin(theme::FILES_MARGIN),
             )
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.;
                 ui.horizontal(|ui| {
                     let (icon, _) = ui.allocate_exact_size(vec2(26., 30.), egui::Sense::hover());
-                    files::paint_icon(ui.painter(), icon, Icon::Computer, theme::MUTED);
+                    files::paint_icon(ui.painter(), icon, Icon::Computer, theme::muted_color());
                     ui.label(RichText::new(&self.alias).strong());
                     ui.add_space(8.);
                     ui.label(
@@ -143,9 +143,9 @@ impl crate::ui::App for Window {
                         })
                         .size(theme::SMALL)
                         .color(if s.connected {
-                            theme::GREEN
+                            theme::green_color()
                         } else {
-                            theme::MUTED
+                            theme::muted_color()
                         }),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

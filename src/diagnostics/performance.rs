@@ -11,6 +11,7 @@ pub(crate) mod health;
 pub struct PerformanceSnapshot {
     pub(crate) health: health::Assessment,
     pub connection: String,
+    pub session_traffic_bytes: u64,
     /// The server's egress budget while relayed (kbit/s; 0: none).
     pub server_budget_kbps: u64,
     pub decoder: String,
@@ -230,6 +231,7 @@ struct PerformanceInner {
     presentation_queue_frames: AtomicU64,
     presentation_queue_peak_frames: AtomicU64,
     connection: RwLock<String>,
+    session_traffic_bytes: AtomicU64,
     server_budget_kbps: AtomicU64,
     decoder: RwLock<String>,
     video_codec: RwLock<String>,
@@ -662,6 +664,7 @@ impl PerformanceMonitor {
                 dropped_present_frames: AtomicU64::new(0),
                 presentation_queue_frames: AtomicU64::new(0),
                 presentation_queue_peak_frames: AtomicU64::new(0),
+                session_traffic_bytes: AtomicU64::new(0),
                 connection: RwLock::new(crate::i18n::t().session.perf_connecting.to_owned()),
                 server_budget_kbps: AtomicU64::new(0),
                 decoder: RwLock::new(crate::i18n::t().session.perf_waiting_video.to_owned()),
@@ -1156,6 +1159,10 @@ impl PerformanceMonitor {
             .store(u64::from(low_latency), Ordering::Relaxed);
     }
 
+    pub(crate) fn add_transport_bytes(&self, bytes: u64) {
+        self.inner.session_traffic_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
     pub(crate) fn set_connection(&self, connection: impl Into<String>) {
         *write_lock(&self.inner.connection) = connection.into();
     }
@@ -1497,6 +1504,7 @@ impl PerformanceMonitor {
         let mut snapshot = PerformanceSnapshot {
             health: health::Assessment::default(),
             connection: read_lock(&common.connection).clone(),
+            session_traffic_bytes: common.session_traffic_bytes.load(Ordering::Relaxed),
             server_budget_kbps: common.server_budget_kbps.load(Ordering::Relaxed),
             decoder: read_lock(&self.inner.decoder).clone(),
             video_codec: read_lock(&self.inner.video_codec).clone(),

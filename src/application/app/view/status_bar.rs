@@ -33,10 +33,10 @@ impl ServerState {
 
     fn color(self) -> Color32 {
         match self {
-            Self::NotSet | Self::SignedOut => MUTED,
-            Self::Connecting => BLUE,
-            Self::Online => GREEN,
-            Self::Unreachable => AMBER,
+            Self::NotSet | Self::SignedOut => muted_color(),
+            Self::Connecting => blue_color(),
+            Self::Online => green_color(),
+            Self::Unreachable => amber_color(),
         }
     }
 }
@@ -60,8 +60,8 @@ impl DeviceCenterApp {
             .exact_size(HEIGHT)
             .frame(
                 egui::Frame::new()
-                    .fill(SIDEBAR)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .fill(sidebar_color())
+                    .stroke(Stroke::new(1.0, line_color()))
                     .inner_margin(egui::Margin::symmetric(16, 0)),
             )
             .show(ui, |ui| {
@@ -80,10 +80,10 @@ impl DeviceCenterApp {
                             ui.label(
                                 RichText::new(t().center.being_controlled)
                                     .size(theme::TINY)
-                                    .color(GREEN),
+                                    .color(green_color()),
                             );
                             let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 3.0, GREEN);
+                            ui.painter().circle_filled(dot.center(), 3.0, green_color());
                         }
                     });
                 });
@@ -95,21 +95,21 @@ impl DeviceCenterApp {
         let state = self.server_state();
         let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
         ui.painter().circle_filled(dot.center(), 3.0, state.color());
-        ui.label(RichText::new(state.label()).size(theme::TINY).color(TEXT));
+        ui.label(RichText::new(state.label()).size(theme::TINY).color(text_color()));
         if matches!(state, ServerState::Connecting | ServerState::Online | ServerState::Unreachable)
             && !self.server_name.trim().is_empty()
         {
             ui.label(
                 RichText::new(self.server_name.trim())
                     .size(theme::TINY)
-                    .color(TEXT),
+                    .color(text_color()),
             );
         }
         if let Some(origin) = self.saved_server() {
             ui.label(
                 RichText::new(origin.trim_start_matches("https://"))
                     .size(theme::TINY)
-                    .color(MUTED),
+                    .color(muted_color()),
             );
         }
         let action = match state {
@@ -124,7 +124,7 @@ impl DeviceCenterApp {
                         None => t().center.reconnecting.to_owned(),
                     })
                     .size(theme::TINY)
-                    .color(MUTED),
+                    .color(muted_color()),
                 );
                 next.map(|_| t().center.reconnect_now)
             }
@@ -144,7 +144,7 @@ impl DeviceCenterApp {
 /// A small text action in the bar.
 fn link(ui: &mut egui::Ui, text: &str) -> bool {
     ui.add(
-        egui::Label::new(RichText::new(text).size(theme::TINY).color(BLUE))
+        egui::Label::new(RichText::new(text).size(theme::TINY).color(blue_color()))
             .sense(Sense::click()),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)

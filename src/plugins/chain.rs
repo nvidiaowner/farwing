@@ -319,8 +319,8 @@ impl Controller {
             .anchor(egui::Align2::RIGHT_TOP, anchor_offset)
             .frame(
                 egui::Frame::new()
-                    .fill(crate::ui::theme::BG)
-                    .stroke(egui::Stroke::new(1.0, crate::ui::theme::LINE))
+                    .fill(crate::ui::theme::bg_color())
+                    .stroke(egui::Stroke::new(1.0, crate::ui::theme::line_color()))
                     .corner_radius(crate::ui::theme::PANEL_RADIUS)
                     .inner_margin(12),
             )
@@ -389,7 +389,7 @@ impl Controller {
                 }
             }
         } else {
-            ui.label(egui::RichText::new(t().features.plugin_no_graphs).color(crate::ui::theme::MUTED));
+            ui.label(egui::RichText::new(t().features.plugin_no_graphs).color(crate::ui::theme::muted_color()));
         }
         if let Some(active) = &mut self.active {
             ui.weak((t().features.plugin_running_graph)(

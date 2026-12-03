@@ -122,7 +122,7 @@ pub(crate) fn paint_logo(
         egui::pos2(left, top),
         egui::vec2(mark_height * Art::Mark.aspect(), mark_height),
     );
-    paint(painter, mark, Art::Mark, crate::ui::theme::ACCENT);
+    paint(painter, mark, Art::Mark, crate::ui::theme::accent_color());
     let height = mark_height * WORDMARK_HEIGHT;
     let word = egui::Rect::from_min_size(
         egui::pos2(

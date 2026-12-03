@@ -280,7 +280,7 @@ impl Manager {
                     egui::Align2::LEFT_CENTER,
                     label,
                     egui::FontId::proportional(crate::ui::theme::SMALL),
-                    crate::ui::theme::MUTED,
+                    crate::ui::theme::muted_color(),
                 );
             }
             if visible.is_empty() {
@@ -301,15 +301,15 @@ impl Manager {
                         egui::Sense::hover(),
                     );
                     if expanded || response.hovered() {
-                        ui.painter().rect_filled(row, 5.0, crate::ui::theme::HOVER);
+                        ui.painter().rect_filled(row, 5.0, crate::ui::theme::hover_color());
                     }
                     let icon = egui::Rect::from_center_size(
                         egui::pos2(row.left() + 28.0, row.center().y),
                         egui::vec2(32.0, 32.0),
                     );
                     ui.painter()
-                        .rect_filled(icon, 6.0, crate::ui::theme::SELECTED);
-                    super::paint_plugin_icon(ui.painter(), icon, crate::ui::theme::ACCENT);
+                        .rect_filled(icon, 6.0, crate::ui::theme::selected_color());
+                    super::paint_plugin_icon(ui.painter(), icon, crate::ui::theme::accent_color());
                     let title = entry.manifest.as_ref().map_or_else(
                         || {
                             entry
@@ -350,7 +350,7 @@ impl Manager {
                                     egui::Label::new(
                                         egui::RichText::new(&subtitle)
                                             .size(crate::ui::theme::TINY)
-                                            .color(crate::ui::theme::MUTED),
+                                            .color(crate::ui::theme::muted_color()),
                                     )
                                     .truncate(),
                                 )
@@ -372,7 +372,7 @@ impl Manager {
                                 entry.manifest.as_ref().map_or("—", |m| m.version.as_str());
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(version).color(crate::ui::theme::MUTED),
+                                    egui::RichText::new(version).color(crate::ui::theme::muted_color()),
                                 )
                                 .truncate(),
                             )
@@ -381,9 +381,9 @@ impl Manager {
                     }
                     cell(ui, row, columns[3], columns[4] - columns[3] - 4.0, |ui| {
                         let color = if entry.error.is_some() || !entry.node_errors.is_empty() {
-                            crate::ui::theme::AMBER
+                            crate::ui::theme::amber_color()
                         } else {
-                            crate::ui::theme::GREEN
+                            crate::ui::theme::green_color()
                         };
                         let (dot, _) =
                             ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
@@ -452,7 +452,7 @@ impl Manager {
                                 top: 8,
                                 bottom: 14,
                             })
-                            .fill(crate::ui::theme::BG)
+                            .fill(crate::ui::theme::bg_color())
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 crate::ui::controls::observe_notice(
@@ -520,7 +520,7 @@ impl Manager {
                     ui.painter().hline(
                         row.left() + 12.0..=row.right() - 12.0,
                         ui.cursor().top(),
-                        egui::Stroke::new(1.0, crate::ui::theme::LINE),
+                        egui::Stroke::new(1.0, crate::ui::theme::line_color()),
                     );
                 });
             }
@@ -597,7 +597,7 @@ impl Manager {
         crate::ui::controls::page_scroll("module-config").show(ui, |ui| {
             let width = (ui.available_width() - 32.0).max(0.0);
             egui::Frame::new()
-                .fill(crate::ui::theme::SURFACE)
+                .fill(crate::ui::theme::surface_color())
                 .corner_radius(crate::ui::theme::PANEL_RADIUS)
                 .inner_margin(16)
                 .show(ui, |ui| {

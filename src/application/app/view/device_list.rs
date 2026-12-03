@@ -86,12 +86,12 @@ const HEADING: f32 = 28.0;
 /// One device. `actions` adds buttons from right to left (the main one
 /// first). Returns whether the row itself (not a button) was clicked.
 pub(super) fn row(ui: &mut egui::Ui, row: &Row, actions: impl FnOnce(&mut egui::Ui)) -> bool {
-    paint_row(ui, row, SURFACE, actions)
+    paint_row(ui, row, surface_color(), actions)
 }
 
 /// [`row`] inside a card.
 pub(super) fn inset_row(ui: &mut egui::Ui, row: &Row, actions: impl FnOnce(&mut egui::Ui)) -> bool {
-    paint_row(ui, row, BG, actions)
+    paint_row(ui, row, bg_color(), actions)
 }
 
 fn paint_row(
@@ -104,9 +104,9 @@ fn paint_row(
         ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click());
     if ui.is_rect_visible(rect) {
         let fill = if row.selected {
-            theme::SELECTED
+            theme::selected_color()
         } else if response.hovered() {
-            theme::HOVER
+            theme::hover_color()
         } else {
             background
         };
@@ -114,7 +114,7 @@ fn paint_row(
         ui.painter().rect_stroke(
             rect,
             8.0,
-            Stroke::new(1.0, if row.selected { theme::BORDER_FOCUS } else { LINE }),
+            Stroke::new(1.0, if row.selected { theme::border_focus_color() } else { line_color() }),
             egui::StrokeKind::Inside,
         );
         let tile = egui::Rect::from_min_size(
@@ -156,7 +156,7 @@ fn paint_row(
             }
         });
         text.add(
-            egui::Label::new(RichText::new(row.detail).size(theme::SMALL).color(MUTED)).truncate(),
+            egui::Label::new(RichText::new(row.detail).size(theme::SMALL).color(muted_color())).truncate(),
         );
     }
     response.clicked()
@@ -181,7 +181,7 @@ pub(super) fn heading(
             ui.set_min_height(HEADING);
             ui.label(RichText::new(title).strong());
             if let Some(count) = count {
-                ui.label(RichText::new(count.to_string()).size(theme::SMALL).color(MUTED));
+                ui.label(RichText::new(count.to_string()).size(theme::SMALL).color(muted_color()));
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), actions);
         },
@@ -194,18 +194,18 @@ fn paint_tile(ui: &mut egui::Ui, rect: egui::Rect, tile: &Tile) {
             device_visuals::wallpaper(ui, rect, *texture, *platform);
             let badge =
                 egui::Rect::from_min_size(rect.right_bottom() - vec2(25.0, 25.0), vec2(22.0, 22.0));
-            ui.painter().rect_filled(badge, 5.0, BG);
+            ui.painter().rect_filled(badge, 5.0, bg_color());
             device_visuals::system_icon(ui.painter(), badge.shrink(3.0), *platform);
         }
         Tile::Platform(platform) => {
-            ui.painter().rect_filled(rect, 6.0, BG);
+            ui.painter().rect_filled(rect, 6.0, bg_color());
             let icon = egui::Rect::from_center_size(rect.center(), vec2(28.0, 28.0));
             device_visuals::system_icon(ui.painter(), icon, *platform);
         }
         Tile::Generic => {
-            ui.painter().rect_filled(rect, 6.0, BG);
+            ui.painter().rect_filled(rect, 6.0, bg_color());
             let icon = egui::Rect::from_center_size(rect.center(), vec2(28.0, 28.0));
-            paint_icon(ui.painter(), icon, Icon::Monitor, MUTED);
+            paint_icon(ui.painter(), icon, Icon::Monitor, muted_color());
         }
     }
 }
@@ -326,7 +326,7 @@ pub(super) fn empty(ui: &mut egui::Ui, title: &str) {
         ui.set_width(ui.available_width());
         ui.add_space(10.0);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new(title).color(MUTED));
+            ui.label(RichText::new(title).color(muted_color()));
         });
         ui.add_space(10.0);
     });

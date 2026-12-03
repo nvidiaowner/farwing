@@ -60,6 +60,10 @@ impl LossRecovery {
                 .peer_supports(crate::protocol::peer::feature::VIDEO_RECOVERY)
     }
 
+    pub(super) fn preview_idle(&self) -> bool {
+        *self.control.viewer_idle.borrow()
+    }
+
     fn feedback(&self, snapshot: &Snapshot, recover: bool, request: u32) -> VideoFeedback {
         VideoFeedback {
             ssrc: self.ssrc,
@@ -83,6 +87,7 @@ impl LossRecovery {
         playout: Duration,
         now: Instant,
     ) -> bool {
+        if self.preview_idle() { return true; }
         if self.keyframes_only || !self.enabled() {
             return false;
         }
@@ -124,6 +129,7 @@ impl LossRecovery {
         playout: Duration,
         now: Instant,
     ) -> bool {
+        if self.preview_idle() { self.deadline = None; return false; }
         if !self.deadline.is_some_and(|deadline| now >= deadline) {
             return false;
         }

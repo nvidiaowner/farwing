@@ -15,7 +15,7 @@ const GROUPS: [(&str, &[&str]); 5] = [
 ];
 
 fn small(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(RichText::new(text).size(theme::SMALL).color(MUTED)).wrap());
+    ui.add(egui::Label::new(RichText::new(text).size(theme::SMALL).color(muted_color())).wrap());
 }
 
 fn notice_card(ui: &mut egui::Ui, n: &Notice) {

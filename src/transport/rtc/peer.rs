@@ -334,6 +334,7 @@ impl NativePeer {
     /// `session` (`docs/protocol/deployment-design.md` §5.4).
     pub(crate) fn start_forwarding(&self, api: crate::account::api::ServerApi, session: String) {
         let context = super::forward::HostSide {
+            performance: self.performance.clone(),
             workers: Arc::downgrade(&self.data_channels.workers),
             stop: self.data_channels.workers.shutdown.child_token(),
             ice_servers: std_mutex_lock(&self.ice_servers).clone(),

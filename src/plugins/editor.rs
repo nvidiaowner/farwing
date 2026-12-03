@@ -84,7 +84,7 @@ fn node_accent(type_id: &str, ty: Option<&NodeType>) -> Color32 {
                 crate::ui::theme::graph::OVERLAY
             }
             Some(sdk::NodeImplementation::DetectionControl) => crate::ui::theme::graph::INPUT,
-            None => crate::ui::theme::MUTED,
+            None => crate::ui::theme::muted_color(),
         },
     }
 }
@@ -150,8 +150,8 @@ impl Editor {
         let mut load = None;
         let mut create = false;
         egui::Frame::new()
-            .fill(crate::ui::theme::BG)
-            .stroke(Stroke::new(1.0, crate::ui::theme::LINE))
+            .fill(crate::ui::theme::bg_color())
+            .stroke(Stroke::new(1.0, crate::ui::theme::line_color()))
             .corner_radius(crate::ui::theme::PANEL_RADIUS)
             .inner_margin(10)
             .show(ui, |ui| {
@@ -560,13 +560,13 @@ impl Editor {
                                             )
                                             .sense(Sense::click_and_drag())
                                             .fill(
-                                                crate::ui::theme::SURFACE
+                                                crate::ui::theme::surface_color()
                                                     .lerp_to_gamma(accent, 0.10),
                                             )
                                             .stroke(
                                                 Stroke::new(
                                                     1.0,
-                                                    crate::ui::theme::LINE
+                                                    crate::ui::theme::line_color()
                                                         .lerp_to_gamma(accent, 0.30),
                                                 ),
                                             ),
@@ -695,18 +695,18 @@ impl Editor {
             let size = node_size(&payload.node, catalog, &[]) * transform.scaling;
             let rect = Rect::from_min_size(transform * position, size);
             let painter = painter.with_clip_rect(canvas);
-            painter.rect_filled(rect, 5.0, crate::ui::theme::SURFACE.gamma_multiply(0.82));
+            painter.rect_filled(rect, 5.0, crate::ui::theme::surface_color().gamma_multiply(0.82));
             painter.rect_stroke(
                 rect,
                 5.0,
-                Stroke::new(1.5, if valid { accent } else { crate::ui::theme::RED }),
+                Stroke::new(1.5, if valid { accent } else { crate::ui::theme::red_color() }),
                 egui::StrokeKind::Inside,
             );
             let header = Rect::from_min_size(rect.min, Vec2::new(size.x, 30.0 * transform.scaling));
             painter.rect_filled(
                 header,
                 4.0,
-                crate::ui::theme::SURFACE.lerp_to_gamma(accent, 0.42),
+                crate::ui::theme::surface_color().lerp_to_gamma(accent, 0.42),
             );
             painter.text(
                 header.left_center() + Vec2::new(9.0 * transform.scaling, 0.0),
@@ -726,7 +726,7 @@ impl Editor {
                 pointer + Vec2::splat(14.0),
                 galley.size() + Vec2::new(20.0, 12.0),
             );
-            painter.rect_filled(badge, 5.0, crate::ui::theme::SURFACE);
+            painter.rect_filled(badge, 5.0, crate::ui::theme::surface_color());
             painter.galley(badge.min + Vec2::new(10.0, 6.0), galley, accent);
         }
     }
@@ -771,7 +771,7 @@ impl Editor {
             }
         }
         let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(rect, 4.0, crate::ui::theme::SIDEBAR);
+        painter.rect_filled(rect, 4.0, crate::ui::theme::sidebar_color());
         let pointer = ui.input(|i| i.pointer.hover_pos());
         if pointer.is_some_and(|p| rect.contains(p))
             && !ui.ctx().egui_wants_keyboard_input()
@@ -833,7 +833,7 @@ impl Editor {
             painter.vline(
                 x,
                 rect.y_range(),
-                Stroke::new(0.5, crate::ui::theme::LINE.gamma_multiply(0.55)),
+                Stroke::new(0.5, crate::ui::theme::line_color().gamma_multiply(0.55)),
             );
             x += gap;
         }
@@ -842,7 +842,7 @@ impl Editor {
             painter.hline(
                 rect.x_range(),
                 y,
-                Stroke::new(0.5, crate::ui::theme::LINE.gamma_multiply(0.55)),
+                Stroke::new(0.5, crate::ui::theme::line_color().gamma_multiply(0.55)),
             );
             y += gap;
         }
@@ -962,9 +962,9 @@ impl Editor {
             let accent = if node.enabled {
                 accent
             } else {
-                accent.lerp_to_gamma(crate::ui::theme::DISABLED, 0.85)
+                accent.lerp_to_gamma(crate::ui::theme::disabled_color(), 0.85)
             };
-            let base = crate::ui::theme::SURFACE;
+            let base = crate::ui::theme::surface_color();
             let body = ui.interact(
                 r.intersect(rect),
                 ui.id().with((&node.id, "body")),
@@ -980,7 +980,7 @@ impl Editor {
                 if node.enabled {
                     base.lerp_to_gamma(accent, 0.06)
                 } else {
-                    crate::ui::theme::BG
+                    crate::ui::theme::bg_color()
                 },
             );
             painter.rect_stroke(
@@ -993,9 +993,9 @@ impl Editor {
                         1.0
                     },
                     if !known {
-                        crate::ui::theme::RED
+                        crate::ui::theme::red_color()
                     } else if self.selected.contains(&node.id) {
-                        crate::ui::theme::TEXT
+                        crate::ui::theme::text_color()
                     } else {
                         base.lerp_to_gamma(accent, 0.35)
                     },
@@ -1021,7 +1021,7 @@ impl Editor {
                 if node.enabled {
                     Color32::WHITE
                 } else {
-                    crate::ui::theme::MUTED
+                    crate::ui::theme::muted_color()
                 },
             );
             let nr = ui.interact(
@@ -1083,12 +1083,12 @@ impl Editor {
             let galley = painter.layout(
                 description.into(),
                 egui::FontId::proportional(crate::ui::theme::TINY),
-                crate::ui::theme::MUTED,
+                crate::ui::theme::muted_color(),
                 description_rect.width(),
             );
             painter
                 .with_clip_rect(description_rect.intersect(rect))
-                .galley(description_rect.min, galley, crate::ui::theme::MUTED);
+                .galley(description_rect.min, galley, crate::ui::theme::muted_color());
             ui.interact(
                 description_rect.intersect(rect),
                 ui.id().with((&node.id, "description")),
@@ -1102,7 +1102,7 @@ impl Editor {
                     painter.hline(
                         r.left() + 12.0..=r.right() - 12.0,
                         top - 4.0,
-                        Stroke::new(1.0, crate::ui::theme::LINE),
+                        Stroke::new(1.0, crate::ui::theme::line_color()),
                     );
                     let mut fields = ui.new_child(
                         egui::UiBuilder::new()
@@ -1244,7 +1244,7 @@ impl Editor {
                         },
                         &port.name,
                         egui::FontId::proportional(crate::ui::theme::SMALL),
-                        crate::ui::theme::TEXT,
+                        crate::ui::theme::text_color(),
                     );
                 }
             }
@@ -1468,7 +1468,7 @@ impl Editor {
             painter.rect_stroke(
                 selection,
                 0.0,
-                Stroke::new(1.0, crate::ui::theme::ACCENT),
+                Stroke::new(1.0, crate::ui::theme::accent_color()),
                 egui::StrokeKind::Inside,
             );
             if ui.input(|i| i.pointer.any_released()) {

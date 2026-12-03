@@ -74,7 +74,7 @@ pub(super) fn page_header(
             ui.set_max_width(width);
             ui.label(RichText::new(title).size(theme::TITLE).strong());
             if !subtitle.is_empty() {
-                ui.add(egui::Label::new(RichText::new(subtitle).color(MUTED)).wrap());
+                ui.add(egui::Label::new(RichText::new(subtitle).color(muted_color())).wrap());
             }
         });
         ui.with_layout(egui::Layout::right_to_left(Align::Center), actions);
@@ -93,7 +93,7 @@ pub(super) fn section_heading(
     ui.horizontal(|ui| {
         ui.label(RichText::new(title).size(theme::SECTION).strong());
         if let Some(count) = count {
-            ui.label(RichText::new(count.to_string()).color(MUTED));
+            ui.label(RichText::new(count.to_string()).color(muted_color()));
         }
         ui.with_layout(egui::Layout::right_to_left(Align::Center), actions);
     });
@@ -147,8 +147,8 @@ pub(super) enum Tone {
 /// A one-line message across the page.
 pub(super) fn banner(ui: &mut egui::Ui, text: &str, tone: Tone) {
     let color = match tone {
-        Tone::Success => GREEN,
-        Tone::Warning => AMBER,
+        Tone::Success => green_color(),
+        Tone::Warning => amber_color(),
     };
     egui::Frame::new()
         .fill(color.gamma_multiply(0.1))
@@ -165,7 +165,7 @@ pub(super) fn banner(ui: &mut egui::Ui, text: &str, tone: Tone) {
 /// A framed toggle among a few choices.
 pub(super) fn choice(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(label).color(if selected { TEXT } else { MUTED }))
+        egui::Button::new(RichText::new(label).color(if selected { text_color() } else { muted_color() }))
             .selected(selected)
             .min_size(vec2(0.0, 28.0)),
     )
@@ -179,7 +179,7 @@ pub(super) fn tabs<T: Copy + PartialEq>(
 ) -> bool {
     let mut changed = false;
     egui::Frame::new()
-        .fill(SIDEBAR)
+        .fill(sidebar_color())
         .corner_radius(theme::PANEL_RADIUS)
         .inner_margin(3)
         .show(ui, |ui| {
@@ -188,10 +188,10 @@ pub(super) fn tabs<T: Copy + PartialEq>(
                 for (option, label) in options {
                     let selected = *value == *option;
                     let button = egui::Button::new(
-                        RichText::new(*label).color(if selected { TEXT } else { MUTED }),
+                        RichText::new(*label).color(if selected { text_color() } else { muted_color() }),
                     )
                     .fill(if selected {
-                        theme::SELECTED
+                        theme::selected_color()
                     } else {
                         Color32::TRANSPARENT
                     })
@@ -292,7 +292,7 @@ pub(super) fn caps_editor(ui: &mut egui::Ui, id: impl egui::AsIdSalt, list: &mut
             ui.label(
                 RichText::new((t().center.view_required)(&cap_label(caps::VIEW)))
                     .size(theme::SMALL)
-                    .color(AMBER),
+                    .color(amber_color()),
             );
         }
     });
@@ -308,7 +308,7 @@ fn group_label_width(ui: &egui::Ui) -> f32 {
         .chain((0..GROUPS.len()).map(group_title))
         .map(|text| {
             ui.painter()
-                .layout_no_wrap(text.into(), FontId::proportional(theme::SMALL), MUTED)
+                .layout_no_wrap(text.into(), FontId::proportional(theme::SMALL), muted_color())
                 .size()
                 .x
                 + 8.0
@@ -323,7 +323,7 @@ fn group_label(ui: &mut egui::Ui, text: &str, width: f32) {
         egui::Align2::LEFT_CENTER,
         text,
         FontId::proportional(theme::SMALL),
-        MUTED,
+        muted_color(),
     );
 }
 
@@ -359,7 +359,7 @@ pub(super) fn locked(
         ui.add_space(12.0);
         ui.vertical_centered(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
-            let color = if offline { AMBER } else { BLUE };
+            let color = if offline { amber_color() } else { blue_color() };
             ui.painter()
                 .circle_filled(rect.center(), 20.0, color.gamma_multiply(0.14));
             if offline {
@@ -375,7 +375,7 @@ pub(super) fn locked(
             ui.add_space(8.0);
             ui.label(RichText::new(title).size(theme::SECTION).strong());
             if let Some(detail) = detail {
-                ui.label(RichText::new(detail).size(theme::SMALL).color(MUTED));
+                ui.label(RichText::new(detail).size(theme::SMALL).color(muted_color()));
             }
             ui.set_max_width(520.0);
             if actions.is_empty() {
@@ -386,7 +386,7 @@ pub(super) fn locked(
                 .iter()
                 .map(|label| {
                     ui.painter()
-                        .layout_no_wrap((*label).into(), FontId::proportional(theme::BODY), TEXT)
+                        .layout_no_wrap((*label).into(), FontId::proportional(theme::BODY), text_color())
                         .size()
                         .x
                         + 40.0
@@ -435,7 +435,7 @@ pub(super) fn caps_icons(ui: &mut egui::Ui, list: &[String], empty: &str) {
         .filter(|cap| list.iter().any(|c| c == cap))
         .collect();
     if granted.is_empty() {
-        chip(ui, empty, MUTED);
+        chip(ui, empty, muted_color());
         return;
     }
     let icon = 14.0;
@@ -444,7 +444,7 @@ pub(super) fn caps_icons(ui: &mut egui::Ui, list: &[String], empty: &str) {
     let width = granted.len() as f32 * icon + (granted.len() - 1) as f32 * gap;
     let (rect, _) = ui.allocate_exact_size(vec2(width, icon) + pad * 2.0, Sense::hover());
     ui.painter()
-        .rect_filled(rect, rect.height() / 2.0, BLUE.gamma_multiply(0.16));
+        .rect_filled(rect, rect.height() / 2.0, blue_color().gamma_multiply(0.16));
     for (index, cap) in granted.into_iter().enumerate() {
         let cell = egui::Rect::from_min_size(
             rect.min + pad + vec2(index as f32 * (icon + gap), 0.0),
@@ -453,7 +453,7 @@ pub(super) fn caps_icons(ui: &mut egui::Ui, list: &[String], empty: &str) {
         let response = ui
             .interact(cell, ui.id().with(("cap-icon", rect.min.x as i32, rect.min.y as i32, index)), Sense::hover())
             .on_hover_text(cap_label(cap));
-        paint_cap(ui.painter(), cell, cap, if response.hovered() { TEXT } else { BLUE });
+        paint_cap(ui.painter(), cell, cap, if response.hovered() { text_color() } else { blue_color() });
     }
 }
 

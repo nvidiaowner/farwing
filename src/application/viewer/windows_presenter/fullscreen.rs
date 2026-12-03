@@ -91,7 +91,7 @@ impl FullscreenChrome {
             .show(ctx, |ui| {
                 if self.expanded {
                     egui::Frame::popup(ui.style())
-                        .fill(theme::BG)
+                        .fill(theme::bg_color())
                         .corner_radius(theme::PANEL_RADIUS)
                         .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
@@ -143,7 +143,7 @@ fn show_hint(ctx: &egui::Context, top: f32) {
     let galley = painter.layout(
         text,
         egui::FontId::proportional(theme::SMALL),
-        theme::TEXT,
+        theme::text_color(),
         (ctx.content_rect().width() - 48.0).max(1.0),
     );
     let rect = egui::Rect::from_min_size(
@@ -153,6 +153,6 @@ fn show_hint(ctx: &egui::Context, top: f32) {
         ),
         galley.size() + egui::vec2(24.0, 16.0),
     );
-    painter.rect_filled(rect, theme::PANEL_RADIUS, theme::VIEWER_SCRIM);
-    painter.galley(rect.min + egui::vec2(12.0, 8.0), galley, theme::TEXT);
+    painter.rect_filled(rect, theme::PANEL_RADIUS, theme::viewer_scrim_color());
+    painter.galley(rect.min + egui::vec2(12.0, 8.0), galley, theme::text_color());
 }

@@ -16,12 +16,12 @@ pub(crate) enum DialogIcon {
 
 fn paint_dialog_icon(ui: &mut egui::Ui, rect: Rect, icon: DialogIcon) {
     let color = match icon {
-        DialogIcon::Required | DialogIcon::Warning => theme::AMBER,
-        DialogIcon::Error => theme::RED,
-        _ => theme::ACCENT,
+        DialogIcon::Required | DialogIcon::Warning => theme::amber_color(),
+        DialogIcon::Error => theme::red_color(),
+        _ => theme::accent_color(),
     };
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, theme::CONTROL_RADIUS, theme::SURFACE);
+    p.rect_filled(rect, theme::CONTROL_RADIUS, theme::surface_color());
     let c = rect.center();
     let s = Stroke::new(theme::ICON_STROKE, color);
     let line = |a: egui::Vec2, b: egui::Vec2| {
@@ -107,7 +107,7 @@ pub(crate) fn dialog_header(
     let mut job = egui::text::LayoutJob::simple_singleline(
         title.into(),
         FontId::proportional(theme::DIALOG_HEADING),
-        TEXT,
+        text_color(),
     );
     job.wrap.max_width = title_rect.width().max(0.);
     job.wrap.max_rows = 1;
@@ -116,18 +116,18 @@ pub(crate) fn dialog_header(
     ui.painter().galley(
         title_rect.left_center() - vec2(0., galley.size().y / 2.),
         galley,
-        TEXT,
+        text_color(),
     );
     let close = if closable {
         let response = ui.interact(close_rect, ui.id().with("dialog-close"), Sense::click());
         if response.hovered() {
             ui.painter()
-                .rect_filled(close_rect, theme::CONTROL_RADIUS, HOVER);
+                .rect_filled(close_rect, theme::CONTROL_RADIUS, hover_color());
         }
         paint_close(
             ui.painter(),
             close_rect,
-            if response.hovered() { TEXT } else { MUTED },
+            if response.hovered() { text_color() } else { muted_color() },
         );
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, t().common.close));
         response.on_hover_text(t().common.close).clicked()
@@ -184,7 +184,7 @@ pub(super) fn dialog_actions_with_hint(
     let width = labels
         .map(|label| {
             ui.painter()
-                .layout_no_wrap(label.into(), FontId::proportional(theme::BODY), TEXT)
+                .layout_no_wrap(label.into(), FontId::proportional(theme::BODY), text_color())
                 .size()
                 .x
                 + 24.

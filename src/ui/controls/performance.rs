@@ -4,7 +4,7 @@ use crate::i18n::t;
 use egui::{Align2, FontId, Rect, Sense, pos2};
 
 pub(crate) fn metric_pair(ui: &mut egui::Ui, label: &str, value: impl Into<String>) {
-    metric_pair_colored(ui, label, value, TEXT);
+    metric_pair_colored(ui, label, value, text_color());
 }
 
 pub(crate) fn metric_pair_colored(
@@ -25,7 +25,7 @@ pub(crate) fn metric_pair_colored(
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.set_min_width(width);
-                ui.label(RichText::new(label).size(theme::SMALL).color(MUTED));
+                ui.label(RichText::new(label).size(theme::SMALL).color(muted_color()));
             },
         );
         ui.add(egui::Label::new(RichText::new(&value).size(theme::SMALL).color(color)).wrap());
@@ -34,8 +34,8 @@ pub(crate) fn metric_pair_colored(
 
 pub(crate) fn performance_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(theme::BG)
-        .stroke(Stroke::new(1.0, LINE))
+        .fill(theme::bg_color())
+        .stroke(Stroke::new(1.0, line_color()))
         .corner_radius(theme::PANEL_RADIUS)
         .inner_margin(14)
 }
@@ -59,7 +59,7 @@ pub(crate) fn performance_header(ui: &mut egui::Ui) {
         Align2::LEFT_CENTER,
         t().controls.metric,
         font.clone(),
-        MUTED,
+        muted_color(),
     );
     let t = &t().controls;
     for (x, label) in columns
@@ -71,7 +71,7 @@ pub(crate) fn performance_header(ui: &mut egui::Ui) {
             Align2::RIGHT_CENTER,
             label,
             font.clone(),
-            MUTED,
+            muted_color(),
         );
     }
     ui.painter().text(
@@ -79,11 +79,11 @@ pub(crate) fn performance_header(ui: &mut egui::Ui) {
         Align2::RIGHT_CENTER,
         t.trend_30s,
         font,
-        MUTED,
+        muted_color(),
     );
     ui.painter().line_segment(
         [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(1.0, LINE),
+        Stroke::new(1.0, line_color()),
     );
 }
 
@@ -108,21 +108,21 @@ pub(crate) fn performance_trace(ui: &mut egui::Ui, now: f64, trace: PerformanceT
     let (columns, plot) = columns(rect);
     let painter = ui.painter_at(rect);
     if response.hovered() {
-        painter.rect_filled(rect, theme::CONTROL_RADIUS, theme::SURFACE);
+        painter.rect_filled(rect, theme::CONTROL_RADIUS, theme::surface_color());
     }
     painter.text(
         rect.left_top() + vec2(0.0, 8.0),
         Align2::LEFT_TOP,
         trace.label,
         FontId::proportional(theme::SMALL),
-        TEXT,
+        text_color(),
     );
     painter.text(
         rect.left_bottom() - vec2(0.0, 6.0),
         Align2::LEFT_BOTTOM,
         trace.unit,
         FontId::monospace(theme::MICRO),
-        MUTED,
+        muted_color(),
     );
     let valid = |v: f64| v.is_finite() && v >= 0.0;
     let values: Vec<_> = trace
@@ -155,7 +155,7 @@ pub(crate) fn performance_trace(ui: &mut egui::Ui, now: f64, trace: PerformanceT
             if index == 0 {
                 trace.current_color
             } else {
-                MUTED
+                muted_color()
             },
         );
     }
@@ -166,23 +166,23 @@ pub(crate) fn performance_trace(ui: &mut egui::Ui, now: f64, trace: PerformanceT
         .max(0.001);
     let exponent = 10.0f64.powf(maximum.log10().floor());
     let top = (maximum / exponent).ceil() * exponent;
-    painter.rect_filled(plot, 2.0, theme::SIDEBAR);
+    painter.rect_filled(plot, 2.0, theme::sidebar_color());
     for fraction in [0.0, 0.5, 1.0] {
         let x = plot.left() + plot.width() * fraction;
         painter.line_segment(
             [pos2(x, plot.top()), pos2(x, plot.bottom())],
-            Stroke::new(0.5, LINE),
+            Stroke::new(0.5, line_color()),
         );
     }
     painter.line_segment(
         [plot.left_bottom(), plot.right_bottom()],
-        Stroke::new(0.5, LINE),
+        Stroke::new(0.5, line_color()),
     );
     if let Some(limit) = limit {
         let y = plot.bottom() - (limit / top).clamp(0.0, 1.0) as f32 * plot.height();
         painter.extend(egui::Shape::dashed_line(
             &[pos2(plot.left(), y), pos2(plot.right(), y)],
-            Stroke::new(1.0, theme::AMBER),
+            Stroke::new(1.0, theme::amber_color()),
             4.0,
             3.0,
         ));
@@ -202,9 +202,9 @@ pub(crate) fn performance_trace(ui: &mut egui::Ui, now: f64, trace: PerformanceT
             plot.bottom() - (value / top).clamp(0.0, 1.0) as f32 * plot.height(),
         );
         if let Some((_, last)) = previous.filter(|(time, _)| at - time <= 1.0) {
-            painter.line_segment([last, point], Stroke::new(1.25, theme::ACCENT));
+            painter.line_segment([last, point], Stroke::new(1.25, theme::accent_color()));
         } else {
-            painter.circle_filled(point, 1.25, theme::ACCENT);
+            painter.circle_filled(point, 1.25, theme::accent_color());
         }
         previous = Some((at, point));
     }
@@ -212,7 +212,7 @@ pub(crate) fn performance_trace(ui: &mut egui::Ui, now: f64, trace: PerformanceT
     if let Some(pos) = hovered {
         painter.line_segment(
             [pos2(pos.x, plot.top()), pos2(pos.x, plot.bottom())],
-            Stroke::new(1.0, TEXT),
+            Stroke::new(1.0, text_color()),
         );
     }
     response.on_hover_ui(|ui| {

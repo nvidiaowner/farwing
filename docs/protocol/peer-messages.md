@@ -243,6 +243,7 @@ ReceiverStats {
   decode_fps: float = 2
   render_fps: float = 3
   decode_delay_ms: float = 4   // 到达到解码完成
+  viewer_idle: bool = 6        // 后台桌面观看窗口，只接收稀疏预览；默认 false
   dropped_frames: uint32 = 5   // 自上次报告以来
 }
 ```

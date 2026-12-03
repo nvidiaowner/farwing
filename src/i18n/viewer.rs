@@ -123,6 +123,7 @@ pub(crate) struct Viewer {
     pub frame_updates: &'static str,
     pub network_rtt: &'static str,
     /// Compact HUD lines: round trip, frame delay, loss.
+    pub session_traffic: &'static str,
     pub hud_rtt: fn(&str) -> String,
     pub hud_frame_delay: fn(&str) -> String,
     pub hud_loss: fn(&str) -> String,
@@ -542,6 +543,7 @@ pub(crate) const ZH_CN: Viewer = Viewer {
     performance_monitor: "性能监控",
     frame_updates: "画面更新",
     network_rtt: "网络往返",
+    session_traffic: "流量",
     hud_rtt: |v| format!("往返 {v}"),
     hud_frame_delay: |v| format!("帧延迟 {v}"),
     hud_loss: |v| format!("丢包 {v}"),
@@ -924,6 +926,7 @@ pub(crate) const EN: Viewer = Viewer {
     performance_monitor: "Performance monitor",
     frame_updates: "Frame updates",
     network_rtt: "Network RTT",
+    session_traffic: "Traffic",
     hud_rtt: |v| format!("RTT {v}"),
     hud_frame_delay: |v| format!("Frame {v}"),
     hud_loss: |v| format!("Loss {v}"),

@@ -72,7 +72,7 @@ fn release_prompt(
                 subtitle.push_str("  ·  ");
                 subtitle.push_str(&(text.released_on)(date));
             }
-            ui.label(RichText::new(subtitle).size(theme::SMALL).color(MUTED));
+            ui.label(RichText::new(subtitle).size(theme::SMALL).color(muted_color()));
             ui.add_space(20.0);
             ui.label(RichText::new(text.release_notes).strong());
             ui.add_space(8.0);

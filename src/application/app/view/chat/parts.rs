@@ -4,7 +4,7 @@ use crate::features::chat::markdown::{Block, Inline, Names};
 use crate::features::chat::state::ChatState;
 use crate::features::chat::{ChatService, ImageKey, emoji};
 use crate::i18n::t;
-use crate::ui::theme::{ACCENT, LINE, MUTED, SURFACE, TEXT};
+use crate::ui::theme::{accent_color, line_color, muted_color, surface_color, text_color};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, vec2};
 use farwing_protocol::chat::{ChatUser, GroupState, Id, Status};
 
@@ -265,7 +265,7 @@ pub(super) fn paint_live(p: &egui::Painter, right_center: Pos2) -> f32 {
     let galley = p.layout_no_wrap(t().voice.live.to_owned(), egui::FontId::proportional(10.5), Color32::WHITE);
     let size = vec2(galley.size().x + 10.0, 16.0);
     let rect = Rect::from_min_size(Pos2::new(right_center.x - size.x, right_center.y - size.y / 2.0), size);
-    p.rect_filled(rect, 4.0, crate::ui::theme::RED);
+    p.rect_filled(rect, 4.0, crate::ui::theme::red_color());
     p.galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
     size.x
 }
@@ -275,19 +275,19 @@ pub(super) fn glyph_button(ui: &mut egui::Ui, glyph: Glyph, hint: &str, active: 
     let (rect, response) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
     let hovered = response.hovered();
     if hovered {
-        ui.painter().rect_filled(rect, 5.0, crate::ui::theme::HOVER);
+        ui.painter().rect_filled(rect, 5.0, crate::ui::theme::hover_color());
     }
-    let color = if active { ACCENT } else if hovered { TEXT } else { MUTED };
+    let color = if active { accent_color() } else if hovered { text_color() } else { muted_color() };
     paint_glyph(ui.painter(), rect.shrink(5.0), glyph, color);
     response.on_hover_text(hint)
 }
 
 pub(super) fn status_color(status: Status) -> Option<Color32> {
     match status {
-        Status::Online => Some(crate::ui::theme::GREEN),
-        Status::Idle => Some(crate::ui::theme::AMBER),
-        Status::Dnd => Some(crate::ui::theme::RED),
-        Status::Invisible => Some(crate::ui::theme::DISABLED),
+        Status::Online => Some(crate::ui::theme::green_color()),
+        Status::Idle => Some(crate::ui::theme::amber_color()),
+        Status::Dnd => Some(crate::ui::theme::red_color()),
+        Status::Invisible => Some(crate::ui::theme::disabled_color()),
         Status::Offline => None,
     }
 }
@@ -333,21 +333,21 @@ pub(super) fn paint_avatar(ui: &egui::Ui, chat: &ChatService, rect: Rect, user: 
                 .paint_at(ui, rect);
         }
         None => {
-            p.circle_filled(rect.center(), rect.width() / 2.0, crate::ui::theme::ACTIVE);
+            p.circle_filled(rect.center(), rect.width() / 2.0, crate::ui::theme::active_color());
             let name = if user.gone && user.username.is_empty() { "?".to_owned() } else { initial(user.display_name()) };
             p.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 name,
                 egui::FontId::proportional(rect.width() * 0.42),
-                TEXT,
+                text_color(),
             );
         }
     }
     if let Some(color) = status.and_then(status_color) {
         let r = (rect.width() * 0.16).max(4.5);
         let at = rect.right_bottom() - vec2(r * 0.8, r * 0.8);
-        p.circle_filled(at, r + 2.0, crate::ui::theme::SIDEBAR);
+        p.circle_filled(at, r + 2.0, crate::ui::theme::sidebar_color());
         p.circle_filled(at, r, color);
     }
 }
@@ -366,14 +366,14 @@ pub(super) fn paint_group_icon(ui: &egui::Ui, chat: &ChatService, rect: Rect, id
             egui::Image::new(&t).corner_radius(radius).paint_at(ui, rect);
         }
         None => {
-            ui.painter().rect_filled(rect, radius, crate::ui::theme::SURFACE);
+            ui.painter().rect_filled(rect, radius, crate::ui::theme::surface_color());
             let short: String = name.chars().take(2).collect();
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 short,
                 egui::FontId::proportional(rect.width() * 0.3),
-                TEXT,
+                text_color(),
             );
         }
     }
@@ -438,7 +438,7 @@ struct Ctx<'a> {
 }
 
 fn styled(text: &str, style: Style, size: f32) -> RichText {
-    let mut r = RichText::new(text).size(size).color(TEXT);
+    let mut r = RichText::new(text).size(size).color(text_color());
     if style.bold {
         r = r.strong();
     }
@@ -514,7 +514,7 @@ fn inline(ui: &mut egui::Ui, cx: &mut Ctx<'_>, nodes: &[Inline], style: Style) {
             Inline::Link { href, children } => {
                 let label: String = crate::features::chat::markdown::plain(children, &cx.state.names(cx.group));
                 let response = ui
-                    .add(egui::Label::new(RichText::new(label).size(cx.size).color(ACCENT).underline()).sense(Sense::click()))
+                    .add(egui::Label::new(RichText::new(label).size(cx.size).color(accent_color()).underline()).sense(Sense::click()))
                     .on_hover_text(href.as_str());
                 if response.clicked() {
                     cx.action = Some(RichAction::Link(href.clone()));
@@ -603,19 +603,19 @@ pub(super) fn rich(
                         let end = ui.min_rect().bottom();
                         ui.painter().line_segment(
                             [Pos2::new(start.x - 8.0, start.y), Pos2::new(start.x - 8.0, end)],
-                            Stroke::new(3.0, LINE),
+                            Stroke::new(3.0, line_color()),
                         );
                     });
             }
             Block::Code { text, .. } => {
                 egui::Frame::new()
                     .fill(Color32::from_rgb(18, 22, 28))
-                    .stroke(Stroke::new(1.0, LINE))
+                    .stroke(Stroke::new(1.0, line_color()))
                     .corner_radius(6.0)
                     .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(RichText::new(text).monospace().size(13.0).color(TEXT)).wrap());
+                        ui.add(egui::Label::new(RichText::new(text).monospace().size(13.0).color(text_color())).wrap());
                     });
             }
         }
@@ -662,14 +662,14 @@ pub(super) fn day_of(ms: i64) -> i64 {
 /// A labelled frame for dialogs and panels.
 pub(super) fn card_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, LINE))
+        .fill(surface_color())
+        .stroke(Stroke::new(1.0, line_color()))
         .corner_radius(8.0)
         .inner_margin(egui::Margin::symmetric(10, 8))
 }
 
 pub(super) fn muted(text: impl Into<String>) -> RichText {
-    RichText::new(text.into()).size(crate::ui::theme::SMALL).color(MUTED)
+    RichText::new(text.into()).size(crate::ui::theme::SMALL).color(muted_color())
 }
 
 pub(super) fn badge(ui: &egui::Ui, at: Pos2, count: u32) {
@@ -677,7 +677,7 @@ pub(super) fn badge(ui: &egui::Ui, at: Pos2, count: u32) {
     let galley = ui.painter().layout_no_wrap(text, egui::FontId::proportional(10.5), Color32::WHITE);
     let w = (galley.size().x + 10.0).max(18.0);
     let rect = Rect::from_center_size(at, vec2(w, 17.0));
-    ui.painter().rect_filled(rect.expand(2.0), 10.0, crate::ui::theme::SIDEBAR);
+    ui.painter().rect_filled(rect.expand(2.0), 10.0, crate::ui::theme::sidebar_color());
     ui.painter().rect_filled(rect, 9.0, crate::ui::theme::DANGER_FILL);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
 }

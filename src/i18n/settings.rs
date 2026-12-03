@@ -20,6 +20,7 @@ pub(crate) struct Settings {
     pub tab_about: &'static str,
 
     // Language
+    pub light_mode: &'static str,
     pub interface_language: &'static str,
     pub language_system: &'static str,
     /// Error
@@ -391,7 +392,8 @@ pub(crate) const ZH_CN: Settings = Settings {
     group_extensions: "扩展",
     group_system: "系统",
     tab_account: "账号与服务器",
-    tab_language: "语言",
+    tab_language: "语言与外观",
+    light_mode: "浅色模式",
     tab_host: "被控设置",
     tab_controller: "连接其他设备",
     tab_network: "网络",
@@ -756,7 +758,8 @@ pub(crate) const EN: Settings = Settings {
     group_extensions: "Extensions",
     group_system: "System",
     tab_account: "Account and server",
-    tab_language: "Language",
+    tab_language: "Language & appearance",
+    light_mode: "Light mode",
     tab_host: "Host settings",
     tab_controller: "Controller settings",
     tab_network: "Network",

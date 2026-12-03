@@ -130,7 +130,7 @@ impl Inventory {
                 }
             });
         if let Some(error) = &self.error {
-            ui.colored_label(crate::ui::theme::RED, error);
+            ui.colored_label(crate::ui::theme::red_color(), error);
         }
     }
 }

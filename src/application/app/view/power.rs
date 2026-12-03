@@ -37,16 +37,16 @@ impl DeviceCenterApp {
                 ui.set_width(450.0_f32.min(ctx.content_rect().width() - 60.0));
                 cancel = crate::ui::controls::dialog_header(ui, (text.power_title)(confirm.action), crate::ui::controls::DialogIcon::Warning, true);
                 ui.add(egui::Label::new(RichText::new(display_alias(&confirm.device)).strong()).wrap());
-                ui.label(RichText::new(&confirm.device.device_id).monospace().color(MUTED));
+                ui.label(RichText::new(&confirm.device.device_id).monospace().color(muted_color()));
                 ui.label(format!("{} · {}", confirm.device.platform_label(), confirm.device.status_label()));
                 ui.add_space(12.0);
                 if confirm.action != PowerAction::Wake {
-                    ui.colored_label(AMBER, text.power_warning);
+                    ui.colored_label(amber_color(), text.power_warning);
                     if confirm.device.participant_count() > 0 {
                         ui.label((text.power_people_connected)(confirm.device.participant_count()));
                     }
                 }
-                if let Some(issue) = &issue { ui.colored_label(AMBER, issue.to_string()); }
+                if let Some(issue) = &issue { ui.colored_label(amber_color(), issue.to_string()); }
                 let (accept, dismiss) = crate::ui::controls::dialog_actions(ui, Some(crate::ui::controls::DialogAction::new((text.power_confirm)(confirm.action)).enabled(issue.is_none()).danger(confirm.action != PowerAction::Wake)), Some(t().common.cancel));
                 commit = accept;
                 cancel |= dismiss;

@@ -10,9 +10,9 @@ pub(super) fn glyph(ui: &mut egui::Ui, icon: Icon, label: &str, color: Color32) 
         response.rect,
         icon,
         if !ui.is_enabled() {
-            theme::DISABLED
-        } else if color == MUTED && (response.hovered() || response.has_focus()) {
-            TEXT
+            theme::disabled_color()
+        } else if color == muted_color() && (response.hovered() || response.has_focus()) {
+            text_color()
         } else {
             color
         },
@@ -52,7 +52,7 @@ pub(super) fn copy_value(
             .data_mut(|data| data.remove::<(Instant, egui::Id)>(copied_id));
     }
     let label = if copied.is_some() {
-        RichText::new(feedback).size(theme::BODY).color(GREEN)
+        RichText::new(feedback).size(theme::BODY).color(green_color())
     } else {
         display
     };

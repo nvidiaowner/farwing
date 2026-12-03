@@ -40,11 +40,11 @@ pub(crate) fn cancel_pointer_operation(
 
 fn title_bar_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(crate::ui::theme::SIDEBAR)
+        .fill(crate::ui::theme::sidebar_color())
         .inner_margin(crate::ui::theme::WINDOW_TITLE_MARGIN)
         .stroke(egui::Stroke::new(
             crate::ui::theme::WINDOW_TITLE_STROKE,
-            crate::ui::theme::LINE,
+            crate::ui::theme::line_color(),
         ))
 }
 
@@ -159,7 +159,7 @@ pub(crate) fn window_title_bar_alert(
         egui::Label::new(
             egui::RichText::new(alias)
                 .size(crate::ui::theme::SMALL)
-                .color(crate::ui::theme::TEXT),
+                .color(crate::ui::theme::text_color()),
         )
         .truncate(),
     );
@@ -240,7 +240,7 @@ pub(crate) fn paint_brand_logo(ui: &mut egui::Ui) {
         rect.center(),
         egui::vec2(width, width / Art::Mark.aspect()),
     );
-    paint(ui.painter(), mark, Art::Mark, crate::ui::theme::ACCENT);
+    paint(ui.painter(), mark, Art::Mark, crate::ui::theme::accent_color());
 }
 
 pub(crate) fn handle_title_drag(window: &Window, response: &egui::Response) -> bool {
@@ -336,9 +336,9 @@ pub(crate) fn configure_dwm_window(window: &Window) {
     let Ok(hwnd) = window_hwnd(window) else {
         return;
     };
-    let dark_mode = 1_i32;
+    let dark_mode = i32::from(!crate::ui::theme::light_mode());
     let fullscreen = window.fullscreen().is_some();
-    let color = crate::ui::theme::WINDOW_BORDER;
+    let color = crate::ui::theme::window_border_color();
     let border_color = if fullscreen {
         DWMWA_COLOR_NONE
     } else {
@@ -438,7 +438,7 @@ unsafe fn paint_backdrop(hwnd: HWND, dc: HDC) {
     unsafe {
         let mut rect = RECT::default();
         if GetClientRect(hwnd, &mut rect).is_ok() {
-            let color = crate::ui::theme::BG;
+            let color = crate::ui::theme::bg_color();
             let old = SetDCBrushColor(
                 dc,
                 COLORREF(

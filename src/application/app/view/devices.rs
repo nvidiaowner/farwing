@@ -191,7 +191,7 @@ impl DeviceCenterApp {
         if response.clicked() {
             *open = !*open;
         }
-        let color = if response.hovered() { TEXT } else { MUTED };
+        let color = if response.hovered() { text_color() } else { muted_color() };
         let c = rect.left_center() + vec2(7.0, 0.0);
         let stroke = Stroke::new(1.5, color);
         let points = if *open {
@@ -212,7 +212,7 @@ impl DeviceCenterApp {
             egui::Align2::LEFT_CENTER,
             (text.device_count)(devices.len()),
             FontId::proportional(crate::ui::theme::SMALL),
-            MUTED,
+            muted_color(),
         );
         if !*open {
             return None;
@@ -226,7 +226,7 @@ impl DeviceCenterApp {
             );
             let status = self.device_status(device);
             let chips: Vec<(&str, Color32)> = if *current {
-                vec![(text.page_this_device, theme::ACCENT)]
+                vec![(text.page_this_device, theme::accent_color())]
             } else {
                 Vec::new()
             };
@@ -285,7 +285,7 @@ fn own_row(
     let texture = wallpapers.texture(ui.ctx(), &device.device_id, &device.wallpaper_url);
     let text = &t().center;
     let chips: Vec<(&str, Color32)> = if entry.current {
-        vec![(text.page_this_device, theme::ACCENT)]
+        vec![(text.page_this_device, theme::accent_color())]
     } else {
         Vec::new()
     };

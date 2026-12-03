@@ -173,9 +173,9 @@ impl Relation {
 
     fn color(self) -> egui::Color32 {
         match self {
-            Self::Friend => theme::GREEN,
-            Self::Visitor | Self::Share => theme::AMBER,
-            Self::Own | Self::Trusted => theme::ACCENT,
+            Self::Friend => theme::green_color(),
+            Self::Visitor | Self::Share => theme::amber_color(),
+            Self::Own | Self::Trusted => theme::accent_color(),
         }
     }
 }
@@ -315,7 +315,7 @@ pub(super) fn participants_list(
             row.label(
                 egui::RichText::new(&participant.duration)
                     .size(theme::SMALL)
-                    .color(theme::MUTED),
+                    .color(theme::muted_color()),
             );
             row.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 if let Some(relation) = participant.relation {
@@ -333,7 +333,7 @@ pub(super) fn participants_list(
                         });
                 }
                 ui.add(
-                    egui::Label::new(egui::RichText::new(&participant.name).color(theme::TEXT))
+                    egui::Label::new(egui::RichText::new(&participant.name).color(theme::text_color()))
                         .truncate(),
                 );
                 let device = if participant.device_name.is_empty() {
@@ -345,7 +345,7 @@ pub(super) fn participants_list(
                     egui::Label::new(
                         egui::RichText::new(device)
                             .size(theme::SMALL)
-                            .color(theme::MUTED),
+                            .color(theme::muted_color()),
                     )
                     .truncate(),
                 );

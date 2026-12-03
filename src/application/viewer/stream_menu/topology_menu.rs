@@ -155,7 +155,7 @@ pub(super) fn show(
             Action::Enter { .. } => Some(t().viewer.topology_affects_all.into()),
         };
         if let Some(description) = description { ui.label(description); }
-        if !valid { ui.add_space(8.0); ui.label(RichText::new(t().viewer.display_state_changed).color(crate::ui::theme::MUTED)); }
+        if !valid { ui.add_space(8.0); ui.label(RichText::new(t().viewer.display_state_changed).color(crate::ui::theme::muted_color())); }
         let (apply,cancel) = crate::ui::controls::dialog_actions(ui,Some(crate::ui::controls::DialogAction::new(t().viewer.confirm).enabled(valid)),Some(t().common.cancel));
         close |= cancel;
         {

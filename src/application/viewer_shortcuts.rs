@@ -545,7 +545,7 @@ impl Editor {
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
         egui::Frame::new()
-            .stroke(egui::Stroke::new(1.0, crate::ui::theme::LINE))
+            .stroke(egui::Stroke::new(1.0, crate::ui::theme::line_color()))
             .corner_radius(crate::ui::theme::PANEL_RADIUS)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -616,7 +616,7 @@ impl Editor {
                 ui.label(
                     egui::RichText::new(t().viewer.unsaved)
                         .size(crate::ui::theme::SMALL)
-                        .color(crate::ui::theme::MUTED),
+                        .color(crate::ui::theme::muted_color()),
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

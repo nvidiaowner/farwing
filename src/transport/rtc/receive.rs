@@ -507,6 +507,18 @@ impl VideoReceive {
         self.performance.set_nack_state(0, unrepaired);
     }
 
+    async fn flush_video_feedback(&mut self, needed: bool) {
+        // Previews are independent keyframes. A missing preview is obsolete by
+        // the next update; never queue a repair or request a replacement.
+        if self.loss_recovery.preview_idle() {
+            self.nack_requester.entries.clear();
+            self.rtcp_feedback.nack_sequences.clear();
+            self.rtcp_feedback.request_keyframe = false;
+            return;
+        }
+        self.rtcp_feedback.flush(&self.connection, self.track.ssrc(), self.nack_requester.rtt, needed).await;
+    }
+
     async fn on_nack_tick(&mut self) {
         self.nack_requester.set_rtt(
             Duration::from_micros(self.nack_rtt_micros.load(Ordering::Relaxed))
@@ -530,14 +542,7 @@ impl VideoReceive {
             self.nack_requester.outstanding(),
             self.nack_requester.final_lost_packets(),
         );
-        self.rtcp_feedback
-            .flush(
-                &self.connection,
-                self.track.ssrc(),
-                self.nack_requester.rtt,
-                self.picture.needed(self.source),
-            )
-            .await;
+        self.flush_video_feedback(self.picture.needed(self.source)).await;
     }
 
     async fn on_deadline(&mut self) {
@@ -795,14 +800,7 @@ impl VideoReceive {
             // Parameter failure overrides this packet's buffered NACK.
             // Packet-buffer/complete-frame feedback occurs after this flush.
             self.rtcp_feedback.request_keyframe |= !prepared;
-            self.rtcp_feedback
-                .flush(
-                    &self.connection,
-                    self.track.ssrc(),
-                    self.nack_requester.rtt,
-                    self.picture.needed(self.source),
-                )
-                .await;
+            self.flush_video_feedback(self.picture.needed(self.source)).await;
             result = if prepared {
                 self.receiver.receive_prepared(parsed)
             } else {
@@ -990,14 +988,7 @@ impl VideoReceive {
             // accepts this frame, its completion returns the admission token and
             // the existing receiver recovery remains available for a retry.
         }
-        self.rtcp_feedback
-            .flush(
-                &self.connection,
-                self.track.ssrc(),
-                self.nack_requester.rtt,
-                needed,
-            )
-            .await;
+        self.flush_video_feedback(needed).await;
     }
 }
 

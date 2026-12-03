@@ -149,11 +149,11 @@ pub(super) fn show(
         text.transfer_column_remaining,
         text.transfer_column_actions,
     ]) {
-        files::text(ui, col.shrink2(vec2(10., 0.)), label, theme::MUTED, false);
+        files::text(ui, col.shrink2(vec2(10., 0.)), label, theme::muted_color(), false);
     }
     ui.painter().line_segment(
         [headings.left_bottom(), headings.right_bottom()],
-        egui::Stroke::new(1., theme::LINE),
+        egui::Stroke::new(1., theme::line_color()),
     );
     let body = Rect::from_min_max(
         headings.left_bottom() + vec2(1., 1.),
@@ -180,11 +180,11 @@ pub(super) fn show(
                     );
                     let cols = columns(row);
                     if response.hovered() {
-                        ui.painter().rect_filled(row, 0, theme::HOVER);
+                        ui.painter().rect_filled(row, 0, theme::hover_color());
                     }
                     ui.painter().line_segment(
                         [row.left_bottom(), row.right_bottom()],
-                        egui::Stroke::new(1., theme::LINE),
+                        egui::Stroke::new(1., theme::line_color()),
                     );
                     let name = r
                         .source
@@ -205,7 +205,7 @@ pub(super) fn show(
                     );
                     let mut name_rect = cols[0].shrink2(vec2(10., 0.));
                     name_rect.min.x += 24.;
-                    files::text(ui, name_rect, name, theme::TEXT, false);
+                    files::text(ui, name_rect, name, theme::text_color(), false);
                     response.on_hover_text(format!(
                         "{}\n→ {}{}",
                         r.source,
@@ -224,7 +224,7 @@ pub(super) fn show(
                         ui,
                         cols[1].shrink2(vec2(10., 0.)),
                         &dir,
-                        theme::MUTED,
+                        theme::muted_color(),
                         false,
                     );
                     let p = s.progress.get(&r.key).cloned().unwrap_or_default();
@@ -254,9 +254,9 @@ pub(super) fn show(
                         Rect::from_min_size(progress.min, vec2(progress.width(), 22.)),
                         &state,
                         if r.state == TaskState::Failed {
-                            theme::RED
+                            theme::red_color()
                         } else {
-                            theme::MUTED
+                            theme::muted_color()
                         },
                         false,
                     );
@@ -264,14 +264,14 @@ pub(super) fn show(
                         progress.min + vec2(0., 28.),
                         vec2(progress.width(), 3.),
                     );
-                    ui.painter().rect_filled(bar, 2, theme::SURFACE);
+                    ui.painter().rect_filled(bar, 2, theme::surface_color());
                     ui.painter().rect_filled(
                         Rect::from_min_size(bar.min, vec2(bar.width() * percent, 3.)),
                         2,
                         if r.state == TaskState::Done {
-                            theme::GREEN
+                            theme::green_color()
                         } else {
-                            theme::ACCENT
+                            theme::accent_color()
                         },
                     );
                     let running = r.state == TaskState::Running;
@@ -283,7 +283,7 @@ pub(super) fn show(
                         } else {
                             "—".into()
                         },
-                        theme::MUTED,
+                        theme::muted_color(),
                         false,
                     );
                     let remaining = if running && p.speed > 0. && r.total > bytes {
@@ -304,7 +304,7 @@ pub(super) fn show(
                         ui,
                         cols[4].shrink2(vec2(10., 0.)),
                         &remaining,
-                        theme::MUTED,
+                        theme::muted_color(),
                         false,
                     );
                     ui.scope_builder(

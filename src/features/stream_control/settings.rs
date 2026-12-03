@@ -82,7 +82,7 @@ fn wanted(state: &StreamControlState) -> StreamSettings {
 impl StreamControlHandle {
     /// One `ReceiverStats` report for the host, once video is negotiated:
     /// it caps the frame rate while this decoder falls behind.
-    pub(crate) fn receiver_stats_frame(&self) -> Option<Vec<u8>> {
+    pub(crate) fn receiver_stats_frame(&self, activity_changed: bool) -> Option<Vec<u8>> {
         let mut state = lock(&self.shared);
         if !state.hello_answered || !state.viewing_enabled {
             tracing::debug!(
@@ -93,7 +93,8 @@ impl StreamControlHandle {
             return None;
         }
         let snapshot = state.performance.snapshot();
-        if snapshot.receive_fps <= 0.0 {
+        let viewer_idle = *self.viewer_idle.borrow();
+        if snapshot.receive_fps <= 0.0 && !activity_changed && !viewer_idle {
             tracing::debug!(
                 decode_fps = snapshot.decode_fps,
                 render_fps = snapshot.render_fps,
@@ -107,6 +108,7 @@ impl StreamControlHandle {
         let new_drops = dropped.saturating_sub(state.reported_drops);
         state.reported_drops = dropped;
         Some(wire::push(SessionBody::ReceiverStats(wire::ReceiverStats {
+            viewer_idle,
             receive_fps: snapshot.receive_fps as f32,
             decode_fps: snapshot.decode_fps as f32,
             render_fps: snapshot.render_fps as f32,

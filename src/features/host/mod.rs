@@ -90,6 +90,7 @@ pub(crate) struct VideoConfig {
     pub cinema: bool,
     /// Frame-rate cap while the controller's decoder falls behind; 0 = none.
     pub receiver_fps: u32,
+    pub viewer_idle: bool,
     /// The codec the controller asked for from the session's start (its
     /// later settings keep it current); None lets the host choose.
     pub requested_codec: Option<format::Codec>,
@@ -116,6 +117,7 @@ impl Default for VideoConfig {
             weak_network: parameters::WeakNetwork::Bitrate,
             cinema: false,
             receiver_fps: 0,
+            viewer_idle: false,
             requested_codec: None,
         }
     }

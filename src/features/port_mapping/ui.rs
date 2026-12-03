@@ -56,7 +56,7 @@ impl crate::ui::App for PortWindow {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG)
+                    .fill(theme::bg_color())
                     .inner_margin(theme::MAPPING_MARGIN),
             )
             .show(ui, |ui| {
@@ -169,7 +169,7 @@ impl Editor {
                 |ui| {
                     ui.label(RichText::new(t().features.mapping_title).size(theme::DIALOG_TITLE).strong());
                     ui.add_space(8.0);
-                    ui.add(egui::Label::new(RichText::new(alias).color(theme::MUTED)).truncate())
+                    ui.add(egui::Label::new(RichText::new(alias).color(theme::muted_color())).truncate())
                         .on_hover_text(alias);
                 },
             );
@@ -180,13 +180,13 @@ impl Editor {
                 }
                 ui.add_space(4.0);
                 let (label, color) = if !snapshot.enabled {
-                    (t().features.mapping_service_off, theme::MUTED)
+                    (t().features.mapping_service_off, theme::muted_color())
                 } else if snapshot.busy {
-                    (t().features.mapping_connecting, theme::MUTED)
+                    (t().features.mapping_connecting, theme::muted_color())
                 } else if snapshot.connected {
-                    (t().features.mapping_service_running, theme::GREEN)
+                    (t().features.mapping_service_running, theme::green_color())
                 } else {
-                    (t().features.mapping_connect_failed, theme::RED)
+                    (t().features.mapping_connect_failed, theme::red_color())
                 };
                 ui.label(RichText::new(label).size(theme::COMPACT_TEXT).color(color));
             });
@@ -194,7 +194,7 @@ impl Editor {
         ui.add_space(20.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(t().features.mapping_rules).strong());
-            ui.label(RichText::new(snapshot.rules.len().to_string()).color(theme::MUTED));
+            ui.label(RichText::new(snapshot.rules.len().to_string()).color(theme::muted_color()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if snapshot.enabled
                     && !snapshot.busy
@@ -228,8 +228,8 @@ impl Editor {
         ui.add_space(10.0);
         let body_height = (ui.available_height() - 32.0).max(180.0);
         egui::Frame::new()
-            .fill(theme::SIDEBAR)
-            .stroke(egui::Stroke::new(1.0, theme::LINE))
+            .fill(theme::sidebar_color())
+            .stroke(egui::Stroke::new(1.0, theme::line_color()))
             .corner_radius(theme::PANEL_RADIUS)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -255,13 +255,13 @@ impl Editor {
                                         target_label(&rule.target, rule.remote_port)
                                     );
                                     let (label, color) = if !snapshot.enabled {
-                                        (t().features.mapping_service_off.into(), theme::MUTED)
+                                        (t().features.mapping_service_off.into(), theme::muted_color())
                                     } else if !rule.enabled {
-                                        (t().features.mapping_rule_disabled.into(), theme::MUTED)
+                                        (t().features.mapping_rule_disabled.into(), theme::muted_color())
                                     } else if status.error.is_some() && !status.listening {
-                                        (t().features.mapping_listen_error.into(), theme::RED)
+                                        (t().features.mapping_listen_error.into(), theme::red_color())
                                     } else if !status.listening {
-                                        (t().features.mapping_waiting.into(), theme::MUTED)
+                                        (t().features.mapping_waiting.into(), theme::muted_color())
                                     } else if rule.protocol == super::Protocol::Udp {
                                         (
                                             if status.error.is_some() {
@@ -271,21 +271,21 @@ impl Editor {
                                             }
                                             .into(),
                                             if status.error.is_some() {
-                                                theme::RED
+                                                theme::red_color()
                                             } else {
-                                                theme::GREEN
+                                                theme::green_color()
                                             },
                                         )
                                     } else {
                                         match &status.probe {
                                             super::ProbeStatus::Unknown => {
-                                                (t().features.mapping_probe_pending.into(), theme::MUTED)
+                                                (t().features.mapping_probe_pending.into(), theme::muted_color())
                                             }
                                             super::ProbeStatus::Reachable { millis, .. } => {
-                                                (format!("TCP {:.0} ms", millis), theme::GREEN)
+                                                (format!("TCP {:.0} ms", millis), theme::green_color())
                                             }
                                             super::ProbeStatus::Unreachable(_) => {
-                                                (t().features.mapping_tcp_unreachable.into(), theme::RED)
+                                                (t().features.mapping_tcp_unreachable.into(), theme::red_color())
                                             }
                                         }
                                     };
@@ -400,7 +400,7 @@ impl Editor {
             ui.label(
                 RichText::new(t().features.mapping_title)
                     .size(theme::SMALL)
-                    .color(theme::MUTED),
+                    .color(theme::muted_color()),
             );
         });
         self.dialogs(ui.ctx(), handle);
@@ -444,7 +444,7 @@ impl Editor {
                     ui.add_space(16.0);
                     ui.columns(2, |columns| {
                         egui::Frame::new()
-                            .fill(theme::SIDEBAR)
+                            .fill(theme::sidebar_color())
                             .corner_radius(theme::PANEL_RADIUS)
                             .inner_margin(14)
                             .show(&mut columns[0], |ui| {
@@ -457,7 +457,7 @@ impl Editor {
                                 field(ui, t().features.mapping_local_port, &mut form.local, t().features.mapping_local_port_hint);
                             });
                         egui::Frame::new()
-                            .fill(theme::SIDEBAR)
+                            .fill(theme::sidebar_color())
                             .corner_radius(theme::PANEL_RADIUS)
                             .inner_margin(14)
                             .show(&mut columns[1], |ui| {
@@ -549,7 +549,7 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
     ui.label(
         RichText::new(label)
             .size(theme::COMPACT_TEXT)
-            .color(theme::MUTED),
+            .color(theme::muted_color()),
     );
     ui.add_sized(
         vec2(ui.available_width(), controls::HEIGHT),

@@ -6,7 +6,7 @@ use super::ChatUi;
 use crate::features::chat::state::ChatState;
 use crate::features::chat::{ChatService, ImageKey, emoji};
 use crate::i18n::t;
-use crate::ui::theme::{ACCENT, HOVER, LINE, MUTED, RED, SURFACE, TEXT};
+use crate::ui::theme::{accent_color, hover_color, line_color, muted_color, red_color, surface_color, text_color};
 use egui::text::{CCursor, CCursorRange};
 use egui::{Color32, Key, Modifiers, Rect, RichText, Sense, Stroke, vec2};
 use farwing_protocol::chat::{Channel, ChannelKind, Dm, GroupState, Id, perm};
@@ -27,7 +27,7 @@ fn draft(chat_ui: &ChatUi, channel: Id) -> &str {
 pub(super) fn height(ui: &egui::Ui, chat_ui: &ChatUi, chat: &ChatService, channel: Id) -> f32 {
     let text = draft(chat_ui, channel);
     let width = (ui.max_rect().width() - 140.0).max(100.0);
-    let galley = ui.painter().layout(text.to_owned(), egui::FontId::proportional(14.0), TEXT, width);
+    let galley = ui.painter().layout(text.to_owned(), egui::FontId::proportional(14.0), text_color(), width);
     let lines = (galley.size().y / 19.0).ceil().clamp(1.0, 8.0);
     let mut h = 22.0 + lines * 19.0 + 12.0 + 26.0;
     if chat_ui.reply.is_some() || chat_ui.editing.is_some() {
@@ -109,14 +109,14 @@ pub(super) fn composer(
         // Reply or edit bar.
         if chat_ui.reply.is_some() || chat_ui.editing.is_some() {
             let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-            ui.painter().rect_filled(bar, egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, SURFACE);
+            ui.painter().rect_filled(bar, egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, surface_color());
             ui.scope_builder(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(10.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
                 let text = match (&chat_ui.editing, &chat_ui.reply) {
                     (Some(_), _) => c.editing.to_owned(),
                     (None, Some(r)) => (c.replying_to)(&parts::display_name(&r.author, "")),
                     _ => String::new(),
                 };
-                ui.label(RichText::new(text).size(12.5).color(MUTED));
+                ui.label(RichText::new(text).size(12.5).color(muted_color()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if parts::glyph_button(ui, Glyph::Cross, t().common.cancel, false).clicked() {
                         if chat_ui.editing.take().is_some() {
@@ -125,7 +125,7 @@ pub(super) fn composer(
                         chat_ui.reply = None;
                     }
                     if chat_ui.reply.is_some() {
-                        let label = RichText::new(format!("@ {}", c.mention)).size(12.0).color(if chat_ui.mention_reply { ACCENT } else { MUTED });
+                        let label = RichText::new(format!("@ {}", c.mention)).size(12.0).color(if chat_ui.mention_reply { accent_color() } else { muted_color() });
                         if ui.add(egui::Label::new(label).sense(Sense::click())).clicked() {
                             chat_ui.mention_reply = !chat_ui.mention_reply;
                         }
@@ -137,12 +137,12 @@ pub(super) fn composer(
         let uploads = chat.uploads(channel.id);
         if !uploads.is_empty() {
             let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-            ui.painter().rect_filled(bar, 0.0, SURFACE);
+            ui.painter().rect_filled(bar, 0.0, surface_color());
             ui.scope_builder(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(8.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
                 for u in &uploads {
-                    let color = if u.error.is_some() { RED } else if u.done.is_some() { TEXT } else { MUTED };
+                    let color = if u.error.is_some() { red_color() } else if u.done.is_some() { text_color() } else { muted_color() };
                     egui::Frame::new()
-                        .stroke(Stroke::new(1.0, if u.error.is_some() { RED } else { LINE }))
+                        .stroke(Stroke::new(1.0, if u.error.is_some() { red_color() } else { line_color() }))
                         .corner_radius(6.0)
                         .inner_margin(egui::Margin::symmetric(8, 3))
                         .show(ui, |ui| {
@@ -293,7 +293,7 @@ pub(super) fn composer(
                     chat.attach(channel.id, vec![("message.txt".into(), text.into_bytes())]);
                 }
                 if chars + 200 > max {
-                    ui.label(RichText::new(format!("{chars}/{max}")).size(12.0).color(if chars > max { RED } else { MUTED }));
+                    ui.label(RichText::new(format!("{chars}/{max}")).size(12.0).color(if chars > max { red_color() } else { muted_color() }));
                 }
                 if channel.slow_mode_s > 0 && channel.permissions & perm::MANAGE_MESSAGES == 0 {
                     ui.label(parts::muted((c.slow_mode)(channel.slow_mode_s)));
@@ -473,9 +473,9 @@ fn suggestions(
                 for (i, (label, _)) in s.items.iter().enumerate() {
                     let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
                     if i == s.at || response.hovered() {
-                        ui.painter().rect_filled(r, 5.0, if i == s.at { crate::ui::theme::SELECTED } else { HOVER });
+                        ui.painter().rect_filled(r, 5.0, if i == s.at { crate::ui::theme::selected_color() } else { hover_color() });
                     }
-                    ui.painter().text(r.left_center() + vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), TEXT);
+                    ui.painter().text(r.left_center() + vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), text_color());
                     if response.clicked() {
                         clicked = Some(i);
                     }
@@ -505,7 +505,7 @@ fn picker(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &mu
                         let (r, response) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
                         ui.painter().circle_filled(r.center(), 7.0, tone);
                         if chat_ui.picker_tone == i {
-                            ui.painter().circle_stroke(r.center(), 8.0, Stroke::new(1.5, TEXT));
+                            ui.painter().circle_stroke(r.center(), 8.0, Stroke::new(1.5, text_color()));
                         }
                         if response.clicked() {
                             chat_ui.picker_tone = i;
@@ -519,9 +519,9 @@ fn picker(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &mu
                         for (i, (_, sample)) in emoji::GROUPS.iter().enumerate() {
                             let (r, response) = ui.allocate_exact_size(vec2(32.0, 30.0), Sense::click());
                             if chat_ui.picker_group == i {
-                                ui.painter().rect_filled(r, 5.0, crate::ui::theme::SELECTED);
+                                ui.painter().rect_filled(r, 5.0, crate::ui::theme::selected_color());
                             } else if response.hovered() {
-                                ui.painter().rect_filled(r, 5.0, HOVER);
+                                ui.painter().rect_filled(r, 5.0, hover_color());
                             }
                             if let Some(tex) = chat.image(&ImageKey::Emoji(emoji::key(sample))) {
                                 egui::Image::new(&tex).paint_at(ui, r.shrink(6.0));
@@ -548,7 +548,7 @@ fn picker(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &mu
                                 let value = emoji::with_tone(e, chat_ui.picker_tone);
                                 let (r, response) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::click());
                                 if response.hovered() {
-                                    ui.painter().rect_filled(r, 5.0, HOVER);
+                                    ui.painter().rect_filled(r, 5.0, hover_color());
                                 }
                                 if let Some(tex) = chat.image(&ImageKey::Emoji(emoji::key(&value))) {
                                     egui::Image::new(&tex).paint_at(ui, r.shrink(5.0));

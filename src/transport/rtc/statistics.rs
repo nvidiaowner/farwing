@@ -12,6 +12,16 @@ use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::stats::StatsReportType;
 
+pub(super) fn record_transport_bytes(
+    performance: &PerformanceMonitor,
+    previous: &mut u64,
+    stats: &webrtc::stats::ICETransportStats,
+) {
+    let total = stats.bytes_sent as u64 + stats.bytes_received as u64;
+    performance.add_transport_bytes(total - *previous);
+    *previous = total;
+}
+
 pub(super) async fn sample_network_performance(
     connection: Arc<RTCPeerConnection>,
     performance: PerformanceMonitor,
@@ -22,6 +32,7 @@ pub(super) async fn sample_network_performance(
 ) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut prior_bytes = 0;
     let mut pipeline_sample = 0_u8;
     let mut last_candidate_pair = None;
     let mut ice_sample: Option<(String, u64, Instant)> = None;
@@ -124,6 +135,9 @@ pub(super) async fn sample_network_performance(
                         }
                         ice_observed_at = ice_sample.as_ref().map(|(_, _, at)| *at);
                     }
+                }
+                StatsReportType::Transport(stats) => {
+                    record_transport_bytes(&performance, &mut prior_bytes, &stats);
                 }
                 StatsReportType::LocalCandidate(stats)
                     if selected_route == Some("relay")

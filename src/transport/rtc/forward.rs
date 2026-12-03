@@ -112,6 +112,7 @@ async fn shown(picture: &super::tracks::PicturePath, source: u64) {
 /// What a forwarded connection needs from the host connection.
 #[derive(Clone)]
 pub(super) struct HostSide {
+    pub performance: crate::diagnostics::performance::PerformanceMonitor,
     pub workers: Weak<SessionWorkers>,
     pub stop: CancellationToken,
     pub ice_servers: Vec<IceServer>,
@@ -552,6 +553,23 @@ impl Forwarding {
                 Box::pin(async {})
             }));
         }
+        let meter_connection = connection.clone();
+        let meter_stop = stop.clone();
+        let performance = context.performance.clone();
+        tokio::spawn(async move {
+            let mut prior = 0;
+            loop {
+                let done = tokio::select! {
+                    _ = meter_stop.cancelled() => true,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => false,
+                };
+                let stats = meter_connection.get_stats().await;
+                if let Some(webrtc::stats::StatsReportType::Transport(ice)) = stats.reports.get("ice_transport") {
+                    super::statistics::record_transport_bytes(&performance, &mut prior, ice);
+                }
+                if done { break; }
+            }
+        });
         *std_mutex_lock(&self.active) = Some(Active {
             number,
             room: instruction.room.clone(),

@@ -140,7 +140,7 @@ impl DeviceCenterApp {
             });
             egui::ScrollArea::vertical().max_height(460.).show(ui,|ui|{
                 ui.add_space(12.);ui.label(RichText::new(text.wol_step_adapter).strong());
-                if status.checked && status.adapters.is_empty(){ui.colored_label(AMBER,text.wol_no_wired_adapter);}
+                if status.checked && status.adapters.is_empty(){ui.colored_label(amber_color(),text.wol_no_wired_adapter);}
                 let before=state.selected.clone();
                 ui.add_enabled_ui(!busy,|ui|{
                     egui::ComboBox::from_id_salt("wol-adapter").width(510.).selected_text(status.adapters.iter().find(|a|Some(&a.key)==state.selected.as_ref()).map(|a|format!("{} · {}",a.name,a.description)).unwrap_or_else(||text.wol_select_adapter.into())).show_ui(ui,|ui|{
@@ -152,10 +152,10 @@ impl DeviceCenterApp {
                     ui.label(if adapter.connected{text.wol_cable_connected}else{text.wol_cable_unplugged});
                     egui::Grid::new("wol-properties").num_columns(2).min_row_height(20.).spacing(vec2(20.,5.)).show(ui,|ui|{
                         for p in &adapter.items {
-                            ui.label(p.title());ui.colored_label(match p.enabled(){Some(true)=>GREEN,Some(false)=>AMBER,None=>MUTED},match p.enabled(){Some(true)=>text.wol_enabled,Some(false)=>text.wol_disabled,None=>text.wol_unreadable});ui.end_row();
+                            ui.label(p.title());ui.colored_label(match p.enabled(){Some(true)=>green_color(),Some(false)=>amber_color(),None=>muted_color()},match p.enabled(){Some(true)=>text.wol_enabled,Some(false)=>text.wol_disabled,None=>text.wol_unreadable});ui.end_row();
                         }
                     });
-                    for error in &adapter.errors{ui.colored_label(AMBER,issue_label(error));}
+                    for error in &adapter.errors{ui.colored_label(amber_color(),issue_label(error));}
                     if ui.add_enabled(!busy,egui::Button::new(text.wol_configure_adapter)).clicked(){state.configure_confirmation=true;}
                     if state.configure_confirmation {
                         ui.label(text.wol_configure_notice);
@@ -170,14 +170,14 @@ impl DeviceCenterApp {
                 ui.label(text.wol_requirement_power);
                 ui.label(text.wol_requirement_lan);
                 if status.unattended {ui.label(text.wol_service_installed);}
-                else {ui.colored_label(AMBER,text.wol_service_missing);}
+                else {ui.colored_label(amber_color(),text.wol_service_missing);}
                 ui.add_enabled_ui(!busy,|ui|{ui.checkbox(&mut state.confirmed,text.wol_requirements_met);});
-                if !allowed{ui.colored_label(AMBER,text.wol_connections_off);}
+                if !allowed{ui.colored_label(amber_color(),text.wol_connections_off);}
             });
             ui.add_space(10.);
             if busy{ui.horizontal(|ui|{ui.spinner();ui.label(t().app.processing);});ctx.request_repaint_after(std::time::Duration::from_millis(100));}
             else if !status.message.is_empty(){ui.label(&status.message);}
-            if let Some(e)=state.error.as_ref().or(status.error.as_ref()){ui.colored_label(AMBER,e);}
+            if let Some(e)=state.error.as_ref().or(status.error.as_ref()){ui.colored_label(amber_color(),e);}
             ui.add_space(8.);
             ui.horizontal(|ui|{
                 if ui.add_enabled(!busy && state.confirmed && allowed && state.selected.is_some(),crate::ui::controls::primary(text.wol_finish)).clicked(){action=Some(Action::Enable{adapter:state.selected.clone().unwrap(),confirmed:true});state.confirmed=false;}

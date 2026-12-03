@@ -213,7 +213,7 @@ impl RoomNotices {
             egui::Order::Foreground,
             egui::Id::new("picture-switch-scrim"),
         ));
-        painter.rect_filled(bounds, 0.0, theme::VIEWER_SCRIM);
+        painter.rect_filled(bounds, 0.0, theme::viewer_scrim_color());
         let center = bounds.center();
         let angle = (ctx.input(|i| i.time) * 6.0) as f32;
         let radius = 11.0;
@@ -223,13 +223,13 @@ impl RoomNotices {
                 pos2(center.x + radius * a.cos(), center.y - 14.0 + radius * a.sin())
             })
             .collect();
-        painter.add(egui::Shape::line(points, Stroke::new(2.5, theme::ACCENT)));
+        painter.add(egui::Shape::line(points, Stroke::new(2.5, theme::accent_color())));
         painter.text(
             pos2(center.x, center.y + 16.0),
             Align2::CENTER_CENTER,
             t().viewer.picture_switching,
             FontId::proportional(theme::BODY),
-            theme::TEXT,
+            theme::text_color(),
         );
     }
 
@@ -247,7 +247,7 @@ impl RoomNotices {
             let age = now.duration_since(*at);
             let left = SHOWN.saturating_sub(age);
             let alpha = (left.as_secs_f32() / FADE.as_secs_f32()).clamp(0.0, 1.0);
-            let galley = painter.layout_no_wrap(text.clone(), font.clone(), theme::TEXT);
+            let galley = painter.layout_no_wrap(text.clone(), font.clone(), theme::text_color());
             let width = (galley.size().x + PADDING * 2.0).min(bounds.width() - MARGIN * 2.0);
             let pill = Rect::from_center_size(
                 pos2(bounds.center().x, y + HEIGHT / 2.0),
@@ -256,8 +256,8 @@ impl RoomNotices {
             painter.rect(
                 pill,
                 theme::PANEL_RADIUS,
-                theme::BG.gamma_multiply(0.92 * alpha),
-                Stroke::new(1.0, theme::LINE.gamma_multiply(alpha)),
+                theme::bg_color().gamma_multiply(0.92 * alpha),
+                Stroke::new(1.0, theme::line_color().gamma_multiply(alpha)),
                 egui::StrokeKind::Inside,
             );
             painter.galley(

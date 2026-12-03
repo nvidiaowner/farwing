@@ -306,6 +306,7 @@ pub(super) fn capture_loop(
             && wanted.sending
             && !replaced;
         let own_peak = link.media_rate.min(bounds.maximum);
+        membership.set_idle(wanted.viewer_idle && source.screen().is_some());
         membership.vote(SendControl::vote(own_active, bounds, link, wanted.fps));
         if let Some(group) = membership.aggregate().filter(|group| group.fps > 0) {
             wanted.fps = group.fps;

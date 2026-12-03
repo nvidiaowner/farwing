@@ -9,7 +9,7 @@ use crate::application::app::controlled_caption::ParticipantAction;
 use crate::transport::direct::managed::{self, Action, HostDirect};
 
 fn detail(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(RichText::new(text).size(theme::SMALL).color(MUTED)).wrap());
+    ui.add(egui::Label::new(RichText::new(text).size(theme::SMALL).color(muted_color())).wrap());
 }
 
 /// The identity card's columns: what a row is, its value, what that means.
@@ -31,7 +31,7 @@ fn label_column(ui: &egui::Ui) -> f32 {
     .into_iter()
     .map(|label| {
         ui.painter()
-            .layout_no_wrap(label.into(), FontId::proportional(theme::BODY), MUTED)
+            .layout_no_wrap(label.into(), FontId::proportional(theme::BODY), muted_color())
             .size()
             .x
             + 12.0
@@ -53,7 +53,7 @@ fn field(
             egui::Layout::left_to_right(Align::Center),
             |ui| {
                 ui.set_min_size(vec2(label_width, theme::CONTROL_HEIGHT));
-                ui.label(RichText::new(label).color(MUTED));
+                ui.label(RichText::new(label).color(muted_color()));
             },
         );
         let width = (ui.available_width() - ACTION_COLUMN).max(VALUE_COLUMN);
@@ -160,7 +160,7 @@ impl DeviceCenterApp {
             ui.horizontal(|ui| {
                 let (dot, _) = ui.allocate_exact_size(vec2(10.0, 20.0), Sense::hover());
                 ui.painter()
-                    .circle_filled(dot.center(), 4.5, if allowed { GREEN } else { MUTED });
+                    .circle_filled(dot.center(), 4.5, if allowed { green_color() } else { muted_color() });
                 ui.label(
                     RichText::new(
                         identity
@@ -171,7 +171,7 @@ impl DeviceCenterApp {
                         .strong(),
                 );
                 if managed::managed() {
-                    cards::chip(ui, text.background_service, BLUE);
+                    cards::chip(ui, text.background_service, blue_color());
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     changed = crate::ui::controls::service_switch(ui, &mut allowed).changed();
@@ -319,7 +319,7 @@ impl DeviceCenterApp {
                     .is_some_and(|h| h.trusted);
             let mut edit = false;
             let mut remove = false;
-            let paired_chip = [(text.paired, GREEN)];
+            let paired_chip = [(text.paired, green_color())];
             let detail = format!(
                 "ID {} · {}",
                 crate::account::api::device_id_text(&device.device_id),
@@ -380,12 +380,12 @@ impl DeviceCenterApp {
                 ui.horizontal(|ui| {
                     ui.set_min_height(theme::CONTROL_HEIGHT);
                     ui.label(RichText::new(text.other_account_devices).strong());
-                    cards::chip(ui, text.full_control, GREEN);
+                    cards::chip(ui, text.full_control, green_color());
                 });
                 ui.horizontal(|ui| {
                     ui.set_min_height(theme::CONTROL_HEIGHT);
                     ui.label(RichText::new(text.friends).strong());
-                    cards::chip(ui, text.as_granted, AMBER);
+                    cards::chip(ui, text.as_granted, amber_color());
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         friends = ui
                             .add(crate::ui::controls::secondary(text.manage_friends))

@@ -42,7 +42,7 @@ impl DeviceCenterApp {
                             std::env::consts::ARCH
                         ))
                         .size(crate::ui::theme::SMALL)
-                        .color(MUTED),
+                        .color(muted_color()),
                     );
                 });
             });
@@ -64,7 +64,7 @@ impl DeviceCenterApp {
             ui.label(
                 RichText::new(text.ffmpeg_notice)
                     .size(crate::ui::theme::COMPACT_TEXT)
-                    .color(MUTED),
+                    .color(muted_color()),
             );
             ui.horizontal_wrapped(|ui| {
                 if ui.link(text.license_notice).clicked() {
@@ -161,12 +161,12 @@ impl DeviceCenterApp {
         );
         let beta = self.updates.allow_prerelease();
         let (message, color, destination) = match &self.updates.state {
-            State::Checking => ((text.update_checking)(beta), MUTED, None),
-            State::Current => ((text.update_current)(beta), GREEN, None),
-            State::Ahead => ((text.update_ahead)(beta), MUTED, None),
-            State::NoRelease => ((text.update_none)(beta), MUTED, None),
-            State::Unreachable => (Blocker::Unreachable.reason().into(), MUTED, None),
-            State::Failed(_) => (text.update_check_failed.into(), MUTED, None),
+            State::Checking => ((text.update_checking)(beta), muted_color(), None),
+            State::Current => ((text.update_current)(beta), green_color(), None),
+            State::Ahead => ((text.update_ahead)(beta), muted_color(), None),
+            State::NoRelease => ((text.update_none)(beta), muted_color(), None),
+            State::Unreachable => (Blocker::Unreachable.reason().into(), muted_color(), None),
+            State::Failed(_) => (text.update_check_failed.into(), muted_color(), None),
             State::Available {
                 version,
                 url,
@@ -178,7 +178,7 @@ impl DeviceCenterApp {
                 } else {
                     (text.update_found_release)(version)
                 },
-                BLUE,
+                blue_color(),
                 Some(url.clone()),
             ),
         };
@@ -229,7 +229,7 @@ impl DeviceCenterApp {
             }
         });
         if let Some(error) = &self.updates.settings_error {
-            ui.colored_label(AMBER, error);
+            ui.colored_label(amber_color(), error);
         }
     }
 }

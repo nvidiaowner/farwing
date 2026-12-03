@@ -56,7 +56,7 @@ pub(super) fn show(ctx: &egui::Context, health: &Assessment, bounds: Rect) {
             1.0
         };
         let color = if alert.historical {
-            crate::ui::theme::MUTED
+            crate::ui::theme::muted_color()
         } else {
             super::hud::health_color(Some(alert.level))
         };

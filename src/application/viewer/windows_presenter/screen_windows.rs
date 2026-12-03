@@ -947,6 +947,10 @@ impl ScreenWindows {
         if self.shutdown.load(Ordering::Acquire) || self.windows.is_empty() {
             return false;
         }
+        let foreground = self.windows.values().any(|slot| {
+            slot.window.has_focus() && !slot.window.is_minimized().unwrap_or(false)
+        });
+        self.factory.set_idle(!foreground);
         let ids: Vec<_> = self.windows.keys().copied().collect();
         for id in &ids {
             let slot = self.windows.get_mut(id).expect("window exists");

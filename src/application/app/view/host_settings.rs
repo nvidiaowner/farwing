@@ -28,7 +28,7 @@ impl DeviceCenterApp {
             self.notifications.set_mode(mode);
         }
         if let Some(error) = &self.notifications.error {
-            ui.label(egui::RichText::new(error).color(theme::AMBER));
+            ui.label(egui::RichText::new(error).color(theme::amber_color()));
             if ui.button(text.retry_notifications).clicked() {
                 self.notifications.set_mode(mode);
             }
@@ -184,10 +184,10 @@ impl DeviceCenterApp {
         }
         let status = host.status();
         if let Some(error) = status.clipboard.error {
-            ui.colored_label(RED, error);
+            ui.colored_label(red_color(), error);
         }
         if let Some(message) = status.power_message {
-            ui.label(RichText::new(message).small().color(MUTED));
+            ui.label(RichText::new(message).small().color(muted_color()));
         }
     }
     /// The background service, as it matters to others connecting.
@@ -295,7 +295,7 @@ impl DeviceCenterApp {
                 }
             }
             if let Some(error) = host.status().microphone.routing_error {
-                ui.colored_label(RED, error);
+                ui.colored_label(red_color(), error);
             }
             let original_device = host.audio_device();
             let mut selected_device = original_device.clone();
@@ -336,7 +336,7 @@ impl DeviceCenterApp {
                             ui.add_enabled(false, egui::Label::new(&selected_name));
                         }
                         if let Some(error) = &inventory.error {
-                            ui.colored_label(RED, error);
+                            ui.colored_label(red_color(), error);
                         } else if inventory.pending && inventory.updated.is_none() {
                             ui.label(text.reading_devices);
                         } else if inventory.devices.is_empty() {
@@ -517,7 +517,7 @@ impl DeviceCenterApp {
         if crate::ui::controls::status_row(
             ui,
             &message,
-            if status.connected { GREEN } else { MUTED },
+            if status.connected { green_color() } else { muted_color() },
             action,
         ) && let Some(host) = host.as_ref()
         {

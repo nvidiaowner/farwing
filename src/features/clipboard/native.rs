@@ -363,6 +363,8 @@ fn process(command: Command) {
                 let links = formats::outgoing(&ids, true);
                 let source = Arc::new(LocalSource {
                     object: None,
+                    bitmap_dib: false,
+                    webp_source: None,
                     files: true,
                     prepared: Some(Arc::new(LocalFiles {
                         items: files.items,
@@ -463,6 +465,17 @@ fn set_offer(s: Arc<Inner>, epoch: u64, offer: u32, formats: Vec<wire::Format>) 
         .into_iter()
         .filter_map(|f| formats::incoming(f, s.file_allowed()))
         .collect();
+    if let Some(webp) = links.iter().find(|f| formats::webp(&f.wire.name)).cloned() {
+        // A bitmap consumer (including Chromium) need not understand WebP.
+        // Keep the wire request compressed, converting only at paste time.
+        for local in [8, 17, formats::register("PNG")] {
+            if let Some(existing) = links.iter_mut().find(|f| f.local == local) {
+                if local == 8 || local == 17 { existing.wire = webp.wire.clone(); }
+            } else {
+                links.push(Format { local, wire: webp.wire.clone() });
+            }
+        }
+    }
     let descriptor = formats::register("FileGroupDescriptorW");
     let is_files = links.iter().any(|f| f.local == descriptor);
     if is_files && s.file_allowed() {
@@ -621,6 +634,7 @@ fn describe(object: IDataObject) -> Result<(Arc<LocalSource>, Vec<(u32, String)>
     let enumeration = clipboard_retry(|| unsafe { object.EnumFormatEtc(DATADIR_GET.0 as u32) })?;
     let mut ids = Vec::new();
     let mut has_files = false;
+    let mut bitmap = false;
     for _ in 0..256 {
         let mut f = [FORMATETC::default()];
         let mut got = 0;
@@ -632,27 +646,51 @@ fn describe(object: IDataObject) -> Result<(Arc<LocalSource>, Vec<(u32, String)>
         }
         let id = f[0].cfFormat as u32;
         let name = formats::name(id);
+        bitmap |= id == 2 && f[0].tymed & TYMED_GDI.0 as u32 != 0;
         if id == 15 || name == "FileGroupDescriptorW" {
             has_files = true;
         }
-        if f[0].tymed & (TYMED_HGLOBAL.0 | TYMED_ENHMF.0) as u32 != 0
+        if (f[0].tymed & (TYMED_HGLOBAL.0 | TYMED_ENHMF.0) as u32 != 0
+            || ((formats::image(id, &name) || formats::rich_text(&name)) && f[0].tymed & TYMED_ISTREAM.0 as u32 != 0))
             && formats::supported(id, &name, false)
             && !ids.iter().any(|(i, _)| *i == id)
         {
             ids.push((id, name));
         }
     }
+    // A GDI bitmap handle is process-local. Offer a device-independent bitmap
+    // when the OLE source doesn't already advertise CF_DIB.
+    let bitmap_dib = bitmap && !ids.iter().any(|(id, _)| *id == 8);
+    if bitmap_dib { ids.push((8, String::new())); }
     if has_files {
-        ids = vec![
+        // Some editors advertise a file representation alongside formatted text.
+        // Do not publish shell-private formats or path-only text from Explorer.
+        if ids.iter().any(|(_, name)| formats::rich_text(name)) {
+            ids.retain(|(id, name)| matches!(id, 1 | 7 | 8 | 13 | 16 | 17)
+                || formats::rich_text(name) || formats::image(*id, name));
+        } else {
+            ids.retain(|(id, name)| formats::image(*id, name));
+        }
+        ids.extend([
             (
                 formats::register("FileGroupDescriptorW"),
                 "FileGroupDescriptorW".into(),
             ),
             (formats::register("FileContents"), "FileContents".into()),
-        ];
+        ]);
+    }
+    let webp_source = if ids.iter().any(|(_, name)| formats::webp(name)) { None } else {
+        ids.iter().filter(|(id, name)| formats::image(*id, name))
+            .min_by_key(|(id, _)| match id { 17 => 1, 8 => 2, _ => 0 })
+            .cloned()
+    };
+    if webp_source.is_some() {
+        ids.push((formats::register("image/webp"), "image/webp".into()));
     }
     let source = Arc::new(LocalSource {
+        webp_source,
         object: Some(object),
+        bitmap_dib,
         files: has_files,
         prepared: None,
     });
@@ -761,14 +799,100 @@ fn memory_medium(bytes: &[u8]) -> windows::core::Result<STGMEDIUM> {
         })
     }
 }
+#[path = "image.rs"]
+mod clipboard_image;
+
+fn bitmap_dib_bytes(bitmap: HBITMAP) -> Result<Vec<u8>> {
+    let mut source = BITMAP::default();
+    ensure!(unsafe { GetObjectW(bitmap.into(), size_of::<BITMAP>() as i32,
+        Some((&raw mut source).cast())) } != 0, "invalid clipboard bitmap");
+    let (width, height) = (usize::try_from(source.bmWidth)?, usize::try_from(source.bmHeight)?);
+    // Opaque 24-bit BGR, rows aligned to DWORD boundaries.
+    let stride = (width * 3).next_multiple_of(4);
+    let header = size_of::<BITMAPINFOHEADER>();
+    ensure!(width > 0 && height > 0 && stride <= (MAX_DATA - header) / height,
+        "{}", t().features.clipboard_over_budget);
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader.biSize = header as u32;
+    info.bmiHeader.biWidth = source.bmWidth;
+    info.bmiHeader.biHeight = source.bmHeight;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 24;
+    let mut bytes = vec![0; header + stride * height];
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        ensure!(!dc.is_invalid(), "create clipboard bitmap DC");
+        let rows = GetDIBits(dc, bitmap, 0, height as u32,
+            Some(bytes.as_mut_ptr().add(header).cast()), &mut info, DIB_RGB_COLORS);
+        let _ = DeleteDC(dc);
+        ensure!(rows == height as i32, "incomplete clipboard bitmap");
+        std::ptr::copy_nonoverlapping((&raw const info.bmiHeader).cast::<u8>(), bytes.as_mut_ptr(), header);
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn clipboard_bitmap_is_a_pasteable_padded_dib() {
+    let pixels = [0u8, 0, 255, 0];
+    unsafe {
+        let h = CreateBitmap(1, 1, 1, 32, Some(pixels.as_ptr().cast()));
+        assert!(!h.is_invalid());
+        let dib = bitmap_dib_bytes(h).unwrap();
+        let _ = DeleteObject(h.into());
+        assert_eq!(&dib[0..4], &40u32.to_le_bytes());
+        assert_eq!(&dib[14..16], &24u16.to_le_bytes());
+        assert_eq!(dib.len(), 44);
+        assert_eq!(&dib[40..43], &[0, 0, 255]);
+    }
+}
+
+fn rich_stream_bytes(stream: &IStream) -> Result<Vec<u8>> {
+    unsafe { stream.Seek(0, STREAM_SEEK_SET, None)?; }
+    let mut data = Vec::new();
+    let mut block = [0u8; 16 * 1024];
+    loop {
+        let mut got = 0;
+        let status = unsafe { stream.Read(block.as_mut_ptr().cast(), block.len() as u32, Some(&mut got)) };
+        status.ok()?;
+        ensure!(data.len() + got as usize <= MAX_DATA, "{}", t().features.clipboard_over_budget);
+        data.extend_from_slice(&block[..got as usize]);
+        if got == 0 || status == S_FALSE { return Ok(data); }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rich_stream_keeps_every_byte_after_source_position_changes() {
+    let bytes = [br"{\rtf1 ".as_slice(), &vec![b'x'; 32769], b"}"].concat();
+    let stream = unsafe { SHCreateMemStream(Some(&bytes)) }.unwrap();
+    unsafe { stream.Seek(47, STREAM_SEEK_SET, None) }.unwrap();
+    assert_eq!(rich_stream_bytes(&stream).unwrap(), bytes);
+}
+
 struct LocalSource {
+    webp_source: Option<(u32, String)>,
+    bitmap_dib: bool,
     object: Option<IDataObject>,
     files: bool,
     prepared: Option<Arc<LocalFiles>>,
 }
 impl LocalSource {
     fn data(&self, format: &Format) -> Result<Vec<u8>> {
-        ensure!(!self.files, "{}", t().features.clipboard_files_need_request);
+        ensure!(!formats::file_format(format.local, &format.wire.name), "{}", t().features.clipboard_files_need_request);
+        if formats::webp(&format.wire.name) && let Some((id, name)) = &self.webp_source {
+            let original = Format { local: *id, wire: wire::Format { id: *id, name: name.clone() } };
+            let bytes = self.native_data(&original)?;
+            return clipboard_image::to_webp(&bytes, *id);
+        }
+        self.native_data(format)
+    }
+    fn native_data(&self, format: &Format) -> Result<Vec<u8>> {
+        if self.bitmap_dib && format.local == 8 {
+            let object = self.object.as_ref().expect("bitmap from an OLE source");
+            let medium = get_medium(object, 2, -1, TYMED_GDI.0 as u32)?;
+            return bitmap_dib_bytes(unsafe { medium.0.u.hBitmap });
+        }
         let kind = if matches!(format.local, 14 | 0x8e) {
             TYMED_ENHMF
         } else {
@@ -780,8 +904,17 @@ impl LocalSource {
                 .ok_or_else(|| anyhow!("{}", t().features.clipboard_source_no_text))?,
             format.local,
             -1,
-            kind.0 as u32,
+            if formats::image(format.local, &format.wire.name) || formats::rich_text(&format.wire.name) {
+                (TYMED_HGLOBAL.0 | TYMED_ISTREAM.0) as u32
+            } else {
+                kind.0 as u32
+            },
         )?;
+        if medium.0.tymed == TYMED_ISTREAM.0 as u32 {
+            let stream = unsafe { medium.0.u.pstm.as_ref() }
+                .ok_or_else(|| anyhow!("{}", t().features.clipboard_no_file_stream))?;
+            return rich_stream_bytes(stream);
+        }
         Ok(if kind == TYMED_ENHMF {
             unsafe {
                 let h = medium.0.u.hEnhMetaFile;
@@ -1559,6 +1692,11 @@ impl IDataObject_Impl for RemoteData_Impl {
                     .data(self.offer.epoch, self.offer.offer, &f.wire)
                     .map_err(com_error)?;
                 self.offer.valid().map_err(com_error)?;
+                let data = if formats::webp(&f.wire.name) && !formats::webp(&formats::name(id)) {
+                    clipboard_image::from_webp(&data, id).map_err(com_error)?
+                } else {
+                    data
+                };
                 {
                     let mut cache = lock(&self.offer.cached);
                     if cache.values().map(Vec::len).sum::<usize>() + data.len() <= MAX_DATA {

@@ -791,7 +791,7 @@ impl App for Popup {
         }
         // The card frames do not cover the complete native surface while its
         // size changes. Paint the window too, including any scroll-area gutter.
-        ui.painter().rect_filled(ui.max_rect(), 0., theme::BG);
+        ui.painter().rect_filled(ui.max_rect(), 0., theme::bg_color());
         ui.spacing_mut().item_spacing.y = 0.;
         let content = egui::ScrollArea::vertical()
             .auto_shrink([false, true])
@@ -802,7 +802,7 @@ impl App for Popup {
                             egui::vec2(ui.available_width(), 1.),
                             egui::Sense::hover(),
                         );
-                        ui.painter().rect_filled(rect, 0., theme::LINE);
+                        ui.painter().rect_filled(rect, 0., theme::line_color());
                     }
                     if let Some(verb) = controls::host_notice(ui, card) {
                         let _ = self.sender.send(Action {

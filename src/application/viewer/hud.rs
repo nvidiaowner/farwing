@@ -69,6 +69,7 @@ pub(super) fn show_compact_performance(
                         &format!("{:.1} Mbps", stats.bitrate_mbps),
                         egui::Color32::WHITE,
                     );
+                    compact_hud_line(ui, &session_traffic(stats), egui::Color32::WHITE);
                     let text = &crate::i18n::t().viewer;
                     compact_hud_line(
                         ui,
@@ -97,6 +98,17 @@ pub(super) fn show_compact_performance(
                 compact_audio_meter(ui, audio, text.response.rect.height());
             });
         });
+}
+
+pub(super) fn session_traffic(stats: &PerformanceSnapshot) -> String {
+    let mut value = stats.session_traffic_bytes as f64;
+    let mut unit = "B";
+    for next in ["KiB", "MiB", "GiB", "TiB"] {
+        if value < 1024.0 { break; }
+        value /= 1024.0;
+        unit = next;
+    }
+    format!("{} {value:.1} {unit}", t().viewer.session_traffic)
 }
 
 pub(super) fn compact_audio_meter(
@@ -139,7 +151,7 @@ pub(super) fn compact_audio_meter(
         egui::Sense::hover(),
     );
     let painter = ui.painter();
-    let ink = crate::ui::theme::MUTED;
+    let ink = crate::ui::theme::muted_color();
     let font = egui::FontId::monospace(7.5);
     let top = rect.top() + 12.0;
     let bottom = rect.bottom() - 4.0;
@@ -157,9 +169,9 @@ pub(super) fn compact_audio_meter(
         for segment in 0..24 {
             let color = if fill[channel] * 24.0 > segment as f32 {
                 match segment {
-                    22.. => crate::ui::theme::RED,
-                    17..=21 => crate::ui::theme::AMBER,
-                    _ => crate::ui::theme::GREEN,
+                    22.. => crate::ui::theme::red_color(),
+                    17..=21 => crate::ui::theme::amber_color(),
+                    _ => crate::ui::theme::green_color(),
                 }
             } else {
                 egui::Color32::from_white_alpha(24)
@@ -177,7 +189,7 @@ pub(super) fn compact_audio_meter(
             let y = y_at(peaks[channel].0);
             painter.line_segment(
                 [egui::pos2(left, y), egui::pos2(left + 5.0, y)],
-                egui::Stroke::new(1.0, crate::ui::theme::TEXT),
+                egui::Stroke::new(1.0, crate::ui::theme::text_color()),
             );
         }
     }
@@ -195,7 +207,7 @@ pub(super) fn compact_audio_meter(
                 egui::pos2(rect.left() + 16.0, y),
                 egui::pos2(rect.left() + 18.0, y),
             ],
-            egui::Stroke::new(1.0, crate::ui::theme::DISABLED),
+            egui::Stroke::new(1.0, crate::ui::theme::disabled_color()),
         );
         painter.text(
             egui::pos2(rect.right(), y),
@@ -267,20 +279,20 @@ pub(super) fn health_color(level: Option<Level>) -> egui::Color32 {
         Some(Level::Normal) => good_color(),
         Some(Level::Warning) => warning_color(),
         Some(Level::Bad) => bad_color(),
-        None => crate::ui::theme::MUTED,
+        None => crate::ui::theme::muted_color(),
     }
 }
 
 pub(super) fn good_color() -> egui::Color32 {
-    crate::ui::theme::GREEN
+    crate::ui::theme::green_color()
 }
 
 pub(super) fn warning_color() -> egui::Color32 {
-    crate::ui::theme::AMBER
+    crate::ui::theme::amber_color()
 }
 
 pub(super) fn bad_color() -> egui::Color32 {
-    crate::ui::theme::RED
+    crate::ui::theme::red_color()
 }
 
 pub(super) fn format_optional_ms(value: Option<f64>) -> String {

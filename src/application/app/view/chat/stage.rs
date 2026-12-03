@@ -13,7 +13,7 @@ use super::parts::{self, Glyph};
 use crate::features::chat::ChatService;
 use crate::features::chat::state::ChatState;
 use crate::i18n::t;
-use crate::ui::theme::{LINE, MUTED, SURFACE, TEXT};
+use crate::ui::theme::{line_color, muted_color, surface_color, text_color};
 use egui::{Align, Color32, Rect, RichText, Sense, Stroke, vec2};
 use farwing_protocol::chat::{Id, VoiceScreen, track};
 use std::time::{Duration, Instant};
@@ -295,7 +295,7 @@ pub(super) fn stage(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, ch
     }
     let rect = ui.max_rect();
     ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(12, 14, 18));
-    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, LINE));
+    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, line_color()));
     let focused = chat_ui
         .stage
         .focus
@@ -366,26 +366,26 @@ fn speaker(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut ChatUi, all: &[S
 /// One small picture; a click shows it large.
 fn tile(ui: &mut egui::Ui, chat: &ChatService, chat_ui: &mut ChatUi, s: &Source, rect: Rect, call: bool) {
     let response = ui.interact(rect, ui.id().with(("stage-tile", s.participant, s.kind, s.mine)), Sense::click());
-    ui.painter().rect_filled(rect, 6.0, SURFACE);
+    ui.painter().rect_filled(rect, 6.0, surface_color());
     // A channel's screens come once opened; a call's come anyway.
     let shown =
         (s.kind == Kind::Camera || call || s.mine) && paint_picture(ui, chat, s, rect.shrink(1.0), false, false, call).is_some();
     if !shown {
         let glyph = if s.kind == Kind::Screen { Glyph::Screen } else { Glyph::Camera };
         let icon = Rect::from_center_size(rect.center() - vec2(0.0, 10.0), vec2(26.0, 26.0));
-        parts::paint_glyph(ui.painter(), icon, glyph, MUTED);
+        parts::paint_glyph(ui.painter(), icon, glyph, muted_color());
         if s.kind == Kind::Screen && !s.mine && !call {
             ui.painter().text(
                 rect.center() + vec2(0.0, 16.0),
                 egui::Align2::CENTER_CENTER,
                 t().voice.watch,
                 egui::FontId::proportional(12.5),
-                TEXT,
+                text_color(),
             );
         }
     }
     if response.hovered() {
-        ui.painter().rect_stroke(rect, 6.0, Stroke::new(1.5, crate::ui::theme::ACCENT), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, 6.0, Stroke::new(1.5, crate::ui::theme::accent_color()), egui::StrokeKind::Inside);
     }
     name_line(ui, rect, &s.name, s.kind == Kind::Screen);
     if response.clicked() {
@@ -442,7 +442,7 @@ fn large(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui: &mut
                 let (live, _) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
                 parts::paint_live(ui.painter(), live.right_center());
             }
-            ui.add(egui::Label::new(RichText::new(&s.name).color(TEXT)).truncate());
+            ui.add(egui::Label::new(RichText::new(&s.name).color(text_color())).truncate());
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let (label, on) = if chat_ui.stage.theater { (v.exit_fullscreen, true) } else { (v.fullscreen, false) };
                 if ui.add(egui::Button::new(label)).clicked() {

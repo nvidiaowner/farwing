@@ -247,6 +247,17 @@ impl Screens {
     /// The controller's decode health; caps the frame rate of every stream
     /// while its decoder falls behind.
     pub(crate) fn receiver_stats(&mut self, stats: &crate::features::stream_control::wire::ReceiverStats) {
+        if self.base.viewer_idle != stats.viewer_idle {
+            self.base.viewer_idle = stats.viewer_idle;
+            for slot in &self.slots {
+                lock(&slot.config).viewer_idle = stats.viewer_idle;
+            }
+            if let Some(key) = self.lease.participant() {
+                crate::features::host::forwarding::set_eligible(key, !stats.viewer_idle);
+            }
+            tracing::info!(idle = stats.viewer_idle, "viewer desktop activity changed");
+        }
+        if stats.viewer_idle || stats.receive_fps <= 0.0 { return; }
         let cap = self
             .receiver
             .report(stats.receive_fps, stats.decode_fps, stats.decode_delay_ms);
@@ -287,7 +298,7 @@ impl Screens {
     fn watching(&self, watching: bool) {
         if let Some(key) = self.lease.participant() {
             crate::features::host::participants::set_watching(key, watching);
-            crate::features::host::forwarding::set_eligible(key, watching);
+            crate::features::host::forwarding::set_eligible(key, watching && !self.base.viewer_idle);
         }
     }
     pub(crate) async fn resume_capture(&mut self) -> Result<()> {

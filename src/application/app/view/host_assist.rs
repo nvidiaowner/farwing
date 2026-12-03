@@ -90,7 +90,7 @@ fn access_code_card(
                     crate::ui::controls::service_switch(ui, &mut action.enabled);
                 });
                 action.settings =
-                    glyph(ui, Icon::Settings, text.access_code_settings, MUTED).clicked();
+                    glyph(ui, Icon::Settings, text.access_code_settings, muted_color()).clicked();
             });
         });
         let enabled = allowed && action.enabled;
@@ -110,7 +110,7 @@ fn access_code_card(
                 } else {
                     settings.passwords.label()
                 };
-                ui.label(RichText::new(label).color(MUTED));
+                ui.label(RichText::new(label).color(muted_color()));
                 let code = if !settings.mode.needs_password() {
                     text.no_access_code_needed
                 } else if *show_code && enabled {
@@ -125,7 +125,7 @@ fn access_code_card(
                     RichText::new(code)
                         .monospace()
                         .size(theme::DIALOG_TITLE)
-                        .color(if enabled { TEXT } else { MUTED }),
+                        .color(if enabled { text_color() } else { muted_color() }),
                     (enabled && settings.mode.needs_password() && !password.is_empty())
                         .then_some(password.as_str()),
                     text.copy_access_code,
@@ -138,7 +138,7 @@ fn access_code_card(
                     if settings.passwords.random() {
                         action.refresh = ui
                             .add_enabled_ui(enabled && !saving, |ui| {
-                                glyph(ui, Icon::Refresh, text.new_temporary_code, MUTED)
+                                glyph(ui, Icon::Refresh, text.new_temporary_code, muted_color())
                             })
                             .inner
                             .clicked();
@@ -181,20 +181,20 @@ fn access_code_card(
                 ui.label(
                     RichText::new((text.guests_can_in_mode)(settings.mode.label()))
                         .size(theme::SMALL)
-                        .color(MUTED),
+                        .color(muted_color()),
                 );
                 super::cards::caps_icons(ui, &settings.grants(), text.no_permissions);
             });
         }
         if action.enabled && !allowed {
-            ui.colored_label(AMBER, text.allow_connections_off);
+            ui.colored_label(amber_color(), text.allow_connections_off);
         }
         if let Some(error) = save_error {
-            ui.colored_label(AMBER, (text.settings_not_saved)(error));
+            ui.colored_label(amber_color(), (text.settings_not_saved)(error));
         }
         if let Some(error) = &snapshot.error {
             ui.horizontal(|ui| {
-                ui.colored_label(AMBER, error);
+                ui.colored_label(amber_color(), error);
                 action.retry = ui.add(crate::ui::controls::secondary(t().common.retry)).clicked();
             });
         }
@@ -312,9 +312,9 @@ impl DeviceCenterApp {
                 let valid = Settings::valid_custom_code(&editor.code);
                 let matching = editor.code == editor.confirmation;
                 if !editor.code.is_empty() && !valid {
-                    ui.colored_label(AMBER, text.code_rule);
+                    ui.colored_label(amber_color(), text.code_rule);
                 } else if !editor.confirmation.is_empty() && !matching {
-                    ui.colored_label(AMBER, text.codes_dont_match);
+                    ui.colored_label(amber_color(), text.codes_dont_match);
                 }
                 let (accept, dismiss) = crate::ui::controls::dialog_actions(
                     ui,
@@ -370,7 +370,7 @@ impl DeviceCenterApp {
                     true,
                 );
                 ui.add_enabled_ui(!host.status().saving, |ui| {
-                    ui.label(RichText::new(text.guest_connection_method).color(MUTED));
+                    ui.label(RichText::new(text.guest_connection_method).color(muted_color()));
                     egui::ComboBox::from_id_salt("host-assist-mode")
                         .width(ui.available_width())
                         .selected_text(settings.mode.label())
@@ -381,7 +381,7 @@ impl DeviceCenterApp {
                         });
                     if settings.mode.needs_password() {
                         ui.add_space(12.0);
-                        ui.label(RichText::new(text.access_code_type).color(MUTED));
+                        ui.label(RichText::new(text.access_code_type).color(muted_color()));
                         let mut selected = settings.passwords;
                         egui::ComboBox::from_id_salt("host-assist-passwords")
                             .width(ui.available_width())
@@ -400,7 +400,7 @@ impl DeviceCenterApp {
                         }
                         if settings.passwords.random() {
                             ui.add_space(12.0);
-                            ui.label(RichText::new(text.code_rotation).color(MUTED));
+                            ui.label(RichText::new(text.code_rotation).color(muted_color()));
                             let mut rotation = settings.rotation;
                             egui::ComboBox::from_id_salt("host-assist-rotation")
                                 .width(ui.available_width())
@@ -427,7 +427,7 @@ impl DeviceCenterApp {
                                 } else {
                                     text.set
                                 })
-                                .color(MUTED),
+                                .color(muted_color()),
                             );
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 if ui
@@ -452,7 +452,7 @@ impl DeviceCenterApp {
                         });
                     }
                     ui.add_space(12.0);
-                    ui.label(RichText::new(text.guests_can).color(MUTED));
+                    ui.label(RichText::new(text.guests_can).color(muted_color()));
                     let current = settings.grants();
                     let mut chosen = current.clone();
                     ui.horizontal_wrapped(|ui| {
