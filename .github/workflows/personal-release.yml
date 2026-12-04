@@ -52,15 +52,26 @@ jobs:
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
           cargo +1.100.0 dist --native
 
+      - name: Retain the verified executable
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          path: target/dist/native/Farwing-v${{ steps.version.outputs.version }}-windows-x86_64.exe
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Publish GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
           $asset = "target/dist/native/Farwing-v${env:VERSION}-windows-x86_64.exe"
+          $notes = git for-each-ref --format='%(contents)' "refs/tags/$env:GITHUB_REF_NAME"
+          $notesFile = Join-Path $env:RUNNER_TEMP 'farwing-release-notes.md'
+          $notes | Set-Content -LiteralPath $notesFile -Encoding utf8
           $channel = @()
           if (($env:VERSION -split '\+', 2)[0] -like '*-*') {
             $channel += '--prerelease'
           }
-          gh release create $env:GITHUB_REF_NAME $asset --repo $env:GITHUB_REPOSITORY --verify-tag --title "Farwing Personal v$env:VERSION" --notes-from-tag @channel
+          gh release create $env:GITHUB_REF_NAME $asset --repo $env:GITHUB_REPOSITORY --verify-tag --title "Farwing Personal v$env:VERSION" --notes-file $notesFile @channel
