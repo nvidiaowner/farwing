@@ -58,7 +58,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $asset = "target/dist/native/Farwing-v$env:VERSION-windows-x86_64.exe"
+          $asset = "target/dist/native/Farwing-v${env:VERSION}-windows-x86_64.exe"
           $channel = @()
           if (($env:VERSION -split '\+', 2)[0] -like '*-*') {
             $channel += '--prerelease'
