@@ -552,55 +552,23 @@ pub(super) fn show_stream_control_window(
         crate::ui::controls::DialogIcon::Error,
         mic.error.as_deref(),
     );
-    let audio = handle.audio();
-    crate::ui::controls::progress_notice(
-        ctx,
-        "audio-device-query",
-        t().viewer.audio_devices,
-        (state.open && state.page == Page::Audio && !audio.output_devices().loaded)
-            .then_some(t().viewer.reading_output_devices),
-    );
-    let audio_error = audio.snapshot().error;
-    if crate::ui::controls::observe_notice_action(
-        ctx,
-        "audio-output-error",
-        t().viewer.audio_output_problem,
-        crate::ui::controls::DialogIcon::Error,
-        audio_error.as_deref(),
-        t().common.retry,
-    ) == Some(true)
-    {
-        crate::ui::controls::clear_notice(ctx, "audio-output-error");
-        audio.retry();
-        let _ = audio.refresh_output_devices();
-    }
-    if crate::ui::controls::observe_notice_action(
-        ctx,
-        "audio-device-query-error",
-        t().viewer.audio_device_check_failed,
-        crate::ui::controls::DialogIcon::Error,
-        audio
-            .output_devices()
-            .error
-            .as_deref()
-            .filter(|_| state.open && state.page == Page::Audio),
-        t().viewer.check_again,
-    ) == Some(true)
-    {
-        crate::ui::controls::clear_notice(ctx, "audio-device-query-error");
-        state.local_error = audio
-            .refresh_output_devices()
-            .err()
-            .map(|error| error.to_string());
-    }
     let snapshot = handle.snapshot();
-    crate::ui::controls::observe_notice(
-        ctx,
-        "remote-input-error",
-        t().viewer.control_stopped,
-        crate::ui::controls::DialogIcon::Error,
-        snapshot.mouse_error.as_deref(),
-    );
+    if snapshot.control_intent {
+        if crate::ui::controls::observe_notice_action(
+            ctx,
+            "remote-input-error",
+            t().viewer.control_stopped,
+            crate::ui::controls::DialogIcon::Error,
+            snapshot.mouse_error.as_deref(),
+            t().viewer.retry_control,
+        ) == Some(true)
+        {
+            crate::ui::controls::clear_notice(ctx, "remote-input-error");
+            handle.set_control_intent(true);
+        }
+    } else {
+        crate::ui::controls::clear_notice(ctx, "remote-input-error");
+    }
     state.display.select_screen(screen_id);
     crate::ui::controls::progress_notice(
         ctx,
@@ -1033,9 +1001,17 @@ pub(super) fn show_stream_control_window(
                                 };
                                 if choose_output {
                                     state.page = Page::Audio;
-                                    state.local_error = audio.refresh_output_devices().err().map(|error| error.to_string());
+                                    let _ = audio.refresh_output_devices();
                                 }
-                                if audio_status.device.is_empty() && !audio_status.receiving {
+                                if audio_status.error.is_some()
+                                    && menu_row(ui, t().viewer.audio_output_problem, "", None, true, true).clicked()
+                                {
+                                    state.page = Page::Audio;
+                                    let _ = audio.refresh_output_devices();
+                                }
+                                if let Some(error) = audio_status.error.as_deref() {
+                                    volume_response.on_hover_text(error);
+                                } else if audio_status.device.is_empty() && !audio_status.receiving {
                                     volume_response.on_hover_text(t().viewer.waiting_for_audio);
                                 } else if !audio_status.device.is_empty() {
                                     volume_response.on_hover_text((t().viewer.audio_output)(&audio_status.device));
@@ -1077,10 +1053,31 @@ pub(super) fn show_stream_control_window(
                         let selected = audio.selected_output();
                         let outputs = audio.output_devices();
                         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                        if let Some(error) = audio.snapshot().error {
+                            ui.label(RichText::new(error).color(crate::ui::theme::amber_color()));
+                            if ui.add(crate::ui::controls::secondary(t().common.retry)).clicked() {
+                                audio.retry();
+                            }
+                            section_separator(ui);
+                        }
                         if menu_row(ui, t().viewer.follow_system_default, "", Some(selected.is_none()), true, false).clicked() {
                             audio.set_output_device(None);
                         }
                         section_separator(ui);
+                        if let Some(error) = &outputs.error {
+                            ui.label(RichText::new(error).color(crate::ui::theme::amber_color()));
+                            if ui.add(crate::ui::controls::secondary(t().viewer.check_again)).clicked() {
+                                let _ = audio.refresh_output_devices();
+                            }
+                        } else if !outputs.loaded {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(t().viewer.reading_output_devices);
+                            });
+                        } else if selected.as_ref().is_some_and(|id| !outputs.devices.iter().any(|device| &device.id == id)) {
+                            ui.label(RichText::new(t().viewer.selected_device_disconnected)
+                                .color(crate::ui::theme::amber_color()));
+                        }
                         egui::ScrollArea::vertical()
                             .id_salt("audio-output-devices")
                             .max_height((ctx.content_rect().height() - 250.0).clamp(100.0, 360.0))
@@ -1094,7 +1091,6 @@ pub(super) fn show_stream_control_window(
                                 if outputs.loaded && outputs.devices.is_empty() && outputs.error.is_none() {
                                     ui.label(RichText::new(t().viewer.no_output_devices).color(muted_color()));
                                 }
-crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", t().viewer.audio_device_disconnected, crate::ui::controls::DialogIcon::Warning, (outputs.loaded && selected.as_ref().is_some_and(|id| !outputs.devices.iter().any(|device| &device.id == id))).then_some(t().viewer.selected_device_disconnected));
                             });
                     }
                     Page::Advanced => {

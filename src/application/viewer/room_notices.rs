@@ -46,12 +46,80 @@ pub(crate) struct RoomNotices {
     /// The forwarding last seen (`Some(e2ee)` through the forwarder);
     /// `None` until the first look.
     forwarded: Option<Option<bool>>,
+    audio_output_failed: bool,
     shown: VecDeque<(Instant, String)>,
     /// The picture is held in a stall now.
     stalling: bool,
     stalls: VecDeque<Instant>,
     /// When a lower quality was last suggested, by the quality in use.
     suggested: BTreeMap<&'static str, Instant>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::viewer::stream_menu::{
+        LocalViewSettings, StreamControlUi, show_stream_control_window,
+    };
+    use crate::features::remote_input::MouseMode;
+    use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
+
+    #[test]
+    fn viewer_audio_failure_paints_a_notice_without_blocking_keyboard_control() {
+        let performance = PerformanceMonitor::new("auto");
+        let profile = ConnectionMediaOptions::default()
+            .resolve(LocalDisplayInfo::FALLBACK)
+            .unwrap();
+        let (control, _, _) = StreamControlHandle::new(profile, performance.clone());
+        control.set_control_intent(true);
+        let mouse = control.mouse();
+        mouse.set_ready(true);
+        mouse.enable(MouseMode::Smart, false).unwrap();
+        mouse.confirm_neutral(mouse.activation_generation());
+
+        // An unsupported receive format sets the same output error that an
+        // unavailable playback device reports to the viewer.
+        assert!(control.audio().select_source("audio/PCMU", 8000, 1).is_none());
+        assert!(control.audio().snapshot().error.is_some());
+
+        let ctx = egui::Context::default();
+        let mut room = RoomNotices::default();
+        let mut menu = StreamControlUi::default();
+        let mut view = LocalViewSettings {
+            performance_mode: crate::application::viewer::PerformancePanelMode::Compact,
+            performance_always_visible: true,
+            intercept_shortcuts: true,
+            system_command: None,
+        };
+        let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        let mut painted = false;
+        for _ in 0..2 {
+            let frame = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(bounds), ..Default::default() },
+                |ui| {
+                    room.show(ui.ctx(), &control, &performance, bounds);
+                    show_stream_control_window(
+                        ui.ctx(), &control, &mut menu, &mut view, 0, None, egui::Vec2::ZERO,
+                    );
+                    crate::ui::controls::show_notices(ui.ctx());
+                },
+            );
+            painted |= frame.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == t().viewer.audio_output_problem)
+            });
+        }
+        assert!(painted);
+        assert_eq!(room.shown.len(), 1);
+        assert_eq!(room.shown[0].1, t().viewer.audio_output_problem);
+        assert!(ctx.memory(|memory| memory.top_modal_layer().is_none()));
+        assert_eq!(mouse.mode(), MouseMode::Smart);
+        assert!(mouse.key(1, crate::platform::windows::input::keyboard::KEYBOARD | 0x04, true));
+
+        mouse.fail("input stopped".into());
+        assert!(control.snapshot().mouse_error.is_some());
+        control.set_control_intent(true);
+        assert!(control.snapshot().mouse_error.is_none());
+    }
 }
 
 impl RoomNotices {
@@ -66,6 +134,11 @@ impl RoomNotices {
     ) {
         let now = Instant::now();
         self.observe(control, now);
+        let audio_failed = control.audio().snapshot().error.is_some();
+        if audio_failed && !self.audio_output_failed {
+            self.push(now, t().viewer.audio_output_problem.to_owned());
+        }
+        self.audio_output_failed = audio_failed;
         self.watch_stalls(control, performance, now);
         // The stall watch runs while the picture stands still too.
         ctx.request_repaint_after(Duration::from_millis(250));

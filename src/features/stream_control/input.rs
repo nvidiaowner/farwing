@@ -91,6 +91,10 @@ impl StreamControlHandle {
             state.control_intent = control;
             if control {
                 state.restore_input_pending = state.mouse.mode() == MouseMode::View;
+                if state.restore_input_pending {
+                    // The old error's dialog would block the focused retry it offered.
+                    state.mouse.clear_error();
+                }
             }
         }
         if control {

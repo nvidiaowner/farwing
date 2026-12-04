@@ -574,6 +574,10 @@ impl RemoteInput {
     pub fn error(&self) -> Option<String> {
         self.lock().error.clone()
     }
+
+    pub(crate) fn clear_error(&self) {
+        self.lock().error = None;
+    }
     pub(crate) fn owner_holds_left(&self, owner: u64) -> bool {
         let s = self.lock();
         s.owner == Some(owner) && s.held[0]
