@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 mod settings;
 
 pub(super) const RELEASES_PAGE: &str = "https://github.com/nvidiaowner/farwing/releases";
-const RELEASES_API: &str = "https://api.github.com/repos/nvidiaowner/farwing/releases";
+const RELEASES_API: &str = "https://api.github.com/repos/nvidiaowner/farwing/releases?per_page=100";
 const TAG_PREFIX: &str = "personal-v";
 const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -202,15 +202,14 @@ async fn latest(allow_prerelease: bool) -> Result<State> {
         .get(RELEASES_API)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2026-03-10")
-        .query(&[("per_page", 100)])
         .send()
         .await
-        .context("GitHub Releases")?
+        .context(t().app.cant_get_version)?
         .error_for_status()
-        .context("GitHub Releases")?
+        .context(t().app.cant_get_version)?
         .json::<Vec<GitHubRelease>>()
         .await
-        .context("GitHub Releases")?;
+        .context(t().app.cant_get_version)?;
     release_state(releases, env!("CARGO_PKG_VERSION"), allow_prerelease)
 }
 

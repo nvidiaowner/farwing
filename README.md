@@ -13,6 +13,8 @@
 
 维护新版本时，同步提升 `Cargo.toml` 与 `Cargo.lock` 中的客户端版本并推送 `personal`。在该提交创建并推送 `personal-v<版本>` 标签（用注解写发行说明），GitHub Actions 会运行 `cargo dist --native` 并发布对应的 Windows EXE。在版本号中使用 `-beta.N` 会发布为预发行版。
 
+跟进上游时，从 [`djkcyl/farwing` 的 `next` 分支](https://github.com/djkcyl/farwing/tree/next)选取改动，在 `personal` 上验证后再发版。
+
 Farwing 是可自建、可独立部署的远程控制与桌面串流软件，定位类似 Moonlight 与 RustDesk：Windows 客户端、自建的 **Farwing Server** 和双方共享的 **Farwing Protocol**。
 
 | 组件 | 位置 | 说明 |
