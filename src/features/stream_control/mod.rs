@@ -315,6 +315,23 @@ impl ScreenBaseline {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum LocalDesktopControl {
+    #[default]
+    Available,
+    Suspended { restore: bool },
+    RestorePending,
+}
+
+impl LocalDesktopControl {
+    fn clear_restore(&mut self) {
+        *self = match *self {
+            Self::Suspended { .. } => Self::Suspended { restore: false },
+            _ => Self::Available,
+        };
+    }
+}
+
 struct StreamControlState {
     clipboard_files_allowed: bool,
     remote_upgrade: Option<crate::features::remote_upgrade::RemoteUpgrade>,
@@ -335,6 +352,7 @@ struct StreamControlState {
         tokio::sync::watch::Sender<Option<crate::features::viewing_settings::DevicePreferences>>,
     device_persistence_error: Option<String>,
     restore_input_pending: bool,
+    local_desktop_control: LocalDesktopControl,
     control_intent: bool,
     remote_cursor: crate::features::remote_cursor::RemoteCursorState,
     cursor_sync_needed: bool,
@@ -434,6 +452,7 @@ impl StreamControlHandle {
             device_preference_updates: tokio::sync::watch::channel(None).0,
             device_persistence_error: None,
             restore_input_pending: false,
+            local_desktop_control: LocalDesktopControl::Available,
             control_intent: false,
             remote_notice: None,
             remote_notices: 0,

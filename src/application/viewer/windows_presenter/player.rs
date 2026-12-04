@@ -453,6 +453,9 @@ impl ThreadedWindowsApp {
             );
         }
         if attentive
+            && window_hwnd(window).is_ok_and(|hwnd| {
+                hwnd == unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+            })
             && !self.stream_control.drag_drop().interactive()
             && let Err(error) = self.stream_control.restore_input_control()
         {

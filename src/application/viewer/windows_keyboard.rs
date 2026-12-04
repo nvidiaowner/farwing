@@ -16,6 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, KBDLLHOOKSTRUCT, MSG,
     PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT,
+    WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
 };
 
 use crate::features::remote_input::{MouseMode, RemoteInput};
@@ -314,11 +316,19 @@ pub(super) fn message(pointer: *const std::ffi::c_void) -> bool {
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
     );
     with_router(|r| {
-        if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_WTSSESSION_CHANGE
-            && matches!(msg.wParam.0, 2 | 4 | 6 | 7) // console/remote disconnect, logoff, lock
+        if msg.message == WM_WTSSESSION_CHANGE
             && r.windows.contains_key(&(msg.hwnd.0 as u64))
         {
-            r.suspend_desktop();
+            match msg.wParam.0 as u32 {
+                WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT | WTS_SESSION_LOGOFF
+                | WTS_SESSION_LOCK => r.suspend_desktop(),
+                WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT | WTS_SESSION_UNLOCK => {
+                    for control in r.windows.values() {
+                        control.resume_local_desktop();
+                    }
+                }
+                _ => {}
+            }
             return false;
         }
         if !key_message {
@@ -571,14 +581,10 @@ impl Router {
     }
 
     fn suspend_desktop(&mut self) {
-        // This is a control revocation, not a synthetic remote lock command.
+        // Suspend local routing, not the remote machine.
         // Release obligations already handed to transport remain in its queue.
         for control in self.windows.values() {
-            let state = control.snapshot();
-            if state.mouse_mode != MouseMode::View || state.mouse_pending {
-                let _ = control.suspend_mouse_control();
-            }
-            control.mouse().reconcile_keyboard_releases();
+            control.suspend_local_desktop();
         }
         self.clear();
         self.dispatch_down = [false; 256];
@@ -587,7 +593,7 @@ impl Router {
         self.native = NativeKeys::default();
         self.blocked = [false; 256];
         self.consumed = [false; 256];
-        tracing::debug!("local desktop transition revoked remote input");
+        tracing::debug!("local desktop transition cleared native input routing");
     }
     // One observation per stage/source/activation. No per-event keys or text.
     fn diagnostic(&mut self, stage: u8, injected: bool, reason: &'static str) {
