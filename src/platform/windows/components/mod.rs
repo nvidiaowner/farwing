@@ -3,6 +3,7 @@ pub(crate) mod application;
 pub(crate) mod driver;
 pub(crate) mod files;
 pub(crate) mod suite;
+pub(crate) mod update;
 use crate::i18n::t;
 use anyhow::{Context, Result, ensure};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -313,24 +314,6 @@ pub(crate) fn request(
     allow_sas: bool,
     removal: RemovalOptions,
 ) -> Result<bool> {
-    request_with_resume(kind, operation, allow_sas, removal, true)
-}
-pub(crate) fn request_update(resume: bool) -> Result<bool> {
-    request_with_resume(
-        Kind::Suite,
-        Operation::Install,
-        false,
-        Default::default(),
-        resume,
-    )
-}
-fn request_with_resume(
-    kind: Kind,
-    operation: Operation,
-    allow_sas: bool,
-    removal: RemovalOptions,
-    resume: bool,
-) -> Result<bool> {
     removal.validate(kind, operation)?;
     ensure!(
         MAINTENANCE
@@ -349,7 +332,7 @@ fn request_with_resume(
         return application::request_uninstall(removal);
     }
     if kind == Kind::Suite {
-        return suite::request(operation, allow_sas, removal, resume);
+        return suite::request(operation, allow_sas, removal);
     }
     if kind == Kind::AudioDriver {
         return elevate(
@@ -367,6 +350,10 @@ fn request_with_resume(
     anyhow::bail!("{}", t().system.component_unsupported_operation)
 }
 pub(super) fn elevate(args: &str, kind: Kind) -> Result<bool> {
+    wait_elevated(launch_elevated(args)?, kind)
+}
+
+fn launch_elevated(args: &str) -> Result<super::host_service::pipe::Handle> {
     let exe = dunce::canonicalize(std::env::current_exe()?)?;
     let exe: Vec<u16> = exe
         .as_os_str()
@@ -391,6 +378,10 @@ pub(super) fn elevate(args: &str, kind: Kind) -> Result<bool> {
         "{}",
         t().system.component_operation_process_unavailable
     );
+    Ok(process)
+}
+
+fn wait_elevated(process: super::host_service::pipe::Handle, kind: Kind) -> Result<bool> {
     ensure!(
         unsafe { WaitForSingleObject(process.0, INFINITE) } == WAIT_OBJECT_0,
         "{}",

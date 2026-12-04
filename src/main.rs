@@ -58,6 +58,8 @@ enum Commands {
         no_elevate: bool,
     },
     #[command(hide = true)]
+    ApplyUpdate { ticket: uuid::Uuid },
+    #[command(hide = true)]
     Notification { uri: String },
     /// 打开卸载窗口，选择是否保留驱动和本机数据
     Uninstall {
@@ -586,6 +588,7 @@ fn main() -> Result<()> {
                     | Commands::DesktopAccess { .. }
                     | Commands::DisplayRecovery { .. }
                     | Commands::Component { .. }
+                    | Commands::ApplyUpdate { .. }
                     | Commands::Service
                     | Commands::HostResident { .. }
                     | Commands::InputAgent { .. }
@@ -674,21 +677,29 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
 
-    if let Commands::Component {
-        component,
-        operation,
-        allow_sas,
-        owner,
-        removal,
-    } = command
-    {
-        let result = farwing::application::component_operation(
+    let component = match &command {
+        Commands::Component {
             component,
             operation,
             allow_sas,
-            owner.as_deref(),
+            owner,
             removal,
-        );
+        } => Some((
+            farwing::application::component_operation(
+                *component,
+                *operation,
+                *allow_sas,
+                owner.as_deref(),
+                *removal,
+            ),
+            removal.remove_data,
+        )),
+        Commands::ApplyUpdate { ticket } => {
+            Some((farwing::application::apply_update(*ticket), false))
+        }
+        _ => None,
+    };
+    if let Some((result, remove_data)) = component {
         let reboot = match result {
             Ok(reboot) => reboot,
             Err(error) => {
@@ -700,7 +711,7 @@ fn main() -> Result<()> {
             }
         };
         drop(_logging);
-        if removal.remove_data && !reboot {
+        if remove_data && !reboot {
             farwing::application::purge_machine_data()?;
         }
         if reboot {
@@ -714,7 +725,7 @@ fn main() -> Result<()> {
         }
         Commands::Update { .. } => unreachable!(),
         Commands::Uninstall { parent } => farwing::application::uninstall_application(parent),
-        Commands::Component { .. } => unreachable!(),
+        Commands::Component { .. } | Commands::ApplyUpdate { .. } => unreachable!(),
         Commands::Service => farwing::application::host_service(),
         Commands::HostResident { parent } => farwing::application::host_resident(parent),
         Commands::InputAgent { pipe, parent } => farwing::application::input_agent(&pipe, parent),

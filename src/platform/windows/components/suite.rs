@@ -159,7 +159,6 @@ pub(crate) fn request(
     operation: Operation,
     allow_sas: bool,
     removal: super::RemovalOptions,
-    resume: bool,
 ) -> Result<bool> {
     if operation == Operation::Uninstall {
         crate::account::auth::restore_portable()?;
@@ -197,14 +196,19 @@ pub(crate) fn request(
         super::elevate(&args, Kind::Suite)?
     };
     if operation == Operation::Install {
-        crate::account::auth::enroll_resident()?;
-        host_service::startup::set(true)?;
-        super::application::integrate_user()?;
-        if resume {
-            let _ = host_service::resident::call(host_service::resident::Request::Resume)?;
-        }
+        finish_install(true)?;
     } else {
         host_service::startup::set(false)?;
     }
     Ok(reboot)
+}
+
+pub(super) fn finish_install(resume: bool) -> Result<()> {
+    crate::account::auth::enroll_resident()?;
+    host_service::startup::set(true)?;
+    super::application::integrate_user()?;
+    if resume {
+        host_service::resident::call(host_service::resident::Request::Resume)?;
+    }
+    Ok(())
 }

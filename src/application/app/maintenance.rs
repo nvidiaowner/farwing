@@ -74,7 +74,7 @@ pub(crate) fn update(silent: bool, no_elevate: bool) -> Result<bool> {
     ensure!(
         host_service::vault::owner()?.as_deref()
             == Some(host_service::vault::sid(std::process::id())?.as_str()),
-        "只能由安装此程序的 Windows 用户更新"
+        t().app.update_install_owner_only
     );
     let _installer = super::instance::reserve_installer().map_err(|error| UpdateExit {
         code: 170,
@@ -410,7 +410,7 @@ impl Maintenance {
             let result = if !uninstall {
                 update_running(false)
             } else {
-                maintain_running(Some(removal), true)
+                maintain_running(MaintenanceOperation::Uninstall(removal))
             }
             .map_err(|e| format!("{e:#}"));
             let _ = tx.send(result);
@@ -420,14 +420,26 @@ impl Maintenance {
 }
 
 fn update_running(preserve_pause: bool) -> Result<bool> {
-    maintain_running(None, preserve_pause)
+    if !deployment::image()?.is_file() {
+        return components::request(Kind::Suite, Operation::Install, false, Default::default());
+    }
+    // Keep existing sessions usable while Windows is asking for consent.
+    let authorized = components::update::Authorized::acquire()?;
+    maintain_running(MaintenanceOperation::Update { authorized, preserve_pause })
 }
+
+enum MaintenanceOperation {
+    Update {
+        authorized: components::update::Authorized,
+        preserve_pause: bool,
+    },
+    Uninstall(components::RemovalOptions),
+}
+
 /// Opening/cancelling either dialog is non-destructive. Once confirmed, both
 /// operations drain the GUI and host before taking the deployment reservation.
-fn maintain_running(
-    removal: Option<components::RemovalOptions>,
-    preserve_pause: bool,
-) -> Result<bool> {
+fn maintain_running(operation: MaintenanceOperation) -> Result<bool> {
+    let updating = matches!(&operation, MaintenanceOperation::Update { .. });
     let gate = super::instance::reserve_update().map_err(|error| UpdateExit {
         code: 170,
         message: error.to_string(),
@@ -439,12 +451,12 @@ fn maintain_running(
     let mut preparing_update = false;
     let result = (|| -> Result<bool> {
         // Announce before the old GUI's normal exit path pauses the resident.
-        if removal.is_none() && resume {
+        if updating && resume {
             preparing_update = true;
             prepare_resident_update(host_service::resident::call)?;
         }
         if let Some(running) = running {
-            running.close(removal.is_none())?;
+            running.close(updating)?;
         }
         // A headless resident stays online after the UI exits. Pause it and
         // wait for its agents before deployment.
@@ -458,18 +470,20 @@ fn maintain_running(
                 None if started.elapsed() < Duration::from_secs(5) => {
                     if let Some(running) = super::instance::running_installed()? {
                         had_window = true;
-                        running.close(removal.is_none())?;
+                        running.close(updating)?;
                     }
                     std::thread::sleep(Duration::from_millis(50))
                 }
                 None => anyhow::bail!(t().app.old_version_not_exited),
             }
         };
-        match removal {
-            Some(removal) => {
+        match operation {
+            MaintenanceOperation::Uninstall(removal) => {
                 components::request(Kind::Application, Operation::Uninstall, false, removal)
             }
-            None => components::request_update(!preserve_pause || !background || resume),
+            MaintenanceOperation::Update { authorized, preserve_pause } => {
+                authorized.install(!preserve_pause || !background || resume)
+            }
         }
     })();
     drop(gate);
@@ -480,7 +494,7 @@ fn maintain_running(
         // Pause can succeed before a later GUI/deployment step fails. Restore
         // the original online intent even when an existing GUI is still alive;
         // merely activating that GUI does not resume a paused resident.
-        let service_remains = removal.is_none()
+        let service_remains = updating
             || host_service::install::status()
                 .map(|s| s.installed)
                 .unwrap_or(true);
@@ -489,7 +503,7 @@ fn maintain_running(
         } else {
             Ok(())
         };
-        let image_remains = removal.is_none() || deployment::image().is_ok_and(|p| p.is_file());
+        let image_remains = updating || deployment::image().is_ok_and(|p| p.is_file());
         let reopened = if had_window && image_remains {
             deployment::start_installed(std::iter::empty::<std::ffi::OsString>())
         } else {

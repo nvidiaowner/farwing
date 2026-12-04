@@ -34,6 +34,9 @@ pub fn update_application(silent: bool, no_elevate: bool) -> anyhow::Result<bool
 pub fn update_error_code(error: &anyhow::Error) -> i32 {
     app::maintenance::update_error_code(error)
 }
+pub fn apply_update(ticket: uuid::Uuid) -> anyhow::Result<bool> {
+    crate::platform::windows::components::update::worker(ticket)
+}
 
 pub fn host_service() -> anyhow::Result<()> {
     crate::platform::windows::host_service::service::run()
