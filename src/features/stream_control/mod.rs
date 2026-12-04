@@ -315,23 +315,6 @@ impl ScreenBaseline {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum LocalDesktopControl {
-    #[default]
-    Available,
-    Suspended { restore: bool },
-    RestorePending,
-}
-
-impl LocalDesktopControl {
-    fn clear_restore(&mut self) {
-        *self = match *self {
-            Self::Suspended { .. } => Self::Suspended { restore: false },
-            _ => Self::Available,
-        };
-    }
-}
-
 struct StreamControlState {
     clipboard_files_allowed: bool,
     remote_upgrade: Option<crate::features::remote_upgrade::RemoteUpgrade>,
@@ -339,11 +322,8 @@ struct StreamControlState {
     features: Option<crate::account::feature_ability::FeaturePolicy>,
     remote_notice: Option<(Instant, u64, String, bool)>,
     remote_notices: u64,
-    /// A control-token take awaiting the host's answer: its sequence and
-    /// whether it restores the previous control state (automatic).
-    /// A take awaiting the host: its sequence, whether automatic, whether
-    /// it asks the host's user.
-    turn_request: Option<(i64, bool, bool)>,
+    /// A take awaiting the host: its sequence and whether it asks the host's user.
+    turn_request: Option<(i64, bool)>,
     /// Capabilities the host put in effect for this participant (`PERMISSIONS`).
     grants: Option<Vec<String>>,
     device_preferences: crate::features::viewing_settings::DevicePreferences,
@@ -352,7 +332,6 @@ struct StreamControlState {
         tokio::sync::watch::Sender<Option<crate::features::viewing_settings::DevicePreferences>>,
     device_persistence_error: Option<String>,
     restore_input_pending: bool,
-    local_desktop_control: LocalDesktopControl,
     control_intent: bool,
     remote_cursor: crate::features::remote_cursor::RemoteCursorState,
     cursor_sync_needed: bool,
@@ -452,7 +431,6 @@ impl StreamControlHandle {
             device_preference_updates: tokio::sync::watch::channel(None).0,
             device_persistence_error: None,
             restore_input_pending: false,
-            local_desktop_control: LocalDesktopControl::Available,
             control_intent: false,
             remote_notice: None,
             remote_notices: 0,
@@ -682,8 +660,8 @@ impl StreamControlHandle {
             mouse_preference: state.device_preferences.mouse_mode,
             control_intent: state.control_intent,
             mouse_mode: state.mouse.mode(),
-            mouse_pending: state.mouse.waiting_for_neutral() || state.mouse.transport_recovering(),
-            control_asking: state.turn_request.is_some_and(|(_, _, ask)| ask),
+            mouse_pending: state.mouse.transport_recovering(),
+            control_asking: state.turn_request.is_some_and(|(_, ask)| ask),
             mouse_error: state.mouse.error(),
             cursor_pending: state.cursor_pending.is_some(),
             cursor_error: state.cursor_error.clone(),

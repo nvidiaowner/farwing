@@ -129,14 +129,6 @@ impl ParticipantsState {
             .find(|member| member.controlling && !member.you)
     }
 
-    /// Other participants are connected too.
-    pub(crate) fn others_present(&self) -> bool {
-        self.lock()
-            .list
-            .as_ref()
-            .is_some_and(|list| list.participants.len() > 1)
-    }
-
     /// This participant holds the control token.
     pub(crate) fn holds_control(&self) -> bool {
         let state = self.lock();

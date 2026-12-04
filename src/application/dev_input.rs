@@ -453,8 +453,6 @@ impl Runner {
         }
         println!("control token held");
         // Nothing is held on this side: the activation may send at once.
-        input.confirm_neutral(input.activation_generation());
-        ensure!(!input.waiting_for_neutral(), "键鼠控制未能就绪");
         let snapshot = handle.snapshot();
         let screen = match options.screen {
             Some(id) => snapshot

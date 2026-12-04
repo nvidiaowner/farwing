@@ -1,6 +1,6 @@
 //! Remote input and cursor policy transitions.
 use super::{
-    LocalDesktopControl, StreamControlHandle, StreamControlState, ensure_ready, lock, negotiated,
+    StreamControlHandle, StreamControlState, ensure_business_ready, ensure_ready, lock, negotiated,
 };
 use crate::features::remote_cursor::RemoteCursor;
 use crate::features::remote_input::MouseMode;
@@ -88,7 +88,6 @@ impl StreamControlHandle {
     pub(crate) fn set_control_intent(&self, control: bool) {
         {
             let mut state = lock(&self.shared);
-            state.local_desktop_control.clear_restore();
             state.control_intent = control;
             if control {
                 state.restore_input_pending = state.mouse.mode() == MouseMode::View;
@@ -117,49 +116,6 @@ impl StreamControlHandle {
         self.change_mouse_mode(MouseMode::View, false, false)
     }
 
-    /// Release forwarded keys and the host's token on a local desktop
-    /// transition, without treating it like an explicit switch to Watch.
-    pub(crate) fn suspend_local_desktop(&self) {
-        let mut state = lock(&self.shared);
-        if matches!(state.local_desktop_control, LocalDesktopControl::Suspended { .. }) {
-            return;
-        }
-        let controlling = state.mouse.policy_mode() != MouseMode::View;
-        let restore = state.control_intent
-            && (controlling
-                || state.restore_input_pending
-                || state.local_desktop_control == LocalDesktopControl::RestorePending);
-        state.local_desktop_control = LocalDesktopControl::Suspended { restore };
-        state.restore_input_pending = false;
-        let taking_control = state.turn_request.take().is_some();
-        if controlling || taking_control || self.participants.holds_control() {
-            state.mouse.disable();
-            self.request_turn_locked(&mut state, false, false, false);
-            state.mouse_restore_point = None;
-            state.cursor_sync_needed = true;
-            self.refresh_mouse_policy(&mut state);
-            tracing::info!(restore, "remote input suspended for local desktop transition");
-        }
-        drop(state);
-        self.mouse.reconcile_keyboard_releases();
-    }
-
-    /// The Windows desktop is available again. Only a focused viewer may
-    /// restore control; activation still waits for all local keys to be up.
-    pub(crate) fn resume_local_desktop(&self) {
-        let mut state = lock(&self.shared);
-        let LocalDesktopControl::Suspended { restore } = state.local_desktop_control else {
-            return;
-        };
-        state.local_desktop_control = if restore {
-            LocalDesktopControl::RestorePending
-        } else {
-            LocalDesktopControl::Available
-        };
-        drop(state);
-        self.mouse.repaint();
-    }
-
     pub(crate) fn reconcile_mouse_failure(&self) {
         // RemoteInput already released the failed activation. Update cursor and
         // clipboard policy without canceling restoration armed by a concurrent
@@ -172,20 +128,17 @@ impl StreamControlHandle {
     fn change_mouse_mode(&self, mode: MouseMode, user_choice: bool, ask: bool) -> Result<()> {
         let mut state = lock(&self.shared);
         state.mouse_restore_point = None;
-        let was_controlling = state.mouse.mode() != MouseMode::View;
+        let was_controlling = state.mouse.policy_mode() != MouseMode::View;
         if mode == MouseMode::View {
             // Local revocation never waits for remote settings.
             state.mouse.disable();
-            if was_controlling {
-                self.request_turn_locked(&mut state, false, false, false);
+            let take_pending = state.turn_request.take().is_some();
+            if was_controlling || take_pending || self.participants.holds_control() {
+                self.request_turn_locked(&mut state, false, false);
             }
         } else {
             ensure_ready(&state)?;
             anyhow::ensure!(state.control_intent, "{}", t().features.peer_no_control_permission);
-            anyhow::ensure!(
-                !matches!(state.local_desktop_control, LocalDesktopControl::Suspended { .. }),
-                t().features.remote_input_control_not_ready,
-            );
             if state.annotation.enabled || state.annotation.toggling() {
                 bail!("{}", t().features.stream_no_control_while_annotating);
             }
@@ -197,12 +150,11 @@ impl StreamControlHandle {
             let (relative, _) = mouse_policy(&state, mode);
             state.mouse.enable(mode, relative)?;
             if !was_controlling {
-                self.request_turn_locked(&mut state, true, false, ask);
+                self.request_turn_locked(&mut state, true, ask);
             }
         }
         state.restore_input_pending = false;
         if user_choice {
-            state.local_desktop_control.clear_restore();
             let previous = state.device_preferences;
             // A safety release is session-local; the next Control entry
             // still requests control. Keep the saved mouse style only.
@@ -224,40 +176,21 @@ impl StreamControlHandle {
         Ok(())
     }
 
-    /// Called only by a focused viewer after its first frame and outside local
-    /// menus/transitions. One attempt per restored connection, not a retry loop.
+    /// Start Control on a new connection, or resume input after a transport pause.
+    /// Losing local focus does not change this state or release the host's token.
     pub(crate) fn restore_input_control(&self) -> Result<()> {
         let mut state = lock(&self.shared);
-        let desktop_restore = state.local_desktop_control == LocalDesktopControl::RestorePending;
         let recovering = state.mouse.transport_recovering();
-        if !state.control_intent
-            || matches!(state.local_desktop_control, LocalDesktopControl::Suspended { .. })
-            || (!recovering && !desktop_restore && !state.restore_input_pending)
-        {
+        if !state.control_intent || (!recovering && !state.restore_input_pending) {
             return Ok(());
         }
         if state.annotation.enabled || state.annotation.toggling() {
-            state.restore_input_pending = false;
-            state.local_desktop_control.clear_restore();
-            if recovering {
-                state.mouse.disable();
-            }
             return Ok(());
         }
         if !state.viewing_enabled
             || !state.mouse_transport_connected
-            || ensure_ready(&state).is_err()
+            || ensure_business_ready(&state).is_err()
         {
-            return Ok(());
-        }
-        // Several participants take control by hand (the host refuses an
-        // automatic take as well); only a holder keeps it across recovery.
-        let automatic = recovering || desktop_restore;
-        if automatic && self.participants.others_present() && !self.participants.holds_control() {
-            state.restore_input_pending = false;
-            state.local_desktop_control.clear_restore();
-            state.mouse.disable();
-            self.refresh_mouse_policy(&mut state);
             return Ok(());
         }
         let mode = if recovering {
@@ -268,15 +201,13 @@ impl StreamControlHandle {
         } else {
             state.device_preferences.mouse_mode
         };
-        state.restore_input_pending = false;
-        state.local_desktop_control.clear_restore();
         let (relative, _) = mouse_policy(&state, mode);
         state.mouse.enable(mode, relative)?;
-        // Opening Control is explicit. Transport recovery must still
-        // leave another participant's control alone.
-        self.request_turn_locked(&mut state, true, automatic, false);
-        if desktop_restore {
-            tracing::info!("remote input rearmed after local desktop returned");
+        if state.restore_input_pending {
+            state.restore_input_pending = false;
+            // A fresh session honors the selected mode. A local input queue
+            // recovery alone doesn't require another turn request.
+            self.request_turn_locked(&mut state, true, false);
         }
         if recovering {
             tracing::info!("remote input control restored after transport recovery");
@@ -388,7 +319,7 @@ pub(super) fn fail_cursor_request(state: &mut StreamControlState, sequence: i64,
 mod tests {
     use super::*;
     use crate::diagnostics::performance::PerformanceMonitor;
-    use crate::features::stream_control::{OutgoingControlMessage, RemoteDisplayState, wire};
+    use crate::features::stream_control::{OutgoingControlMessage, wire};
     use crate::media::{ConnectionMediaOptions, LocalDisplayInfo};
     use crate::platform::windows::input::keyboard;
     use crate::protocol::{participants, peer};
@@ -405,13 +336,6 @@ mod tests {
             state.text_channel_open = true;
             state.mouse_transport_connected = true;
             state.peer = peer::PeerFeatures::new(peer::controller_features());
-            state.remote_display = Some(RemoteDisplayState {
-                screen_id: 0,
-                video_track_index: 0,
-                width: display.width,
-                height: display.height,
-                refresh_hz: display.refresh_hz,
-            });
         }
         viewer.mouse().set_ready(true);
         (viewer, outgoing)
@@ -429,62 +353,51 @@ mod tests {
     }
 
     #[test]
-    fn local_desktop_unlock_restores_active_input_after_neutral() {
+    fn personal_control_survives_a_local_input_pause() {
         let (viewer, mut outgoing) = ready_viewer();
         viewer.set_control_intent(true);
         viewer.restore_input_control().unwrap();
         assert_eq!(turns(&mut outgoing), [(true, false)]);
         let input = viewer.mouse();
-        let before_lock = input.activation_generation();
-        input.confirm_neutral(before_lock);
         assert!(input.key(1, keyboard::KEYBOARD | 0x04, true));
 
-        for _ in 0..2 {
-            // Detached windows can report the same transition.
-            viewer.suspend_local_desktop();
-        }
-        viewer.restore_input_control().unwrap();
-        assert_eq!(input.mode(), MouseMode::View);
-        assert_eq!(turns(&mut outgoing), [(false, false)]);
-
-        viewer.resume_local_desktop();
-        viewer.resume_local_desktop();
-        assert!(turns(&mut outgoing).is_empty());
+        // Focus/desktop loss retires old input, not the selected mode or turn.
+        input.pause_owner(1);
+        input.reconcile_keyboard_releases();
+        assert!(!input.owner_holds_key(1, keyboard::KEYBOARD | 0x04));
         viewer.restore_input_control().unwrap();
         assert_eq!(input.mode(), MouseMode::Smart);
-        assert_eq!(turns(&mut outgoing), [(true, true)]);
-        input.confirm_neutral(before_lock);
-        assert!(!input.key(1, keyboard::KEYBOARD | 0x05, true));
-        input.confirm_neutral(input.activation_generation());
+        assert!(turns(&mut outgoing).is_empty());
+        // A new key works without an UP from the old desktop.
         assert!(input.key(1, keyboard::KEYBOARD | 0x05, true));
+
+        viewer.set_control_intent(false);
+        assert_eq!(turns(&mut outgoing), [(false, false)]);
+        viewer.restore_input_control().unwrap();
+        assert_eq!(input.mode(), MouseMode::View);
+        assert!(!input.key(1, keyboard::KEYBOARD | 0x06, true));
     }
 
     #[test]
-    fn local_desktop_unlock_does_not_upgrade_watch_or_take_another_turn() {
+    fn personal_control_reconnect_requests_the_turn_with_other_viewers_present() {
         let (viewer, mut outgoing) = ready_viewer();
-        // Watch performs no token action on either transition.
-        viewer.suspend_local_desktop();
-        viewer.resume_local_desktop();
-        viewer.restore_input_control().unwrap();
-        assert_eq!(viewer.mouse().mode(), MouseMode::View);
-        assert!(turns(&mut outgoing).is_empty());
-
         viewer.set_control_intent(true);
         viewer.restore_input_control().unwrap();
-        viewer.suspend_local_desktop();
-        assert_eq!(turns(&mut outgoing), [(true, false), (false, false)]);
+        assert_eq!(turns(&mut outgoing), [(true, false)]);
+
+        viewer.set_mouse_transport_ready(false);
+        assert_eq!(viewer.mouse().mode(), MouseMode::View);
         viewer.participants().receive_list(participants::Participants {
             participants: vec![
                 participants::Participant { id: 1, you: true, ..Default::default() },
                 participants::Participant { id: 2, ..Default::default() },
             ],
-            controlling: 2,
             ..Default::default()
         });
-        viewer.resume_local_desktop();
+        viewer.set_mouse_transport_ready(true);
         viewer.restore_input_control().unwrap();
-        assert_eq!(viewer.mouse().mode(), MouseMode::View);
-        assert!(turns(&mut outgoing).is_empty());
+        assert_eq!(viewer.mouse().mode(), MouseMode::Smart);
+        assert_eq!(turns(&mut outgoing), [(true, false)]);
     }
 }
 

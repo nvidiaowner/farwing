@@ -82,7 +82,6 @@ impl RemoteInput {
         let mode = s.mode;
         Self::release_locked(s);
         s.mode = MouseMode::View;
-        s.waiting_for_neutral = false;
         s.error = None;
         s.transport_recovery = Some(RecoveryState {
             mode,
@@ -119,7 +118,7 @@ impl RemoteInput {
                 s.remote_held = [false; 5];
                 s.transport_recovery.as_mut().unwrap().confirmed = true;
                 tracing::info!(
-                    "remote input transport drained; awaiting focused neutral activation"
+                    "remote input transport drained; awaiting foreground activation"
                 );
             }
             Err(error) => {

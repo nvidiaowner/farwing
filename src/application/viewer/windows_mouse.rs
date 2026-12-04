@@ -215,30 +215,7 @@ impl RawRouter {
         let Some(target) = self.0.lock().unwrap_or_else(|p| p.into_inner()).clone() else {
             return false;
         };
-        if target.owner() != owner || !target.focused() || target.control.drag_drop().interactive()
-        {
-            return false;
-        }
-        if target.top == 0 || target.control.mouse().relative_mode() {
-            return true;
-        }
-        let mut point = POINT::default();
-        if unsafe { GetCursorPos(&mut point) }.is_err()
-            || !unsafe { ScreenToClient(HWND(owner as _), &mut point).as_bool() }
-        {
-            return false;
-        }
-        let Some((width, height)) =
-            *target.video_size.lock().unwrap_or_else(|p| p.into_inner())
-        else {
-            return false;
-        };
-        let rect = video_rect(
-            target.control.presentation_size(target.track, (width, height)),
-            (target.output[0], target.output[1]),
-            target.top,
-        );
-        point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+        target.owner() == owner && target.focused() && !target.control.drag_drop().interactive()
     }
     fn wheel(&self, owner: u64, delta: winit::event::MouseScrollDelta) {
         let Some(target) = self.0.lock().unwrap_or_else(|p| p.into_inner()).clone() else {
@@ -257,7 +234,7 @@ impl RawRouter {
         if crate::platform::windows::input::system::own_message() && !input.accepts_host_input() {
             return;
         }
-        if input.mode() == MouseMode::View || input.waiting_for_neutral() {
+        if input.mode() == MouseMode::View {
             return;
         }
         let mut point = POINT::default();
@@ -438,11 +415,6 @@ impl RawRouter {
         };
         let mode = input.mode();
         if mode == MouseMode::View {
-            return false;
-        }
-        if super::windows_keyboard::observe_mouse_buttons(target.owner(), flags)
-            || input.waiting_for_neutral()
-        {
             return false;
         }
         let held = input.owner_holds_buttons(target.owner());
@@ -689,11 +661,6 @@ impl RawRouter {
             return;
         }
         let flags = host_button_flags(msg).unwrap_or(0);
-        if super::windows_keyboard::observe_mouse_buttons(target.owner(), flags)
-            || input.waiting_for_neutral()
-        {
-            return;
-        }
         if target.reverse_drag(msg.pt) {
             return;
         }
@@ -798,7 +765,7 @@ impl WindowMouse {
             drag: control.drag_drop().clone(),
             owner,
             _session_notifications: super::windows_keyboard::SessionNotifications::new(
-                owner, control,
+                owner, control.mouse(),
             ),
             input: control.mouse().clone(),
             grabbed: false,
@@ -840,8 +807,12 @@ impl WindowMouse {
     fn release_capture(&mut self, window: &Window) -> bool {
         if self.grabbed {
             if let Err(error) = window.set_cursor_grab(CursorGrabMode::None) {
-                self.input
-                    .fail((t().viewer.mouse_release_failed)(&error.to_string()));
+                // Windows can revoke cursor capture while switching desktops.
+                // A background window must not turn off the Control session.
+                if unsafe { GetForegroundWindow() } == HWND(self.owner as _) {
+                    self.input
+                        .fail((t().viewer.mouse_release_failed)(&error.to_string()));
+                }
                 return false;
             }
             self.grabbed = false;
@@ -874,7 +845,7 @@ impl WindowMouse {
         let mode = self.input.mode();
         let relative = self.input.relative_mode();
         let frame_size = *video_size.lock().unwrap_or_else(|p| p.into_inner());
-        if !window.has_focus()
+        if unsafe { GetForegroundWindow() } != HWND(self.owner as _)
             || window.is_minimized().unwrap_or(false)
             || mode == MouseMode::View
             || control.drag_drop().interactive()

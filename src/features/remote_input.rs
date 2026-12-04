@@ -293,7 +293,6 @@ struct State {
     pen: Option<(i32, f32, f32, bool)>,
     keyboard_generation: u64,
     activation_generation: u64,
-    waiting_for_neutral: bool,
     keyboard_platform: farwing_protocol::Platform,
     accept_host_input: bool,
     queue: VecDeque<InputEvent>,
@@ -396,26 +395,6 @@ impl RemoteInput {
         Arc::ptr_eq(&self.state, &other.state)
     }
 
-    pub fn waiting_for_neutral(&self) -> bool {
-        self.lock().waiting_for_neutral
-    }
-
-    /// A native input adapter confirms that both keyboard and mouse are up.
-    /// A delayed callback from another activation cannot reopen input.
-    pub fn confirm_neutral(&self, generation: u64) {
-        let mut s = self.lock();
-        if s.activation_generation == generation
-            && s.waiting_for_neutral
-            && s.mode != MouseMode::View
-            && s.ready
-            && !s.stopping
-        {
-            s.waiting_for_neutral = false;
-            drop(s);
-            self.repaint();
-        }
-    }
-
     pub fn keyboard_supported(&self) -> bool {
         self.lock().keyboard_platform == farwing_protocol::Platform::Windows
     }
@@ -431,8 +410,8 @@ impl RemoteInput {
         if s.keyboard_platform != farwing_protocol::Platform::Windows {
             bail!("{}", t().features.remote_input_system_command_windows_only);
         }
-        if !s.ready || s.stopping || s.mode == MouseMode::View || s.waiting_for_neutral {
-            bail!("{}", t().features.remote_input_control_off_or_keys_held);
+        if !s.ready || s.stopping || s.mode == MouseMode::View {
+            bail!("{}", t().features.remote_input_control_not_ready);
         }
         // Retire physical input before the command, keeping any release owed
         // to transport; the host also releases its holds before executing it.
@@ -599,7 +578,6 @@ impl RemoteInput {
             s.drag_hold = None;
             Self::advance_epoch(&mut s);
             s.mode = MouseMode::View;
-            s.waiting_for_neutral = false;
             s.owner = None;
             s.held = [false; 5];
             s.keys.clear();
@@ -638,13 +616,11 @@ impl RemoteInput {
             return Ok(());
         }
         let entering_control = s.mode == MouseMode::View && mode != MouseMode::View;
-        let waiting = s.waiting_for_neutral;
         Self::release_locked(&mut s);
         s.mode = mode;
         if entering_control {
             s.activation_generation = s.activation_generation.wrapping_add(1);
         }
-        s.waiting_for_neutral = mode != MouseMode::View && (entering_control || waiting);
         s.relative = relative;
         s.error = None;
         s.recovering = false;
@@ -935,7 +911,6 @@ impl RemoteInput {
     pub fn disable(&self) {
         let mut s = self.lock();
         s.mode = MouseMode::View;
-        s.waiting_for_neutral = false;
         Self::release_locked(&mut s);
         if !s.ready {
             s.queue.clear();
@@ -953,7 +928,7 @@ impl RemoteInput {
     }
 
     fn claim(s: &mut State, owner: u64) -> bool {
-        if !s.ready || s.stopping || s.mode == MouseMode::View || s.waiting_for_neutral {
+        if !s.ready || s.stopping || s.mode == MouseMode::View {
             return false;
         }
         if s.owner != Some(owner) {
@@ -1718,7 +1693,6 @@ mod tests {
         input.set_keyboard_platform(farwing_protocol::Platform::Windows);
         input.set_ready(true);
         input.enable(MouseMode::Remote, false).unwrap();
-        input.confirm_neutral(input.activation_generation());
         input
     }
 

@@ -52,7 +52,6 @@ impl StreamControlHandle {
         &self,
         state: &mut StreamControlState,
         take: bool,
-        automatic: bool,
         ask: bool,
     ) {
         if !state.hello_answered || !state.text_channel_open {
@@ -62,30 +61,28 @@ impl StreamControlHandle {
         let timeout = std::time::Duration::from_secs(if ask { 75 } else { 15 });
         match self.send_request(
             state,
-            super::wire::SessionBody::ControlTurn(TurnRequest { take, automatic, ask }),
+            super::wire::SessionBody::ControlTurn(TurnRequest { take, automatic: false, ask }),
             super::requests::Waiting::Turn { take },
             timeout,
         ) {
             Ok(sequence) => {
                 if take {
-                    state.turn_request = Some((sequence, automatic, ask));
+                    state.turn_request = Some((sequence, ask));
                 }
-                tracing::info!(take, automatic, ask, sequence, "control token requested");
+                tracing::info!(take, ask, sequence, "control token requested");
             }
             Err(error) => tracing::debug!(%error, "control token request not sent"),
         }
     }
 
-    /// The host answered a take: a refusal turns control off again. An
-    /// automatic take (restoring control) is refused without a notice: the
-    /// user did not ask for control and turns it on by hand.
+    /// The host answered a take: a refusal turns control off and tells the viewer why.
     pub(super) fn turn_settled(
         &self,
         state: &mut StreamControlState,
         sequence: i64,
         result: std::result::Result<(), super::requests::Refused>,
     ) {
-        let Some((pending, automatic, ask)) = state.turn_request else {
+        let Some((pending, ask)) = state.turn_request else {
             return;
         };
         if pending != sequence {
@@ -95,11 +92,10 @@ impl StreamControlHandle {
         let Err(refused) = result else {
             return;
         };
-        tracing::info!(automatic, ask, reason = %refused.reason, "control token refused");
-        let notice = (!automatic).then(|| refused.text.clone());
+        tracing::info!(ask, reason = %refused.reason, "control token refused");
         // Without the grant, the notice offers to ask the host's user.
-        let offer = !automatic && !ask && refused.reason == refusal::NOT_ALLOWED.1;
-        self.leave_control_locked(state, notice, offer);
+        let offer = !ask && refused.reason == refusal::NOT_ALLOWED.1;
+        self.leave_control_locked(state, Some(refused.text), offer);
     }
 
     /// A refused take in this device's language.
@@ -136,7 +132,7 @@ impl StreamControlHandle {
     }
 
     fn leave_control_locked(&self, state: &mut StreamControlState, notice: Option<String>, offer: bool) {
-        if state.mouse.mode() == MouseMode::View {
+        if state.mouse.policy_mode() == MouseMode::View {
             return;
         }
         tracing::info!(?notice, "keyboard and mouse control turned off by the host");

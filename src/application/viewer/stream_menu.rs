@@ -1251,8 +1251,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", t().viewer.clip
                                 let can_send = snapshot.ready
                                     && !snapshot.mouse_pending
                                     && snapshot.mouse_mode != MouseMode::View
-                                    && handle.mouse().supports_system_commands()
-                                    && !handle.mouse().waiting_for_neutral();
+                                    && handle.mouse().supports_system_commands();
                                 section_separator(ui);
                                 use crate::features::remote_input::SystemCommand;
                                 for (label, command) in [
