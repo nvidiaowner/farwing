@@ -88,6 +88,7 @@ pub(super) async fn run_owner(
     display: oneshot::Receiver<ViewerDisplayHandle>,
     monitor: watch::Sender<Option<crate::diagnostics::performance::PerformanceMonitor>>,
     target: watch::Sender<Option<windows::ViewerTarget>>,
+    control: watch::Receiver<bool>,
     cancel: &CancellationToken,
     reporter: &mut ConnectionProgressReporter,
 ) -> Result<()> {
@@ -146,6 +147,7 @@ pub(super) async fn run_owner(
         }));
         monitor.send_replace(Some(controller.performance_monitor()));
         let session_control = controller.stream_control_handle();
+        controller.follow_control_mode(control.clone());
         session_control.mouse().set_host_input_allowed(true);
         record.connected(&session_control);
         record.bind(

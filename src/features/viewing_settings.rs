@@ -35,6 +35,8 @@ pub(crate) struct DevicePreferences {
     pub codec: Option<crate::media::CodecPreference>,
     pub clipboard_sync: bool,
     pub clipboard_files: bool,
+    // Kept in the device profile for compatibility; the connection entry
+    // point now chooses whether to control or watch.
     pub control_enabled: bool,
     pub mouse_mode: crate::features::remote_input::MouseMode,
     pub intercept_shortcuts: bool,

@@ -166,6 +166,7 @@ impl Peer {
             .min(screen.as_ref().map_or(144, |s| s.fps))
             .max(1);
         let size = screen.as_ref().map_or((0, 0), |s| (s.width, s.height));
+        let budget_size = super::parameters::bitrate_size(size, initial.maximum, initial.resolution);
         let initial_bounds = if screen.is_none() {
             super::parameters::Bounds {
                 reservation: 0,
@@ -177,7 +178,7 @@ impl Peer {
             super::parameters::automatic(
                 initial.format,
                 initial.auto_tier,
-                crate::media::geometry::fit_size(size.0, size.1, initial.maximum),
+                budget_size,
                 initial_fps,
                 true,
                 super::parameters::Tier::P2160,
@@ -186,7 +187,7 @@ impl Peer {
             super::parameters::fixed(
                 initial.format,
                 initial_target,
-                crate::media::geometry::fit_size(size.0, size.1, initial.maximum),
+                budget_size,
                 initial_fps,
             )
         };

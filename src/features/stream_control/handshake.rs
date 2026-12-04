@@ -35,7 +35,7 @@ impl StreamControlHandle {
             _ => return,
         }
         if !open {
-            state.restore_input_pending = state.device_preferences.control_enabled
+            state.restore_input_pending = state.control_intent
                 && state.viewing_enabled
                 && !state.annotation.enabled
                 && !state.annotation.toggling();
@@ -120,7 +120,7 @@ impl StreamControlHandle {
     pub(crate) fn set_viewing_enabled(&self, enabled: bool) {
         let mut state = lock(&self.shared);
         if enabled && !state.viewing_enabled {
-            state.restore_input_pending = state.device_preferences.control_enabled;
+            state.restore_input_pending = state.control_intent;
         }
         state.viewing_enabled = enabled;
         if !enabled {

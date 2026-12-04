@@ -200,6 +200,9 @@ pub struct ConnectionMediaOptions {
     /// The host's cameras only (never saved).
     #[serde(skip)]
     pub camera_only: bool,
+    /// Open this desktop without requesting input control (never saved).
+    #[serde(skip)]
+    pub view_only: bool,
     /// This connection only (never saved).
     #[serde(skip)]
     pub muted: bool,
@@ -217,6 +220,7 @@ impl Default for ConnectionMediaOptions {
         Self {
             audio_only: false,
             camera_only: false,
+            view_only: false,
             muted: false,
             frame_rate: FrameRateChoice::Auto,
             codec: CodecPreference::Auto,

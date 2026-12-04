@@ -46,12 +46,19 @@ pub(super) struct Key {
     pub cinema: bool,
     /// The tier (automatic resolved) or the custom bitrate.
     pub target: crate::features::host::parameters::Target,
+    pub resolution: Option<crate::media::geometry::Tier>,
     /// Non-zero: this member encodes alone for now (a lossy keyframe-only
     /// viewer), each isolated member with its own number.
     pub isolated: u64,
     /// The forwarder's low layer (`deployment-design.md` §5.5): a smaller,
     /// slower stream for viewers whose downlinks cannot carry the main one.
     pub low: bool,
+}
+
+impl Key {
+    pub(super) fn output_tier(&self) -> crate::media::geometry::Tier {
+        self.resolution.unwrap_or_else(|| self.target.tier())
+    }
 }
 
 /// A member's allowance for the next frame.
@@ -818,6 +825,7 @@ mod tests {
             cursor: true,
             cinema: false,
             target: target(quality),
+            resolution: None,
             isolated: 0,
             low: false,
         }
@@ -825,6 +833,22 @@ mod tests {
 
     fn vote(peak: u32, ratio: f64, fps: u32) -> Vote {
         Vote { peak, ratio, fps }
+    }
+
+    #[test]
+    fn fixed_stream_resolution_does_not_follow_quality_tier() {
+        use crate::features::host::parameters::{self, Tier};
+        let mut stream = key("screen", 1);
+        assert_eq!(stream.output_tier(), Tier::P720);
+        stream.resolution = Some(Tier::P1440);
+        let size = parameters::bitrate_size(stream.maximum, stream.maximum, stream.resolution);
+        let fast = parameters::fixed(stream.format, stream.target, size, 60);
+        assert_eq!(stream.output_tier(), Tier::P1440);
+        stream.target = target(4);
+        let maximum = parameters::fixed(stream.format, stream.target, size, 60);
+        assert_eq!(stream.output_tier(), Tier::P1440);
+        assert_eq!(size, (2560, 1440));
+        assert!(maximum.maximum > fast.maximum);
     }
 
     const SDR: crate::media::video_color::VideoColorSpace = crate::media::video_color::VideoColorSpace {

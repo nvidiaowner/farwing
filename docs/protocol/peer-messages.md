@@ -191,6 +191,7 @@ StreamSettings {                // 本参与者要求的串流（与 session.sta
   cursor: bool = 7              // 光标画进画面
   weak_network: WeakNetwork = 8 // 0 先降码率，1 先降帧率
   cinema: bool = 9
+  resolution_height: optional uint32 = 10  // 720 / 1080 / 1440 / 2160；串流尺寸上限，不修改桌面。未设置时按旧版画质档决定尺寸。
 }
 StreamState {                   // 被控持有并发送给本参与者的串流
   revision: uint64 = 1          // 每次变化增大，主控丢弃更旧的
@@ -243,7 +244,7 @@ ReceiverStats {
   decode_fps: float = 2
   render_fps: float = 3
   decode_delay_ms: float = 4   // 到达到解码完成
-  viewer_idle: bool = 6        // 后台桌面观看窗口，只接收稀疏预览；默认 false
+  viewer_idle: bool = 6        // 后台桌面观看窗口只接收同分辨率的稀疏预览；Windows 连续后台 30 秒后置位
   dropped_frames: uint32 = 5   // 自上次报告以来
 }
 ```
@@ -254,7 +255,7 @@ ReceiverStats {
 ### 请求与响应
 
 ```
-StreamRequest {                 // StreamSettings 的各字段都是 optional：只带变化的，未带的保持不变
+StreamRequest {                 // StreamSettings 的各字段都是 optional：只带变化的，未带的保持不变；被控声明 stream.resolution 时可改字段 10
   ...
 }
 DisplayRequest { oneof op {

@@ -226,7 +226,8 @@ pub(crate) struct Center {
     pub no_devices_shared: &'static str,
     pub shared_devices: fn(usize) -> String,
     pub no_matching_friends: &'static str,
-    pub opened: &'static str,
+    pub control_device: &'static str,
+    pub watch_device: &'static str,
     pub loading_permissions: &'static str,
     pub all_devices: &'static str,
     pub share_with_permissions: &'static str,
@@ -311,8 +312,6 @@ pub(crate) struct Center {
     pub hardware_refresh_failed: &'static str,
     /// The system, the device ID and the client version.
     pub detail_summary: fn(&str, &str, &str) -> String,
-    pub open_viewer: &'static str,
-    pub connect_device: &'static str,
     pub file_transfer: &'static str,
     pub port_forwarding: &'static str,
     pub offline_or_not_allowed: &'static str,
@@ -610,7 +609,8 @@ pub(crate) const ZH_CN: Center = Center {
     no_devices_shared: "未共享设备",
     shared_devices: |count| format!("共享的设备 · {count}"),
     no_matching_friends: "无匹配的好友",
-    opened: "已打开",
+    control_device: "控制",
+    watch_device: "观看",
     loading_permissions: "正在加载权限…",
     all_devices: "所有设备",
     share_with_permissions: "按以下权限共享",
@@ -689,8 +689,6 @@ pub(crate) const ZH_CN: Center = Center {
     detail_summary: |os, id, version| {
         format!("{os}   |   设备 ID：{id}   |   客户端版本：{version}")
     },
-    open_viewer: "打开观看窗口",
-    connect_device: "连接设备",
     file_transfer: "文件传输",
     port_forwarding: "端口转发",
     offline_or_not_allowed: "设备离线或不允许连接",
@@ -990,7 +988,8 @@ pub(crate) const EN: Center = Center {
     no_devices_shared: "No shared devices",
     shared_devices: |count| format!("Shared devices · {count}"),
     no_matching_friends: "No matching friends",
-    opened: "Opened",
+    control_device: "Control",
+    watch_device: "Watch",
     loading_permissions: "Loading permissions…",
     all_devices: "All devices",
     share_with_permissions: "Share with these permissions",
@@ -1075,8 +1074,6 @@ pub(crate) const EN: Center = Center {
     detail_summary: |os, id, version| {
         format!("{os}   |   Device ID: {id}   |   Client version: {version}")
     },
-    open_viewer: "Open viewer",
-    connect_device: "Connect",
     file_transfer: "File transfer",
     port_forwarding: "Port forwarding",
     offline_or_not_allowed: "Device offline or not accepting connections",

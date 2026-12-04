@@ -32,6 +32,7 @@ pub(crate) fn default_settings(profile: ConnectionMediaProfile) -> StreamControl
         true_color: false,
         hdr: false,
         quality: StreamQuality::Auto,
+        resolution: Default::default(),
         frame_rate: frame_rate_choice(profile.stream_fps),
         custom_bitrate_mbps: DEFAULT_CUSTOM_BITRATE_MBPS,
     }
@@ -66,7 +67,13 @@ pub enum StreamQuality {
 impl StreamQuality {
     /// The tier's bitrate ceiling (bps) for `screen` at `fps` (the host
     /// caps it at the screen's refresh rate); `None` for 自动 and 自定义.
-    pub(crate) fn ceiling(self, screen: &RemoteScreen, fps: u32, true_color: bool) -> Option<u32> {
+    pub(crate) fn ceiling(
+        self,
+        screen: &RemoteScreen,
+        fps: u32,
+        true_color: bool,
+        resolution: Option<crate::media::geometry::Tier>,
+    ) -> Option<u32> {
         use crate::features::host::parameters::Tier;
         let tier = match self {
             Self::Fast => Tier::P720,
@@ -81,7 +88,9 @@ impl StreamQuality {
         let fps = if screen.refresh_hz > 0 { fps.min(screen.refresh_hz) } else { fps };
         Some(crate::features::host::parameters::tier_rate(
             tier,
-            (screen.width, screen.height),
+            crate::features::host::parameters::bitrate_size(
+                (screen.width, screen.height), (screen.width, screen.height), resolution,
+            ),
             fps.max(1),
             true_color,
         ))
@@ -106,6 +115,8 @@ pub struct StreamControlSettings {
     pub true_color: bool,
     pub frame_rate: FrameRateChoice,
     pub quality: StreamQuality,
+    #[serde(default)]
+    pub(crate) resolution: crate::media::geometry::Tier,
     pub custom_bitrate_mbps: u32,
 }
 
@@ -208,6 +219,7 @@ pub struct StreamControlSnapshot {
     pub auto_quality_label: String,
     pub true_color_supported: bool,
     pub mouse_preference: MouseMode,
+    pub(crate) control_intent: bool,
     pub mouse_mode: MouseMode,
     pub mouse_pending: bool,
     /// Control awaits the host's user (asked for this connection).
@@ -323,6 +335,7 @@ struct StreamControlState {
         tokio::sync::watch::Sender<Option<crate::features::viewing_settings::DevicePreferences>>,
     device_persistence_error: Option<String>,
     restore_input_pending: bool,
+    control_intent: bool,
     remote_cursor: crate::features::remote_cursor::RemoteCursorState,
     cursor_sync_needed: bool,
     cursor_desired_capture: bool,
@@ -421,6 +434,7 @@ impl StreamControlHandle {
             device_preference_updates: tokio::sync::watch::channel(None).0,
             device_persistence_error: None,
             restore_input_pending: false,
+            control_intent: false,
             remote_notice: None,
             remote_notices: 0,
             turn_request: None,
@@ -450,6 +464,7 @@ impl StreamControlHandle {
                 hdr: false,
                 frame_rate,
                 quality: StreamQuality::Auto,
+                resolution: Default::default(),
                 custom_bitrate_mbps: DEFAULT_CUSTOM_BITRATE_MBPS,
             },
             held: None,
@@ -477,6 +492,7 @@ impl StreamControlHandle {
                     hdr: false,
                     frame_rate,
                     quality: StreamQuality::Auto,
+                    resolution: Default::default(),
                     custom_bitrate_mbps: DEFAULT_CUSTOM_BITRATE_MBPS,
                 },
                 audio: None,
@@ -645,6 +661,7 @@ impl StreamControlHandle {
             )),
             true_color_supported: color_supported(&state),
             mouse_preference: state.device_preferences.mouse_mode,
+            control_intent: state.control_intent,
             mouse_mode: state.mouse.mode(),
             mouse_pending: state.mouse.waiting_for_neutral() || state.mouse.transport_recovering(),
             control_asking: state.turn_request.is_some_and(|(_, _, ask)| ask),

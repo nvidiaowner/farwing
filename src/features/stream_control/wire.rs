@@ -402,6 +402,8 @@ pub(crate) struct StreamSettings {
     pub(crate) weak_network: i32,
     #[prost(bool, tag = "9")]
     pub(crate) cinema: bool,
+    #[prost(uint32, optional, tag = "10")]
+    pub(crate) resolution_height: Option<u32>,
 }
 
 /// A change of some of [`StreamSettings`]; absent fields stay. Refusals
@@ -426,6 +428,8 @@ pub(crate) struct StreamRequest {
     pub(crate) weak_network: Option<i32>,
     #[prost(bool, optional, tag = "9")]
     pub(crate) cinema: Option<bool>,
+    #[prost(uint32, optional, tag = "10")]
+    pub(crate) resolution_height: Option<u32>,
 }
 
 /// The stream as the host holds and sends it to one participant.
@@ -551,6 +555,7 @@ impl From<farwing_protocol::session::StreamSettings> for StreamSettings {
                 W::FrameRate => WeakNetwork::FrameRate,
             } as i32,
             cinema: settings.cinema,
+            resolution_height: settings.resolution_height,
         }
     }
 }
@@ -571,6 +576,7 @@ impl From<StreamSettings> for farwing_protocol::session::StreamSettings {
                 WeakNetwork::FrameRate => W::FrameRate,
             },
             cinema: settings.cinema,
+            resolution_height: settings.resolution_height,
         }
     }
 }
@@ -591,6 +597,7 @@ impl StreamRequest {
             cursor: changed(from.cursor, to.cursor),
             weak_network: changed(from.weak_network, to.weak_network),
             cinema: changed(from.cinema, to.cinema),
+            resolution_height: changed(from.resolution_height, to.resolution_height).flatten(),
         }
     }
     pub(crate) fn is_empty(&self) -> bool {
@@ -607,6 +614,7 @@ impl StreamRequest {
         settings.cursor = self.cursor.unwrap_or(settings.cursor);
         settings.weak_network = self.weak_network.unwrap_or(settings.weak_network);
         settings.cinema = self.cinema.unwrap_or(settings.cinema);
+        settings.resolution_height = self.resolution_height.or(settings.resolution_height);
         settings
     }
 }
@@ -844,6 +852,34 @@ mod receiver_stats_tests {
 mod stream_tests {
     use super::*;
     use farwing_protocol::session;
+
+    #[test]
+    fn resolution_and_quality_are_independent_wire_changes() {
+        let starting = session::StreamSettings {
+            fps: 60,
+            resolution_height: Some(1440),
+            ..Default::default()
+        };
+        let lower_quality = session::StreamSettings {
+            quality: session::Quality::Low,
+            ..starting
+        };
+        let smaller = session::StreamSettings {
+            resolution_height: Some(720),
+            ..lower_quality
+        };
+        let quality = StreamRequest::between(starting.into(), lower_quality.into());
+        assert!(quality.quality.is_some());
+        assert_eq!(quality.resolution_height, None);
+        assert_eq!(session::StreamSettings::from(quality.apply(starting.into())), lower_quality);
+
+        let resolution = StreamRequest::between(lower_quality.into(), smaller.into());
+        assert_eq!(resolution.resolution_height, Some(720));
+        assert_eq!(resolution.quality, None);
+        let bytes = resolution.encode_to_vec();
+        let decoded = StreamRequest::decode(bytes.as_slice()).unwrap();
+        assert_eq!(session::StreamSettings::from(decoded.apply(lower_quality.into())), smaller);
+    }
 
     #[test]
     fn a_request_carries_what_changed_and_applies_back() {

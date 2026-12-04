@@ -99,6 +99,7 @@ pub(crate) fn apply(participant: Option<u64>, wanted: &mut VideoConfig, forwarde
         TIER
     };
     wanted.quality = Quality::Tier(tier);
+    wanted.resolution = None;
     wanted.auto_tier = tier;
     wanted.fps = FPS;
     wanted.requested_fps = FPS;

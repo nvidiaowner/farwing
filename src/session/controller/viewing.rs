@@ -69,6 +69,9 @@ pub(super) async fn run_viewer_window_with(
     }
     let task_alias = alias.clone();
     let (display_sender, display_receiver) = oneshot::channel();
+    let control = hosted.as_ref().map(|h| h.control.clone()).unwrap_or_else(|| {
+        tokio::sync::watch::channel(!options.view_only && !options.camera_only && !options.audio_only).1
+    });
     let cancel = hosted
         .as_ref()
         .map(|h| h.cancel.clone())
@@ -115,6 +118,7 @@ pub(super) async fn run_viewer_window_with(
                 target_id,
                 assist,
                 direct,
+                control,
                 client: hosted.and_then(|h| h.client),
             },
             &task_cancel,
@@ -198,6 +202,7 @@ pub(super) struct ViewerConnectionWindow {
     pub(super) target_id: Option<String>,
     pub(super) assist: Option<crate::account::assist::AssistRequest>,
     pub(super) direct: Option<super::direct::DirectRequest>,
+    pub(super) control: tokio::sync::watch::Receiver<bool>,
 }
 
 pub(super) async fn run_viewer_connection_owner(
@@ -216,6 +221,7 @@ pub(super) async fn run_viewer_connection_owner(
         target_id,
         assist,
         direct,
+        control,
         client: hosted_client,
     } = window;
     if let Some(request) = direct {
@@ -228,6 +234,7 @@ pub(super) async fn run_viewer_connection_owner(
             display_receiver,
             monitor,
             target,
+            control,
             cancel,
             reporter,
         )
@@ -341,6 +348,7 @@ pub(super) async fn run_viewer_connection_owner(
             let switcher = crate::application::viewer::device_switch::DeviceSwitcher::new(
                 Arc::clone(&resolved.client), resolved.target_device_id.clone(), switch_sender.clone(), cancel.clone());
             let session_control = controller.stream_control_handle();
+            controller.follow_control_mode(control.clone());
             record.connected(&session_control);
             if let Some((on, off)) = crate::features::stream_control::take_dev_audio_switch() {
                 let control = session_control.clone();

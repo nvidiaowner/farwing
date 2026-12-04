@@ -188,6 +188,9 @@ const BITRATE_KBPS: std::ops::RangeInclusive<u32> = 1_000..=MAX_CUSTOM_BITRATE_M
 /// Whether the host takes `settings`.
 pub(crate) fn valid(settings: &farwing_protocol::session::StreamSettings) -> bool {
     FPS.contains(&settings.fps)
+        && settings.resolution_height.is_none_or(|height| {
+            crate::media::geometry::Tier::from_height(height).is_some()
+        })
         && (settings.quality != farwing_protocol::session::Quality::Custom
             || BITRATE_KBPS.contains(&settings.bitrate_kbps))
 }
@@ -205,6 +208,7 @@ pub(crate) fn config_of(
     config.requested_fps = fps;
     config.fps_limit = fps;
     config.quality = quality_of(settings.quality);
+    config.resolution = settings.resolution_height.and_then(crate::media::geometry::Tier::from_height);
     config.auto_tier = auto_start;
     config.bitrate = if settings.quality == farwing_protocol::session::Quality::Custom {
         settings

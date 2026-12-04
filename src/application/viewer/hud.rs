@@ -5,6 +5,12 @@ use crate::diagnostics::performance::health::{Level, Metric};
 use crate::diagnostics::performance::{PerformanceMonitor, PerformanceSnapshot};
 use std::time::Duration;
 
+const HUD_INK: egui::Color32 = egui::Color32::from_rgb(224, 235, 250);
+const HUD_MUTED: egui::Color32 = egui::Color32::from_rgb(171, 194, 221);
+const HUD_GOOD: egui::Color32 = egui::Color32::from_rgb(110, 231, 183);
+const HUD_WARNING: egui::Color32 = egui::Color32::from_rgb(253, 211, 120);
+const HUD_BAD: egui::Color32 = egui::Color32::from_rgb(252, 165, 165);
+
 pub(in crate::application) fn show_performance_overlay(
     ctx: &egui::Context,
     performance: &PerformanceMonitor,
@@ -49,7 +55,7 @@ pub(super) fn show_compact_performance(
         .title_bar(false)
         .frame(compact_performance_frame())
         .show(ctx, |ui| {
-            ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
+            ui.visuals_mut().override_text_color = Some(HUD_INK);
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.set_width(COMPACT_HUD_WIDTH);
             ui.horizontal_top(|ui| {
@@ -57,7 +63,7 @@ pub(super) fn show_compact_performance(
                 let text = ui.vertical(|ui| {
                     // Keep both columns stationary when a value gains digits.
                     ui.set_width(COMPACT_HUD_WIDTH - COMPACT_METER_WIDTH - COMPACT_COLUMN_GAP);
-                    compact_hud_line(ui, &format_uptime(stats.uptime), egui::Color32::WHITE);
+                    compact_hud_line(ui, &format_uptime(stats.uptime), HUD_INK);
                     compact_hud_line(ui, &stats.connection, connection_color(&stats.connection));
                     compact_hud_line(
                         ui,
@@ -67,21 +73,21 @@ pub(super) fn show_compact_performance(
                     compact_hud_line(
                         ui,
                         &format!("{:.1} Mbps", stats.bitrate_mbps),
-                        egui::Color32::WHITE,
+                        HUD_INK,
                     );
-                    compact_hud_line(ui, &session_traffic(stats), egui::Color32::WHITE);
+                    compact_hud_line(ui, &session_traffic(stats), HUD_INK);
                     let text = &crate::i18n::t().viewer;
                     compact_hud_line(
                         ui,
                         &(text.hud_rtt)(&format_optional_ms(stats.health.value(Metric::Rtt))),
-                        health_color(stats.health.level(Metric::Rtt)),
+                        compact_health_color(stats.health.level(Metric::Rtt)),
                     );
                     compact_hud_line(
                         ui,
                         &(text.hud_frame_delay)(&format_optional_ms(
                             stats.health.value(Metric::FrameDelay),
                         )),
-                        health_color(stats.health.level(Metric::FrameDelay)),
+                        compact_health_color(stats.health.level(Metric::FrameDelay)),
                     );
                     compact_hud_line(
                         ui,
@@ -91,9 +97,9 @@ pub(super) fn show_compact_performance(
                                 .value(Metric::Loss)
                                 .map_or_else(|| "—".into(), |v| format!("{v:.2}%")),
                         ),
-                        health_color(stats.health.level(Metric::Loss)),
+                        compact_health_color(stats.health.level(Metric::Loss)),
                     );
-                    compact_hud_line(ui, &stats.quality, egui::Color32::WHITE);
+                    compact_hud_line(ui, &stats.quality, HUD_INK);
                 });
                 compact_audio_meter(ui, audio, text.response.rect.height());
             });
@@ -151,7 +157,7 @@ pub(super) fn compact_audio_meter(
         egui::Sense::hover(),
     );
     let painter = ui.painter();
-    let ink = crate::ui::theme::muted_color();
+    let ink = HUD_MUTED;
     let font = egui::FontId::monospace(7.5);
     let top = rect.top() + 12.0;
     let bottom = rect.bottom() - 4.0;
@@ -169,9 +175,9 @@ pub(super) fn compact_audio_meter(
         for segment in 0..24 {
             let color = if fill[channel] * 24.0 > segment as f32 {
                 match segment {
-                    22.. => crate::ui::theme::red_color(),
-                    17..=21 => crate::ui::theme::amber_color(),
-                    _ => crate::ui::theme::green_color(),
+                    22.. => HUD_BAD,
+                    17..=21 => HUD_WARNING,
+                    _ => HUD_GOOD,
                 }
             } else {
                 egui::Color32::from_white_alpha(24)
@@ -189,7 +195,7 @@ pub(super) fn compact_audio_meter(
             let y = y_at(peaks[channel].0);
             painter.line_segment(
                 [egui::pos2(left, y), egui::pos2(left + 5.0, y)],
-                egui::Stroke::new(1.0, crate::ui::theme::text_color()),
+                egui::Stroke::new(1.0, HUD_INK),
             );
         }
     }
@@ -207,7 +213,7 @@ pub(super) fn compact_audio_meter(
                 egui::pos2(rect.left() + 16.0, y),
                 egui::pos2(rect.left() + 18.0, y),
             ],
-            egui::Stroke::new(1.0, crate::ui::theme::disabled_color()),
+            egui::Stroke::new(1.0, HUD_MUTED.gamma_multiply(0.55)),
         );
         painter.text(
             egui::pos2(rect.right(), y),
@@ -221,8 +227,8 @@ pub(super) fn compact_audio_meter(
 
 pub(super) fn compact_performance_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(egui::Color32::from_black_alpha(165))
-        .stroke(egui::Stroke::NONE)
+        .fill(egui::Color32::from_rgb(15, 23, 42))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(67, 84, 112)))
         .corner_radius(4.0)
         .inner_margin(egui::Margin::symmetric(7, 5))
 }
@@ -232,8 +238,8 @@ pub(super) fn compact_hud_line(ui: &mut egui::Ui, text: &str, color: egui::Color
         egui::Label::new(
             egui::RichText::new(text)
                 .monospace()
-                .size(crate::ui::theme::MICRO)
-                .color(color.gamma_multiply(0.78)),
+                .size(crate::ui::theme::SMALL)
+                .color(color),
         )
         .truncate(),
     );
@@ -242,17 +248,26 @@ pub(super) fn compact_hud_line(ui: &mut egui::Ui, text: &str, color: egui::Color
 /// `LAN`/`P2P` good, `TURN` a warning, `SFU` neutral.
 pub(super) fn connection_color(connection: &str) -> egui::Color32 {
     if connection.starts_with("P2P") || connection.starts_with("LAN") {
-        good_color()
+        HUD_GOOD
     } else if connection.starts_with("TURN") {
-        warning_color()
+        HUD_WARNING
     } else {
-        egui::Color32::WHITE
+        HUD_INK
     }
 }
 
 pub(super) fn frame_rate_color(stats: &PerformanceSnapshot) -> egui::Color32 {
     // Receiving more frames than can be presented is not itself a failure.
-    health_color(stats.health.level(Metric::PresentationStall))
+    compact_health_color(stats.health.level(Metric::PresentationStall))
+}
+
+fn compact_health_color(level: Option<Level>) -> egui::Color32 {
+    match level {
+        Some(Level::Normal) => HUD_GOOD,
+        Some(Level::Warning) => HUD_WARNING,
+        Some(Level::Bad) => HUD_BAD,
+        None => HUD_MUTED,
+    }
 }
 
 pub(super) fn format_uptime(value: Duration) -> String {

@@ -358,6 +358,12 @@ impl Prepared {
         capabilities: &[format::Capability],
         settings: super::EncodingSettings,
     ) -> Result<Self> {
+        if let Some(height) = options.stream.resolution_height {
+            ensure!(
+                super::parameters::Tier::from_height(height).is_some(),
+                "unsupported stream resolution height: {height}",
+            );
+        }
         let negotiated = Arc::new(format::Negotiated::new(
             capabilities,
             &options.decoders,

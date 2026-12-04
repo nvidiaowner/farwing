@@ -2,7 +2,6 @@
 use crate::i18n::t;
 use super::screen_windows::ScreenTabBar;
 use crate::application::viewer::StreamControlUi;
-use crate::application::viewer_shortcuts::Action as ViewerShortcut;
 use crate::diagnostics::performance::PerformanceMonitor;
 use crate::features::stream_control::StreamControlHandle;
 use crate::platform::graphics::window_hwnd;
@@ -57,7 +56,7 @@ pub(in crate::application::viewer) fn player_title_bar(
             crate::ui::theme::VIEWER_CAPTION_BUTTON + 4.0
         }
         - if bar.camera {
-            2.0 * (crate::ui::theme::VIEWER_CAPTION_BUTTON + 4.0)
+            crate::ui::theme::VIEWER_CAPTION_BUTTON + 4.0
         } else {
             0.0
         };
@@ -331,46 +330,6 @@ pub(in crate::application::viewer) fn player_title_bar(
             ),
         }
     }
-    let enabled = control.mouse_mode != crate::features::remote_input::MouseMode::View
-        || control.mouse_pending;
-    // One participant controls at a time: wait until the holder gives it back.
-    let holder = (!enabled)
-        .then(|| bar.stream_control.participants().controlled_by_other())
-        .flatten();
-    if bar.camera {
-        // (see above)
-    } else {
-    let mouse_button = actions
-        .add_enabled_ui((enabled || control.ready) && holder.is_none(), |ui| {
-            let hint = if control.control_asking {
-                t().viewer.control_asking.into()
-            } else if bar.stream_control.mouse().transport_recovering() {
-                t().viewer.control_recovering.into()
-            } else if bar.stream_control.mouse().waiting_for_neutral() {
-                t().viewer.release_all_keys.into()
-            } else if enabled {
-                (t().viewer.release_control)(&crate::application::viewer_shortcuts::label(
-                    ViewerShortcut::ReleaseMouse,
-                ))
-            } else {
-                if bar.stream_control.mouse().keyboard_supported() {
-                    t().viewer.control_keyboard_mouse.into()
-                } else {
-                    t().viewer.control_mouse.into()
-                }
-            };
-
-            title_icon_button(ui, TitleIcon::Mouse, enabled, &hint)
-        })
-        .inner;
-    action.toggle_mouse = match &holder {
-        Some(holder) => mouse_button.on_disabled_hover_text(
-            crate::features::stream_control::control_turn::held_by(&holder.nickname),
-        ),
-        None => mouse_button,
-    }
-    .clicked();
-    }
     if !participants.is_empty() {
         let response = crate::ui::controls::viewer_participants_button(
             &mut actions,
@@ -429,7 +388,6 @@ pub(in crate::application::viewer) struct PlayerChromeAction {
     pub(in crate::application::viewer) exit_fullscreen: bool,
     pub(in crate::application::viewer) close: bool,
     pub(in crate::application::viewer) one_to_one: bool,
-    pub(in crate::application::viewer) toggle_mouse: bool,
     pub(in crate::application::viewer) toggle_annotation: bool,
     pub(in crate::application::viewer) drag_window: bool,
 }

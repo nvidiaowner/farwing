@@ -77,11 +77,8 @@ fn connect_options(
         settings: settings.settings,
         display: profile.local_display,
         codec: profile.codec.preferred(),
-        // The host draws the cursor into the picture unless this viewer
-        // draws it (controlling with the local or smart pointer); the
-        // policy follows the session from there.
-        cursor: !device.control_enabled
-            || device.mouse_mode == crate::features::remote_input::MouseMode::Remote,
+        // Keep the host cursor until this viewer is ready to draw its own.
+        cursor: true,
         weak_network: device.weak_network,
         cinema: device.cinema,
     }

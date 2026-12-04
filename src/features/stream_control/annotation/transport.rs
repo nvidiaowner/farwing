@@ -35,7 +35,13 @@ impl StreamControlHandle {
         }
         if received.response {
             let result = received.body.map(drop).map_err(|error| error.reason);
+            let closed = result.is_ok()
+                && s.annotation.pending.get(&received.request_id)
+                    .is_some_and(|request| matches!(request.effect, Pending::Toggle(false)));
             s.annotation.complete(received.request_id, result);
+            if closed {
+                s.restore_input_pending = s.control_intent;
+            }
         } else if matches!(
             received.body,
             Ok(ann::Annotation {

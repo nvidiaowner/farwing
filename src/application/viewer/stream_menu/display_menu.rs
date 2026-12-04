@@ -1,10 +1,15 @@
 use super::*;
 use crate::features::stream_control::{
     DisplayChangeRequest, DisplayChangeStatus, DisplayResolution, RemoteDisplayInfo,
-    StreamControlSnapshot,
+    RemoteScreen, StreamControlSnapshot,
 };
 use crate::i18n::t;
 use crate::ui::{controls, theme};
+
+pub(super) fn can_change_resolution(screens: &[RemoteScreen]) -> bool {
+    use crate::features::stream_control::wire::DisplayKind;
+    !screens.iter().any(|screen| screen.display.kind == DisplayKind::Physical)
+}
 
 #[derive(Default)]
 pub(super) struct DisplayMenu {
@@ -122,6 +127,10 @@ impl DisplayMenu {
             return;
         };
         let info = &screen.display;
+        let resolution_visible = can_change_resolution(&snapshot.screens);
+        if !resolution_visible {
+            self.request.resolution = None;
+        }
         let status = snapshot.display_changes.get(&screen_id);
         let resolution_base = Self::resolution_baseline(info, status, local_size);
         let dpi_base = Self::dpi_baseline(info, status);
@@ -138,47 +147,49 @@ impl DisplayMenu {
         ui.add_enabled_ui(
             snapshot.ready && snapshot.display_settings_supported,
             |ui| {
-                let selected = self.request.resolution.unwrap_or(resolution_base);
-                let (response, apply_resolution, cancel_resolution) = controls::setting_row(
-                    ui,
-                    t().viewer.resolution,
-                    &Self::resolution_label(selected, info),
-                    self.request.resolution.is_some(),
-                    resolution_pending,
-                );
-                egui::Popup::menu(&response).width(WIDTH).show(|ui| {
-                    menu_style(ui);
-                    if let Some(choice) = resolution_options(
+                if resolution_visible {
+                    let selected = self.request.resolution.unwrap_or(resolution_base);
+                    let (response, apply_resolution, cancel_resolution) = controls::setting_row(
                         ui,
-                        info,
-                        local_size,
-                        selected,
-                        snapshot.topology_support.resolution_conversion,
-                    ) {
-                        self.request.resolution = (choice != resolution_base).then_some(choice);
-                        self.error = None;
-                        ui.close();
-                    }
-                });
-                if self.request.resolution.is_some() {
-                    if cancel_resolution {
-                        self.request.resolution = None;
-                        self.error = None;
-                    } else if apply_resolution {
-                        self.apply(
+                        t().viewer.resolution,
+                        &Self::resolution_label(selected, info),
+                        self.request.resolution.is_some(),
+                        resolution_pending,
+                    );
+                    egui::Popup::menu(&response).width(WIDTH).show(|ui| {
+                        menu_style(ui);
+                        if let Some(choice) = resolution_options(
                             ui,
-                            handle,
-                            screen_id,
-                            DisplayChangeRequest {
-                                resolution: self.request.resolution,
-                                dpi: None,
-                            },
-                        );
+                            info,
+                            local_size,
+                            selected,
+                            snapshot.topology_support.resolution_conversion,
+                        ) {
+                            self.request.resolution = (choice != resolution_base).then_some(choice);
+                            self.error = None;
+                            ui.close();
+                        }
+                    });
+                    if self.request.resolution.is_some() {
+                        if cancel_resolution {
+                            self.request.resolution = None;
+                            self.error = None;
+                        } else if apply_resolution {
+                            self.apply(
+                                ui,
+                                handle,
+                                screen_id,
+                                DisplayChangeRequest {
+                                    resolution: self.request.resolution,
+                                    dpi: None,
+                                },
+                            );
+                        }
+                    } else if cancel_resolution {
+                        handle.cancel_display_change(screen_id);
                     }
-                } else if cancel_resolution {
-                    handle.cancel_display_change(screen_id);
+                    ui.add_space(theme::MENU_GROUP_GAP);
                 }
-                ui.add_space(theme::MENU_GROUP_GAP);
                 ui.add_enabled_ui(
                     snapshot.dpi_settings_supported && !info.dpis.is_empty(),
                     |ui| {
@@ -387,63 +398,65 @@ pub(super) fn context_menu(
         && snapshot.display_settings_supported
         && screen.is_some_and(|s| !s.display.modes.is_empty());
     let mut error = None;
-    ui.add_enabled_ui(enabled, |ui| {
-        let detail = screen
-            .map(|s| format!("{} × {}", s.width, s.height))
-            .unwrap_or_default();
-        let response = menu_row(ui, t().viewer.resolution, &detail, None, enabled, true);
-        egui::containers::menu::SubMenu::new().show(ui, &response, |ui| {
-            menu_style(ui);
-            ui.set_width(WIDTH);
-            let Some(screen) = screen else {
-                return;
-            };
-            let info = &screen.display;
-            // Checked state describes the actual desktop, not an unconfirmed request.
-            let selected = if local_size == Some((info.current.width, info.current.height)) {
-                DisplayResolution::FollowLocal {
-                    width: info.current.width,
-                    height: info.current.height,
-                }
-            } else if info.initial == Some(info.current) {
-                DisplayResolution::Initial
-            } else {
-                DisplayResolution::Mode(info.current)
-            };
-            if let Some(choice) = resolution_options(
-                ui,
-                info,
-                local_size,
-                selected,
-                snapshot.topology_support.resolution_conversion,
-            ) {
-                if super::topology_menu::resolution_needs_confirmation(handle, screen_id, choice) {
-                    super::topology_menu::request(
-                        ui.ctx(),
-                        handle,
-                        screen_id,
-                        crate::features::stream_control::DisplayTopologyAction::Resolution {
-                            screen_id,
-                            choice,
-                        },
-                    );
-                    ui.close();
+    if can_change_resolution(&snapshot.screens) {
+        ui.add_enabled_ui(enabled, |ui| {
+            let detail = screen
+                .map(|s| format!("{} × {}", s.width, s.height))
+                .unwrap_or_default();
+            let response = menu_row(ui, t().viewer.resolution, &detail, None, enabled, true);
+            egui::containers::menu::SubMenu::new().show(ui, &response, |ui| {
+                menu_style(ui);
+                ui.set_width(WIDTH);
+                let Some(screen) = screen else {
                     return;
+                };
+                let info = &screen.display;
+                // Checked state describes the actual desktop, not an unconfirmed request.
+                let selected = if local_size == Some((info.current.width, info.current.height)) {
+                    DisplayResolution::FollowLocal {
+                        width: info.current.width,
+                        height: info.current.height,
+                    }
+                } else if info.initial == Some(info.current) {
+                    DisplayResolution::Initial
+                } else {
+                    DisplayResolution::Mode(info.current)
+                };
+                if let Some(choice) = resolution_options(
+                    ui,
+                    info,
+                    local_size,
+                    selected,
+                    snapshot.topology_support.resolution_conversion,
+                ) {
+                    if super::topology_menu::resolution_needs_confirmation(handle, screen_id, choice) {
+                        super::topology_menu::request(
+                            ui.ctx(),
+                            handle,
+                            screen_id,
+                            crate::features::stream_control::DisplayTopologyAction::Resolution {
+                                screen_id,
+                                choice,
+                            },
+                        );
+                        ui.close();
+                        return;
+                    }
+                    error = handle
+                        .apply_display_change(
+                            screen_id,
+                            DisplayChangeRequest {
+                                resolution: Some(choice),
+                                dpi: None,
+                            },
+                        )
+                        .err()
+                        .map(|e| e.to_string());
+                    ui.close();
                 }
-                error = handle
-                    .apply_display_change(
-                        screen_id,
-                        DisplayChangeRequest {
-                            resolution: Some(choice),
-                            dpi: None,
-                        },
-                    )
-                    .err()
-                    .map(|e| e.to_string());
-                ui.close();
-            }
+            });
         });
-    });
+    }
     // List supported percentages; the chosen DPI is sent independently
     // with this screen's current rectangle.
     let dpi_enabled = snapshot.ready

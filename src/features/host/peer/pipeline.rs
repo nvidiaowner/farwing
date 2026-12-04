@@ -132,7 +132,7 @@ fn run(group: &Group, start: Start) -> Result<Option<End>> {
     while !group.stopped() {
         let iteration_started = Instant::now();
         let key = group.key();
-        let tier = key.target.tier();
+        let tier = key.output_tier();
         // What the members can take: the weakest active one decides.
         let vote = group.aggregate();
         let wanted = vote.is_some();
@@ -145,7 +145,7 @@ fn run(group: &Group, start: Start) -> Result<Option<End>> {
             .max(1);
         metrics.report(fps, described.adapter(), key.adapter);
         let (source_width, source_height) = described.size();
-        let budget_size = crate::media::geometry::fit_size(source_width, source_height, key.maximum);
+        let budget_size = parameters::bitrate_size((source_width, source_height), key.maximum, key.resolution);
         let bounds = parameters::fixed(format, key.target, budget_size, fps);
         let quality_target = QualityTarget {
             bitrate: bounds.maximum,

@@ -12,7 +12,7 @@ impl StreamControlHandle {
         let mut state = lock(&self.shared);
         state.mouse_transport_connected = connected;
         if !connected {
-            state.restore_input_pending = state.device_preferences.control_enabled
+            state.restore_input_pending = state.control_intent
                 && state.viewing_enabled
                 && !state.annotation.enabled
                 && !state.annotation.toggling();
@@ -85,6 +85,21 @@ impl StreamControlHandle {
         self.change_mouse_mode(mode, true, false)
     }
 
+    pub(crate) fn set_control_intent(&self, control: bool) {
+        {
+            let mut state = lock(&self.shared);
+            state.control_intent = control;
+            if control {
+                state.restore_input_pending = state.mouse.mode() == MouseMode::View;
+            }
+        }
+        if control {
+            self.mouse.repaint();
+        } else {
+            let _ = self.suspend_mouse_control();
+        }
+    }
+
     /// Turn control on, asking the host's user for it in this connection
     /// (after a refusal for lack of the grant).
     pub(crate) fn ask_control(&self) -> Result<()> {
@@ -118,6 +133,7 @@ impl StreamControlHandle {
             }
         } else {
             ensure_ready(&state)?;
+            anyhow::ensure!(state.control_intent, "{}", t().features.peer_no_control_permission);
             if state.annotation.enabled || state.annotation.toggling() {
                 bail!("{}", t().features.stream_no_control_while_annotating);
             }
@@ -135,7 +151,9 @@ impl StreamControlHandle {
         state.restore_input_pending = false;
         if user_choice {
             let previous = state.device_preferences;
-            state.device_preferences.control_enabled = mode != MouseMode::View;
+            // A safety release is session-local; the next Control entry
+            // still requests control. Keep the saved mouse style only.
+            state.control_intent = mode != MouseMode::View;
             if mode != MouseMode::View {
                 state.device_preferences.mouse_mode = mode;
             }
@@ -158,9 +176,7 @@ impl StreamControlHandle {
     pub(crate) fn restore_input_control(&self) -> Result<()> {
         let mut state = lock(&self.shared);
         let recovering = state.mouse.transport_recovering();
-        if !recovering
-            && (!state.restore_input_pending || !state.device_preferences.control_enabled)
-        {
+        if !state.control_intent || (!recovering && !state.restore_input_pending) {
             return Ok(());
         }
         if state.annotation.enabled || state.annotation.toggling() {
@@ -178,12 +194,10 @@ impl StreamControlHandle {
         }
         // Several participants take control by hand (the host refuses an
         // automatic take as well); only a holder keeps it across recovery.
-        if self.participants.others_present() && !self.participants.holds_control() {
+        if recovering && self.participants.others_present() && !self.participants.holds_control() {
             state.restore_input_pending = false;
-            if recovering {
-                state.mouse.disable();
-                self.refresh_mouse_policy(&mut state);
-            }
+            state.mouse.disable();
+            self.refresh_mouse_policy(&mut state);
             return Ok(());
         }
         let mode = if recovering {
@@ -197,9 +211,9 @@ impl StreamControlHandle {
         state.restore_input_pending = false;
         let (relative, _) = mouse_policy(&state, mode);
         state.mouse.enable(mode, relative)?;
-        // A rebuilt session starts without a token holder; the host decides
-        // whether this participant may take it back without asking.
-        self.request_turn_locked(&mut state, true, true, false);
+        // Opening Control is explicit. Transport recovery must still
+        // leave another participant's control alone.
+        self.request_turn_locked(&mut state, true, recovering, false);
         if recovering {
             tracing::info!("remote input control restored after transport recovery");
         }

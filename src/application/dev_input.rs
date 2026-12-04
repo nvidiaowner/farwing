@@ -400,6 +400,7 @@ impl Runner {
         options: &Options,
     ) -> Result<Self> {
         let input = handle.mouse().clone();
+        handle.set_control_intent(true);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         let mut last = None;
         loop {

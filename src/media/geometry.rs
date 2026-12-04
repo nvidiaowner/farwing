@@ -103,6 +103,9 @@ impl Tier {
             Self::P2160 => (3840, 2160),
         }
     }
+    pub fn from_height(height: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|tier| tier.size().1 == height)
+    }
     /// The next larger tier.
     pub fn up(self) -> Option<Self> {
         Self::ALL.get(self as usize + 1).copied()

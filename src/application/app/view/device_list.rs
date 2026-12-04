@@ -331,3 +331,21 @@ pub(super) fn empty(ui: &mut egui::Ui, title: &str) {
         ui.add_space(10.0);
     });
 }
+
+/// Separate actions so opening a passive viewer never acquires the control token.
+pub(super) fn connection_buttons(ui: &mut egui::Ui, issue: Option<&str>) -> Option<bool> {
+    let text = &crate::i18n::t().center;
+    let control = ui.add_enabled(issue.is_none(), crate::ui::controls::primary(text.control_device));
+    let watch = ui.add_enabled(issue.is_none(), crate::ui::controls::secondary(text.watch_device));
+    if let Some(issue) = issue {
+        control.clone().on_disabled_hover_text(issue);
+        watch.clone().on_disabled_hover_text(issue);
+    }
+    if control.clicked() {
+        Some(false)
+    } else if watch.clicked() {
+        Some(true)
+    } else {
+        None
+    }
+}

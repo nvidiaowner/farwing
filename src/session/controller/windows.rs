@@ -24,6 +24,7 @@ pub(super) struct WindowContext {
     pub cancel: CancellationToken,
     pub monitor: watch::Sender<Option<crate::diagnostics::performance::PerformanceMonitor>>,
     pub target: watch::Sender<Option<ViewerTarget>>,
+    pub control: watch::Receiver<bool>,
     pub key: String,
     pub background: Option<crate::application::wallpaper::Source>,
 }
@@ -31,6 +32,7 @@ pub(crate) struct ViewerHandle {
     controller_id: String,
     cancel: CancellationToken,
     info: Arc<Mutex<ViewerInfo>>,
+    control: watch::Sender<bool>,
     result: Arc<Mutex<Option<std::result::Result<ViewerEnd, String>>>>,
     key: String,
 }
@@ -56,6 +58,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 impl ViewerHandle {
+    pub fn request_control_mode(&self, control: bool) {
+        self.control.send_replace(control);
+    }
     pub fn request_audio_only(&self, enabled: bool) {
         if let Some(target) = lock(&self.info).target.as_ref()
             && let Some(session) =
@@ -194,11 +199,13 @@ fn launch(
         }
     });
     let key = format!("viewer:{}", uuid::Uuid::new_v4());
+    let (control, control_rx) = watch::channel(!options.view_only && !options.camera_only && !options.audio_only);
     let context = WindowContext {
         client,
         cancel: cancel.clone(),
         monitor,
         target,
+        control: control_rx,
         key: key.clone(),
         background,
     };
@@ -215,6 +222,7 @@ fn launch(
         controller_id,
         cancel,
         info,
+        control,
         result,
         key,
     }

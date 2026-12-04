@@ -150,11 +150,17 @@ pub(super) fn capture_loop(
         if wanted.receiver_fps > 0 {
             wanted.fps = wanted.fps.min(wanted.receiver_fps);
         }
-        let maximum_tier = negotiated.maximum_tier(source_size, wanted.maximum);
-        let budget_size =
-            crate::media::geometry::fit_size(source_size.0, source_size.1, wanted.maximum);
+        let maximum_tier = if wanted.resolution.is_some() {
+            Tier::P2160
+        } else {
+            negotiated.maximum_tier(source_size, wanted.maximum)
+        };
+        let budget_size = crate::features::host::parameters::bitrate_size(
+            source_size, wanted.maximum, wanted.resolution,
+        );
         // Automatic quality judges the link only while frames flow.
-        let flowing = wanted.sending
+        let flowing = !wanted.viewer_idle
+            && wanted.sending
             && wanted.capturing
             && connected.load(Ordering::Acquire)
             && membership
@@ -220,6 +226,7 @@ pub(super) fn capture_loop(
             cursor: wanted.cursor_capture,
             cinema: wanted.cinema,
             target,
+            resolution: if low { None } else { wanted.resolution },
             isolated,
             low,
         };
@@ -240,7 +247,7 @@ pub(super) fn capture_loop(
         if regroup {
             // Leave first: the old pipeline must not count against the limit.
             drop(membership.take());
-            let size = output_size(budget_size.0, budget_size.1, target.tier());
+            let size = output_size(budget_size.0, budget_size.1, key.output_tier());
             let joining = encode_group::Joining {
                 frames: sender.clone(),
                 clock: started,
@@ -278,7 +285,7 @@ pub(super) fn capture_loop(
         let mut bounds = control.bounds(
             wanted.format,
             stream.target,
-            budget_size,
+            crate::features::host::parameters::bitrate_size(source_size, stream.maximum, stream.resolution),
             wanted.fps.min(stream.fps),
             start,
         );

@@ -25,14 +25,13 @@ struct Entry {
     device: DeviceInfo,
     current: bool,
     viewing: bool,
-    own_session: bool,
     connect_issue: Option<String>,
     status: crate::application::app::device_status::DeviceStatus,
 }
 
 enum Action {
     Details,
-    Connect,
+    Connect { view_only: bool },
     Audio,
 }
 
@@ -56,7 +55,6 @@ impl DeviceCenterApp {
                             .as_ref()
                             .is_some_and(|c| c.groups.current_device_id == id),
                         viewing: self.is_viewing_target(id),
-                        own_session: self.viewer_for_device(id).is_some(),
                         connect_issue: self.viewer_action_issue(device),
                         status: self.device_status(device),
                     }
@@ -156,13 +154,13 @@ impl DeviceCenterApp {
         if let Some((id, action)) = picked {
             match action {
                 Action::Details => self.open_details(id),
-                Action::Connect => {
+                Action::Connect { view_only } => {
                     self.selected_device_id = Some(id);
-                    self.start_viewer();
+                    self.start_viewer_mode(view_only, false);
                 }
                 Action::Audio => {
                     self.selected_device_id = Some(id);
-                    self.start_viewer_mode(true);
+                    self.start_viewer_mode(true, true);
                 }
             }
         }
@@ -307,14 +305,9 @@ fn own_row(
         },
         |ui| {
             if entry.viewing {
-                let connect = ui.add_enabled(
-                    entry.connect_issue.is_none(),
-                    primary(if entry.own_session {
-                        text.opened
-                    } else {
-                        t().common.connect
-                    }),
-                );
+                if let Some(view_only) = device_list::connection_buttons(ui, entry.connect_issue.as_deref()) {
+                    action = Some(Action::Connect { view_only });
+                }
                 let audio = ui
                     .add_enabled_ui(entry.connect_issue.is_none(), |ui| {
                         crate::ui::controls::audio_output_button(
@@ -325,11 +318,7 @@ fn own_row(
                     })
                     .inner;
                 if let Some(issue) = &entry.connect_issue {
-                    connect.clone().on_disabled_hover_text(issue);
                     audio.clone().on_disabled_hover_text(issue);
-                }
-                if connect.clicked() {
-                    action = Some(Action::Connect);
                 }
                 if audio.clicked() {
                     action = Some(Action::Audio);

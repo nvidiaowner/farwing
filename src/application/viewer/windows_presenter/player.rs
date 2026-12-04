@@ -769,23 +769,6 @@ impl ThreadedWindowsApp {
             self.annotation.toggle();
             window.request_redraw();
         }
-        if chrome_action.toggle_mouse {
-            let state = self.stream_control.snapshot();
-            let mode = if state.mouse_mode != crate::features::remote_input::MouseMode::View
-                || state.mouse_pending
-            {
-                self.mouse.release(window);
-                crate::features::remote_input::MouseMode::View
-            } else {
-                state.mouse_preference
-            };
-            if mode != crate::features::remote_input::MouseMode::View {
-                crate::ui::controls::clear_notice(&self.egui_context, "remote-input-error");
-            }
-            if let Err(error) = self.stream_control.set_mouse_mode(mode) {
-                self.stream_control.mouse().fail(error.to_string());
-            }
-        }
         if chrome_action.one_to_one {
             self.resize_window_one_to_one(window);
         }

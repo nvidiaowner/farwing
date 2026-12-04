@@ -176,13 +176,13 @@ impl DeviceCenterApp {
 
     /// One field for every way of addressing a device.
     fn connect_bar(&mut self, ui: &mut egui::Ui) {
-        let mut connect = false;
+        let mut connect = None;
         let parsed = parse_target(&self.direct.target);
         let text = &t().center;
         cards::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let width = (ui.available_width() - 92.0).max(200.0);
+                let width = (ui.available_width() - 158.0).max(140.0);
                 let response = ui.add_sized(
                     [width, crate::ui::controls::HEIGHT],
                     singleline_input(&mut self.direct.target)
@@ -190,15 +190,16 @@ impl DeviceCenterApp {
                 );
                 if response.changed() {
                     self.direct.error = None;
+                    self.direct.code_view_only = false;
                 }
                 if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    connect = true;
+                    connect = Some(self.direct.code_view_only);
                 }
-                if ui
-                    .add_enabled(!self.direct.target.trim().is_empty(), primary(t().common.connect))
-                    .clicked()
-                {
-                    connect = true;
+                if let Some(view_only) = device_list::connection_buttons(
+                    ui,
+                    self.direct.target.trim().is_empty().then_some(text.enter_target),
+                ) {
+                    connect = Some(view_only);
                 }
             });
             ui.add_space(6.0);
@@ -218,7 +219,7 @@ impl DeviceCenterApp {
                     response.request_focus();
                 }
                 if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    connect = true;
+                    connect = Some(self.direct.code_view_only);
                 }
                 ui.add_space(8.0);
                 ui.checkbox(&mut self.direct.ask, text.ask_for_approval);
@@ -229,19 +230,19 @@ impl DeviceCenterApp {
                 detail(ui, error);
             }
         });
-        if connect {
+        if let Some(view_only) = connect {
             let (target, code, ask) = (
                 self.direct.target.clone(),
                 self.direct.code.clone(),
                 self.direct.ask,
             );
             self.direct.code.clear();
-            self.connect_target(&target, &code, ask);
+            self.connect_target(&target, &code, ask, view_only);
         }
     }
 
     /// Connect to whatever the connect bar was given.
-    fn connect_target(&mut self, text: &str, code: &str, ask: bool) {
+    fn connect_target(&mut self, text: &str, code: &str, ask: bool, view_only: bool) {
         let code = code.trim();
         match parse_target(text) {
             Err(error) => self.direct.error = Some(error),
@@ -253,24 +254,24 @@ impl DeviceCenterApp {
                     .clone()
                     .filter(|(target, _)| *target == address)
                     .map(|(_, name)| name);
-                self.connect_address(&address, code, ask, name.as_deref(), None);
+                self.connect_address(&address, code, ask, name.as_deref(), None, view_only);
             }
             Ok(Target::ShortNumber(number)) => {
                 if self.access() == Access::NoServer {
                     self.direct.error = Some(t().center.short_number_needs_server.into());
                 } else {
                     self.direct.error = None;
-                    self.request_assist_connect(number, code.to_owned());
+                    self.request_assist_connect_mode(number, code.to_owned(), view_only);
                 }
             }
-            Ok(Target::DeviceId(id)) => self.connect_device_id(&id, code, ask),
+            Ok(Target::DeviceId(id)) => self.connect_device_id(&id, code, ask, view_only),
         }
     }
 
     /// Reach a device by its ID: through the account for this account's
     /// and friends' devices, directly when it is nearby, through the server
     /// when there is one, else at the address it had last time.
-    fn connect_device_id(&mut self, id: &str, code: &str, ask: bool) {
+    fn connect_device_id(&mut self, id: &str, code: &str, ask: bool, view_only: bool) {
         self.direct.error = None;
         let account_device = self
             .devices
@@ -278,7 +279,7 @@ impl DeviceCenterApp {
             .is_some_and(|l| l.devices.iter().chain(&l.shared).any(|d| d.device_id == id));
         if account_device && code.is_empty() && !ask {
             self.selected_device_id = Some(id.to_owned());
-            self.start_viewer();
+            self.start_viewer_mode(view_only, false);
             return;
         }
         if let Some(host) = self
@@ -287,15 +288,15 @@ impl DeviceCenterApp {
             .into_iter()
             .find(|h| h.announce.device_id == id)
         {
-            self.connect_address(&host.target().to_string(), code, ask, Some(&host.announce.name), Some(id));
+            self.connect_address(&host.target().to_string(), code, ask, Some(&host.announce.name), Some(id), view_only);
             return;
         }
         if self.access() != Access::NoServer {
-            self.request_assist_connect(id.to_owned(), code.to_owned());
+            self.request_assist_connect_mode(id.to_owned(), code.to_owned(), view_only);
             return;
         }
         match store::known_host(id).filter(|h| !h.address.is_empty()) {
-            Some(host) => self.connect_address(&host.address, code, ask, Some(&host.name), Some(id)),
+            Some(host) => self.connect_address(&host.address, code, ask, Some(&host.name), Some(id), view_only),
             None => {
                 self.direct.error = Some((t().center.device_not_found)(
                     &crate::account::api::device_id_text(id),
@@ -314,6 +315,7 @@ impl DeviceCenterApp {
         ask: bool,
         name: Option<&str>,
         expected: Option<&str>,
+        view_only: bool,
     ) {
         let code = (!code.is_empty()).then(|| code.to_owned());
         let ask = ask && code.is_none();
@@ -328,19 +330,20 @@ impl DeviceCenterApp {
                     Some(id) => request.expecting(id),
                     None => request,
                 };
-                self.spawn_direct_viewer(request);
+                self.spawn_direct_viewer(request, view_only);
             }
             Err(error) => self.direct.error = Some(format!("{error:#}")),
         }
     }
 
     /// Fill the connect bar for a device that needs an access code.
-    fn ask_for_code(&mut self, target: String, name: &str) {
+    fn ask_for_code(&mut self, target: String, name: &str, view_only: bool) {
         self.direct.target_name = Some((target.clone(), name.to_owned()));
         self.direct.target = target;
         self.direct.code.clear();
         self.direct.ask = false;
         self.direct.focus_code = true;
+        self.direct.code_view_only = view_only;
         self.direct.note((t().center.needs_access_code)(name));
     }
 
@@ -427,9 +430,9 @@ impl DeviceCenterApp {
             }
         });
         match picked {
-            Some((id, super::friends::DeviceAction::Connect)) => {
+            Some((id, super::friends::DeviceAction::Connect { view_only })) => {
                 self.selected_device_id = Some(id);
-                self.start_viewer();
+                self.start_viewer_mode(view_only, false);
             }
             Some((id, super::friends::DeviceAction::Details)) => self.open_details(id),
             None => {}
@@ -448,7 +451,6 @@ impl DeviceCenterApp {
         use super::friends::DeviceAction;
         let status = self.device_status(device);
         let issue = self.viewer_action_issue(device);
-        let open = self.viewer_for_device(&device.device_id).is_some();
         let selected = self.selected_device_id.as_deref() == Some(&device.device_id);
         let texture =
             self.center_ui
@@ -474,20 +476,8 @@ impl DeviceCenterApp {
         };
         let mut action = None;
         let actions = |ui: &mut egui::Ui| {
-            let connect = ui.add_enabled(
-                issue.is_none(),
-                primary(if open {
-                    t().center.opened
-                } else {
-                    t().common.connect
-                }),
-            );
-            let connect = match &issue {
-                Some(issue) => connect.on_disabled_hover_text(issue),
-                None => connect,
-            };
-            if connect.clicked() {
-                action = Some(DeviceAction::Connect);
+            if let Some(view_only) = device_list::connection_buttons(ui, issue.as_deref()) {
+                action = Some(DeviceAction::Connect { view_only });
             }
             if ui
                 .add(crate::ui::controls::secondary(t().common.details))
@@ -552,9 +542,9 @@ impl DeviceCenterApp {
         let text = &t().center;
         enum Pick {
             /// Address, name, device ID.
-            Key(String, String, String),
-            Server(String),
-            Code(String, String),
+            Key(String, String, String, bool),
+            Server(String, bool),
+            Code(String, String, bool),
             Pair(String, String, String),
         }
         let mut picked = None;
@@ -634,31 +624,18 @@ impl DeviceCenterApp {
                             selected: false,
                         },
                         |ui| {
-                            if own_device || admits {
-                                if ui.add(primary(t().common.connect)).clicked() {
-                                    picked = Some(Pick::Key(
-                                        target.clone(),
-                                        announce.name.clone(),
-                                        announce.device_id.clone(),
-                                    ));
-                                }
-                            } else if let Some(device) = friend {
-                                // It takes friends' keys directly (also while the
-                                // server cannot be reached); otherwise through it.
-                                let direct = methods(farwing_protocol::direct::method::FRIEND);
-                                if ui.add(primary(t().common.connect)).clicked() {
-                                    picked = Some(if direct {
-                                        Pick::Key(
-                                            target.clone(),
-                                            announce.name.clone(),
-                                            announce.device_id.clone(),
-                                        )
-                                    } else {
-                                        Pick::Server(device.device_id.clone())
-                                    });
-                                }
-                            } else if ui.add_enabled(accepts_code, primary(t().common.connect)).clicked() {
-                                picked = Some(Pick::Code(target.clone(), announce.name.clone()));
+                            let issue = (!own_device && !admits && friend.is_none() && !accepts_code)
+                                .then_some(text.access_code_off);
+                            if let Some(view_only) = device_list::connection_buttons(ui, issue) {
+                                picked = Some(if own_device || admits || (
+                                    friend.is_some() && methods(farwing_protocol::direct::method::FRIEND)
+                                ) {
+                                    Pick::Key(target.clone(), announce.name.clone(), announce.device_id.clone(), view_only)
+                                } else if let Some(device) = friend {
+                                    Pick::Server(device.device_id.clone(), view_only)
+                                } else {
+                                    Pick::Code(target.clone(), announce.name.clone(), view_only)
+                                });
                             }
                             if !own_device
                                 && friend.is_none()
@@ -683,14 +660,14 @@ impl DeviceCenterApp {
             }
         });
         match picked {
-            Some(Pick::Key(target, name, id)) => {
-                self.connect_address(&target, "", false, Some(&name), Some(&id))
+            Some(Pick::Key(target, name, id, view_only)) => {
+                self.connect_address(&target, "", false, Some(&name), Some(&id), view_only)
             }
-            Some(Pick::Server(id)) => {
+            Some(Pick::Server(id, view_only)) => {
                 self.selected_device_id = Some(id);
-                self.start_viewer();
+                self.start_viewer_mode(view_only, false);
             }
-            Some(Pick::Code(target, name)) => self.ask_for_code(target, &name),
+            Some(Pick::Code(target, name, view_only)) => self.ask_for_code(target, &name, view_only),
             Some(Pick::Pair(target, device_id, name)) => match crate::transport::direct::Target::parse(&target) {
                 Ok(target) => {
                     self.direct.error = None;
@@ -873,13 +850,18 @@ impl DeviceCenterApp {
             })
             .collect();
         enum Pick {
-            Connect(super::super::recents::Recent),
-            ConnectFavorite(String),
+            Connect(super::super::recents::Recent, bool),
+            ConnectFavorite(String, bool),
             EditFavorite(SavedDevice),
             RemoveFavorite(SavedDevice),
             Favorite(SavedDevice),
             Forget(String, Option<SavedDevice>),
             ClearHistory,
+        }
+        enum RecentAction {
+            Connect { view_only: bool },
+            Forget,
+            Favorite,
         }
         let mut picked = None;
         crate::ui::controls::page_scroll("recent-devices").show(ui, |ui| {
@@ -915,10 +897,9 @@ impl DeviceCenterApp {
                                 selected: false,
                             },
                             |ui| {
-                                if server_button(ui, blocker, available, primary(t().common.connect))
-                                    .clicked()
-                                {
-                                    picked = Some(Pick::ConnectFavorite(item.connect_id.clone()));
+                                let issue = blocker.map(|b| b.reason()).or((!available).then_some(t().common.loading));
+                                if let Some(view_only) = device_list::connection_buttons(ui, issue) {
+                                    picked = Some(Pick::ConnectFavorite(item.connect_id.clone(), view_only));
                                 }
                                 if server_button(
                                     ui,
@@ -1022,14 +1003,16 @@ impl DeviceCenterApp {
                             selected: false,
                         },
                         |ui| {
-                            if ui.add_enabled(available, primary(t().common.connect)).clicked() {
-                                action = Some(0);
+                            if let Some(view_only) = device_list::connection_buttons(
+                                ui, (!available).then_some(t().common.loading),
+                            ) {
+                                action = Some(RecentAction::Connect { view_only });
                             }
                             if ui
                                 .add_enabled(available, crate::ui::controls::secondary(t().common.delete))
                                 .clicked()
                             {
-                                action = Some(1);
+                                action = Some(RecentAction::Forget);
                             }
                             if let Some(saved) = &row.saved
                                 && account
@@ -1042,39 +1025,39 @@ impl DeviceCenterApp {
                                 )
                                 .clicked()
                             {
-                                action = Some(2);
+                                action = Some(RecentAction::Favorite);
                             }
                         },
                     );
                 });
                 match action {
-                    Some(0) => picked = Some(Pick::Connect(row)),
-                    Some(1) => picked = Some(Pick::Forget(key, row.saved.clone())),
-                    Some(2) => picked = row.saved.clone().map(Pick::Favorite),
-                    _ => {}
+                    Some(RecentAction::Connect { view_only }) => picked = Some(Pick::Connect(row, view_only)),
+                    Some(RecentAction::Forget) => picked = Some(Pick::Forget(key, row.saved.clone())),
+                    Some(RecentAction::Favorite) => picked = row.saved.clone().map(Pick::Favorite),
+                    None => {}
                 }
             }
         });
         match picked {
-            Some(Pick::Connect(row)) => {
+            Some(Pick::Connect(row, view_only)) => {
                 match (&row.device_id, &row.address, row.trusted) {
                     // Reached directly before and it did not trust this
                     // device: it needs its access code again.
                     (_, Some(address), false) if row.short_number.is_none() => {
                         let name = if row.title.is_empty() { address.clone() } else { row.title.clone() };
-                        self.ask_for_code(address.clone(), &name);
+                        self.ask_for_code(address.clone(), &name, view_only);
                     }
                     (Some(id), _, _) if row.address.is_some() || row.short_number.is_none() => {
-                        self.connect_device_id(id, "", false);
+                        self.connect_device_id(id, "", false, view_only);
                     }
                     _ => {
                         if let Some(number) = row.short_number {
-                            self.request_assist_connect(number, String::new());
+                            self.request_assist_connect_mode(number, String::new(), view_only);
                         }
                     }
                 }
             }
-            Some(Pick::ConnectFavorite(number)) => self.request_assist_connect(number, String::new()),
+            Some(Pick::ConnectFavorite(number, view_only)) => self.request_assist_connect_mode(number, String::new(), view_only),
             Some(Pick::EditFavorite(item)) => {
                 self.assist.favorite_editor = Some(FavoriteEditor {
                     id: item.connect_id.clone(),

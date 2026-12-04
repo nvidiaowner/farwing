@@ -75,6 +75,10 @@ pub struct LocalDisplay {
 #[serde(default)]
 pub struct StreamSettings {
     pub quality: Quality,
+    /// An explicit encoded height tier (720/1080/1440/2160), independent of
+    /// bitrate quality. Older controllers omit it and use the legacy tiers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution_height: Option<u32>,
     /// [`Quality::Custom`]: the bitrate ceiling.
     pub bitrate_kbps: u32,
     /// Frames per second, at most the controller's refresh rate.

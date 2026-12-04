@@ -39,6 +39,7 @@ impl Wanted {
                 StreamQuality::Original => session::Quality::Ultra,
                 StreamQuality::Custom => session::Quality::Custom,
             },
+            resolution_height: Some(settings.resolution.size().1),
             bitrate_kbps: if settings.quality == StreamQuality::Custom {
                 settings.custom_bitrate_mbps * 1_000
             } else {
@@ -68,7 +69,7 @@ impl Wanted {
 }
 
 fn wanted(state: &StreamControlState) -> StreamSettings {
-    Wanted {
+    let mut wanted = Wanted {
         settings: state.settings,
         display: state.local_display,
         codec: state.codec_preference,
@@ -76,7 +77,11 @@ fn wanted(state: &StreamControlState) -> StreamSettings {
         weak_network: state.device_preferences.weak_network,
         cinema: state.device_preferences.cinema,
     }
-    .stream()
+    .stream();
+    if !state.peer.has(crate::protocol::peer::feature::STREAM_RESOLUTION) {
+        wanted.resolution_height = None;
+    }
+    wanted
 }
 
 impl StreamControlHandle {

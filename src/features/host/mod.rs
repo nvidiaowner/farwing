@@ -74,6 +74,7 @@ pub(crate) struct VideoConfig {
     pub quality: parameters::Quality,
     /// Where automatic quality starts.
     pub auto_tier: parameters::Tier,
+    pub resolution: Option<parameters::Tier>,
     pub revision: u64,
     pub format: format::Format,
     pub color: format::Color,
@@ -104,6 +105,7 @@ impl Default for VideoConfig {
             bitrate: 8_000_000,
             quality: parameters::Quality::Tier(parameters::Tier::P1080),
             auto_tier: parameters::Tier::P1080,
+            resolution: None,
             revision: 0,
             format: format::Format::AVC,
             color: format::Color::Sdr,

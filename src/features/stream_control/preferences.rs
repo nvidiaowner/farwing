@@ -93,7 +93,6 @@ impl StreamControlHandle {
         }
         state.device_preferences = preferences;
         state.device_preferences_loaded = true;
-        state.restore_input_pending = preferences.control_enabled;
         if let Err(error) = state
             .mouse
             .set_throttle(preferences.mouse_throttle, preferences.mouse_throttle_rate)

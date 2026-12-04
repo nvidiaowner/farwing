@@ -284,6 +284,7 @@ pub(crate) fn host_features() -> BTreeMap<String, u32> {
 fn host_static_features() -> BTreeMap<String, u32> {
     set(&[
         feature::DISPLAY_CONFIG,
+        feature::STREAM_RESOLUTION,
         feature::DISPLAY_VIRTUAL,
         feature::CLIPBOARD,
         feature::CLIPBOARD_FILES,

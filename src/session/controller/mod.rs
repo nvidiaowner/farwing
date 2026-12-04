@@ -444,6 +444,16 @@ impl ControllerConnection {
         self.peer.stream_control_handle()
     }
 
+    pub(super) fn follow_control_mode(&self, mut mode: tokio::sync::watch::Receiver<bool>) {
+        let handle = self.stream_control_handle();
+        handle.set_control_intent(*mode.borrow_and_update());
+        self.peer.spawn_viewing_task(async move {
+            while mode.changed().await.is_ok() {
+                handle.set_control_intent(*mode.borrow_and_update());
+            }
+        });
+    }
+
     pub fn performance_monitor(&self) -> crate::diagnostics::performance::PerformanceMonitor {
         self.peer.performance_monitor()
     }

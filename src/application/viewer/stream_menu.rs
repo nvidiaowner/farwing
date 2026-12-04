@@ -6,6 +6,7 @@ use crate::features::stream_control::{
     MouseMode, StreamControlHandle, StreamControlSettings, StreamQuality,
 };
 use crate::media::FrameRateChoice;
+use crate::media::geometry::Tier;
 
 mod camera_menu;
 mod display_menu;
@@ -30,6 +31,7 @@ use crate::ui::theme::{accent_color, hover_color, line_color, muted_color, text_
 enum Page {
     #[default]
     Quality,
+    StreamResolution,
     Codec,
     WeakNetwork,
     Custom,
@@ -48,6 +50,7 @@ impl Page {
         let t = &t().viewer;
         match self {
             Self::Quality => t.quality,
+            Self::StreamResolution => t.stream_resolution,
             Self::Codec => t.page_codec,
             Self::WeakNetwork => t.page_weak_network,
             Self::Custom => t.custom_bitrate,
@@ -703,7 +706,9 @@ pub(super) fn show_stream_control_window(
                 }
                 let title = if state.page == Page::Display {
                     t().viewer.display_settings.to_owned()
-                } else if multi_screen && matches!(state.page, Page::Quality | Page::Custom) {
+                } else if multi_screen
+                    && matches!(state.page, Page::Quality | Page::Custom | Page::StreamResolution)
+                {
                     (t().viewer.all_screens)(state.page.title())
                 } else {
                     state.page.title().to_owned()
@@ -780,6 +785,20 @@ pub(super) fn show_stream_control_window(
                                     }
                                 }
                                 section_separator(ui);
+                                let independent_resolution = !locked
+                                    && handle.peer_supports(farwing_protocol::peer::feature::STREAM_RESOLUTION);
+                                if independent_resolution
+                                    && menu_row(
+                                        ui,
+                                        t().viewer.stream_resolution,
+                                        &format!("{}p", settings.resolution.size().1),
+                                        None,
+                                        snapshot.ready,
+                                        true,
+                                    ).clicked()
+                                {
+                                    state.page = Page::StreamResolution;
+                                }
                                 let auto = (
                                     StreamQuality::Auto,
                                     snapshot.auto_quality_label.as_str(),
@@ -791,7 +810,10 @@ pub(super) fn show_stream_control_window(
                                 let fps = settings.frame_rate.value(snapshot.local_display);
                                 let ceiling = |quality: StreamQuality| {
                                     viewed
-                                        .and_then(|s| quality.ceiling(s, fps, settings.true_color))
+                                        .and_then(|s| quality.ceiling(
+                                            s, fps, settings.true_color,
+                                            independent_resolution.then_some(settings.resolution),
+                                        ))
                                         .map(mbps)
                                         .unwrap_or_default()
                                 };
@@ -861,7 +883,11 @@ pub(super) fn show_stream_control_window(
                                 let display_granted = display_lacking.is_none();
                                 let display = menu_row(
                                     ui,
-                                    t().viewer.resolution_and_dpi,
+                                    if display_menu::can_change_resolution(&snapshot.screens) {
+                                        t().viewer.resolution_and_dpi
+                                    } else {
+                                        t().viewer.display_settings
+                                    },
                                     t().viewer.this_screen,
                                     None,
                                     snapshot.display_settings_supported && display_granted,
@@ -1314,6 +1340,25 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", t().viewer.clip
                             });
                         crate::ui::controls::observe_notice(ui.ctx(),"microphone-device-query",t().viewer.microphone_devices,crate::ui::controls::DialogIcon::Error,inputs.error.as_deref());
                     }
+                    Page::StreamResolution => {
+                        let enabled = snapshot.ready
+                            && !handle.participants().shared_view()
+                            && handle.peer_supports(farwing_protocol::peer::feature::STREAM_RESOLUTION);
+                        for resolution in Tier::ALL {
+                            if menu_row(
+                                ui,
+                                &format!("{}p", resolution.size().1),
+                                "",
+                                Some(settings.resolution == resolution),
+                                enabled,
+                                false,
+                            ).clicked() && settings.resolution != resolution
+                            {
+                                settings.resolution = resolution;
+                                action = Some(Action::Apply);
+                            }
+                        }
+                    }
                     Page::Mouse => {
                         for (mode, label) in [
                             (MouseMode::Smart, t().viewer.mouse_smart),
@@ -1327,6 +1372,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", t().viewer.clip
                                 Some(snapshot.mouse_preference == mode),
                                 snapshot.ready
                                     && snapshot.mouse_modes_supported
+                                    && snapshot.control_intent
                                     && !snapshot.mouse_pending,
                                 false,
                             )

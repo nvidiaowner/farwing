@@ -79,7 +79,7 @@ fn person_card(
 
 /// What was asked for one of a friend's devices.
 pub(super) enum DeviceAction {
-    Connect,
+    Connect { view_only: bool },
     Details,
 }
 
@@ -398,9 +398,9 @@ impl DeviceCenterApp {
             detail(ui, text.no_matching_friends);
         }
         match picked {
-            Some((id, DeviceAction::Connect)) => {
+            Some((id, DeviceAction::Connect { view_only })) => {
                 self.selected_device_id = Some(id);
-                self.start_viewer();
+                self.start_viewer_mode(view_only, false);
             }
             Some((id, DeviceAction::Details)) => self.open_details(id),
             None => {}

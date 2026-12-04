@@ -619,7 +619,7 @@ impl DeviceCenterApp {
         } else {
             &device.version_name
         };
-        let mut connect = false;
+        let mut connect = None;
         let mut audio_only = false;
         let mut edit = None;
         let mut power = None;
@@ -763,28 +763,14 @@ impl DeviceCenterApp {
                 .on_hover_text(&summary_text);
             if viewing {
                 let rect = egui::Rect::from_min_size(
-                    egui::pos2(card.right() - 176.0, card.top() + 28.0),
-                    vec2(156.0, theme::CONTROL_HEIGHT),
+                    egui::pos2(card.right() - 248.0, card.top() + 28.0),
+                    vec2(228.0, theme::CONTROL_HEIGHT),
                 );
                 let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
                 let issue = self.viewer_action_issue(&device);
-                let own_session = self.viewer_for_device(&id).is_some();
-                let button = detail_button(
-                    &mut button_ui,
-                    if own_session {
-                        text.open_viewer
-                    } else {
-                        text.connect_device
-                    },
-                    Glyph::Monitor,
-                    !self.mutation_pending && !self.logout_pending && issue.is_none(),
-                    rect.size(),
-                    ButtonTone::Primary,
-                );
-                connect = button.clicked();
-                if let Some(issue) = issue {
-                    button.on_disabled_hover_text(issue);
-                }
+                button_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    connect = super::device_list::connection_buttons(ui, issue.as_deref());
+                });
             }
             let power_actions = [
                 if device.is_connected() {
@@ -1118,9 +1104,9 @@ impl DeviceCenterApp {
         if files {
             self.open_file_transfer(id.clone());
         }
-        if connect || audio_only {
+        if connect.is_some() || audio_only {
             self.selected_device_id = Some(id);
-            self.start_viewer_mode(audio_only);
+            self.start_viewer_mode(connect.unwrap_or(true), audio_only);
         } else if camera {
             self.selected_device_id = Some(id);
             self.start_camera_viewer();
