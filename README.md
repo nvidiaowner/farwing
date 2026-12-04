@@ -7,6 +7,12 @@
 
 # Farwing
 
+## 个人 Windows 版
+
+个人版在 [`nvidiaowner/farwing` 的 `personal` 分支](https://github.com/nvidiaowner/farwing/tree/personal)维护。初次切换时，从 [GitHub Releases](https://github.com/nvidiaowner/farwing/releases) 下载 Windows x64 的 EXE 并在本机运行；已有安装会使用 Farwing 的更新流程保留原设置。以后在「设置 → 关于」检查更新，下载仍由你确认。
+
+维护新版本时，同步提升 `Cargo.toml` 与 `Cargo.lock` 中的客户端版本并推送 `personal`。在该提交创建并推送 `personal-v<版本>` 标签（用注解写发行说明），GitHub Actions 会运行 `cargo dist --native` 并发布对应的 Windows EXE。在版本号中使用 `-beta.N` 会发布为预发行版。
+
 Farwing 是可自建、可独立部署的远程控制与桌面串流软件，定位类似 Moonlight 与 RustDesk：Windows 客户端、自建的 **Farwing Server** 和双方共享的 **Farwing Protocol**。
 
 | 组件 | 位置 | 说明 |
@@ -19,7 +25,7 @@ Farwing 是可自建、可独立部署的远程控制与桌面串流软件，定
 
 项目的目标与方向见 [docs/vision.md](docs/vision.md)。
 
-**当前阶段：第二轮（Farwing Protocol v2）已实现，部分项目待双机验证。** 第一轮（v1，协议与自建服务迁移）的迁移情况和验证结果见 [docs/migration-status.md](docs/migration-status.md)；第二轮的设计、实现状态与待验证项见 [docs/protocol/v2-design.md](docs/protocol/v2-design.md)。Farwing 尚未发布，不提供与旧版本（包括 v1）的兼容：客户端与服务端须使用同一版本，服务端也不迁移旧数据库。
+**上游当前阶段：第二轮（Farwing Protocol v2）已实现，部分项目待双机验证。** 第一轮（v1，协议与自建服务迁移）的迁移情况和验证结果见 [docs/migration-status.md](docs/migration-status.md)；第二轮的设计、实现状态与待验证项见 [docs/protocol/v2-design.md](docs/protocol/v2-design.md)。个人版单独给 Windows 客户端编号，当前沿用上游的 v2 协议；v1 不兼容，服务端也不迁移旧数据库。
 
 ## 快速开始
 

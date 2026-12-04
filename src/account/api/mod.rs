@@ -1043,14 +1043,6 @@ impl ServerApi {
         Ok(())
     }
 
-    pub(crate) async fn latest_release(&self, channel: &str) -> Result<Option<ReleaseInfo>> {
-        let path = format!("{}?channel={channel}", path::updates(Platform::Windows.as_str()));
-        let info: wire::UpdateInfo = self
-            .call(Method::GET, &path, Body::None, REQUEST_TIMEOUT, Auth::None)
-            .await?;
-        Ok(info.latest)
-    }
-
     // -------------------------------------------------------------- chat
 
     /// A chat request (`docs/protocol/chat-design.md` §6.2): any JSON call

@@ -1,15 +1,16 @@
-//! Release checks against the configured Farwing Server's update feed.
-//!
-//! The administrator publishes release metadata in the server configuration;
-//! the check needs no login. Without a configured server or feed there is no
-//! update source and nothing is contacted.
+//! Release checks for the personal Windows build.
 use crate::i18n::t;
 use anyhow::{Context, Result};
+use semver::Version;
+use serde::Deserialize;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 mod settings;
 
+pub(super) const RELEASES_PAGE: &str = "https://github.com/nvidiaowner/farwing/releases";
+const RELEASES_API: &str = "https://api.github.com/repos/nvidiaowner/farwing/releases";
+const TAG_PREFIX: &str = "personal-v";
 const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
@@ -25,8 +26,6 @@ pub(super) enum State {
         prerelease: bool,
     },
     NoRelease,
-    /// The server did not answer: its state, not the release's.
-    Unreachable,
     Failed(String),
 }
 
@@ -140,14 +139,6 @@ impl UpdateCheck {
         }
     }
 
-    /// Check again at once after a failed check: the server is back.
-    pub fn retry_failed(&mut self, ctx: &egui::Context) {
-        if matches!(self.state, State::Failed(_) | State::Unreachable) {
-            self.retry_at = Instant::now();
-            self.request(ctx);
-        }
-    }
-
     pub fn poll(&mut self) {
         let Some(rx) = &self.pending else {
             return;
@@ -161,11 +152,7 @@ impl UpdateCheck {
         self.cancel = None;
         self.state = result.unwrap_or_else(|error| {
             tracing::warn!(error = %format!("{error:#}"), "release check failed");
-            if out_of_reach(&error) {
-                State::Unreachable
-            } else {
-                State::Failed(format!("{error:#}"))
-            }
+            State::Failed(format!("{error:#}"))
         });
         if let State::Available { version, .. } = &self.state
             && self.notified_version.as_ref() != Some(version)
@@ -191,65 +178,81 @@ impl Drop for UpdateCheck {
     }
 }
 
-/// The server could not be reached (or did not answer in time).
-fn out_of_reach(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause.is::<tokio::time::error::Elapsed>()
-            || cause
-                .downcast_ref::<crate::account::api::ApiFailure>()
-                .is_some_and(|failure| crate::account::session_restore::out_of_reach(failure.code))
-    })
+#[derive(Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    body: Option<String>,
+    published_at: Option<String>,
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Deserialize)]
+struct GitHubAsset {
+    name: String,
+    state: String,
 }
 
 async fn latest(allow_prerelease: bool) -> Result<State> {
-    let Some(server) = crate::account::server::ServerConfig::load()? else {
-        return Ok(State::NoRelease);
-    };
-    let api = crate::account::api::ServerApi::new(&server)?;
-    let channel = if allow_prerelease { "beta" } else { "stable" };
-    let release = api
-        .latest_release(channel)
+    let releases = crate::transport::http_client()
+        .https_only(true)
+        .user_agent(concat!("Farwing-Personal/", env!("CARGO_PKG_VERSION")))
+        .build()?
+        .get(RELEASES_API)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2026-03-10")
+        .query(&[("per_page", 100)])
+        .send()
         .await
-        .context(t().app.cant_get_version)?;
-    match release {
-        Some(release) => release_state(release, env!("CARGO_PKG_VERSION"), allow_prerelease),
-        None => Ok(State::NoRelease),
-    }
+        .context("GitHub Releases")?
+        .error_for_status()
+        .context("GitHub Releases")?
+        .json::<Vec<GitHubRelease>>()
+        .await
+        .context("GitHub Releases")?;
+    release_state(releases, env!("CARGO_PKG_VERSION"), allow_prerelease)
 }
 
 fn release_state(
-    release: crate::account::api::ReleaseInfo,
+    releases: Vec<GitHubRelease>,
     current: &str,
     allow_prerelease: bool,
 ) -> Result<State> {
-    let version = semver::Version::parse(release.version.strip_prefix('v').unwrap_or(&release.version))
-        .context(t().app.invalid_server_version)?;
-    let prerelease = release.prerelease || !version.pre.is_empty();
-    if prerelease && !allow_prerelease {
+    let latest = releases
+        .into_iter()
+        .filter_map(|release| {
+            let version = Version::parse(release.tag_name.strip_prefix(TAG_PREFIX)?).ok()?;
+            let prerelease = release.prerelease || !version.pre.is_empty();
+            if release.draft || (prerelease && !allow_prerelease) {
+                return None;
+            }
+            let asset = format!("Farwing-v{version}-windows-{}.exe", std::env::consts::ARCH);
+            release
+                .assets
+                .iter()
+                .any(|file| file.name == asset && file.state == "uploaded")
+                .then_some((version, release, asset, prerelease))
+        })
+        .max_by(|(a, ..), (b, ..)| a.cmp_precedence(b));
+    let Some((version, release, asset, prerelease)) = latest else {
         return Ok(State::NoRelease);
-    }
-    let current = semver::Version::parse(current).context(t().app.invalid_current_version)?;
+    };
+    let current = Version::parse(current).context(t().app.invalid_current_version)?;
     Ok(match version.cmp_precedence(&current) {
         std::cmp::Ordering::Equal => State::Current,
         std::cmp::Ordering::Less => State::Ahead,
-        std::cmp::Ordering::Greater => {
-            // Only an absolute HTTPS link may be opened from the dialog.
-            let url = url::Url::parse(&release.url)
-                .ok()
-                .filter(|url| url.scheme() == "https")
-                .map(String::from)
-                .unwrap_or_default();
-            State::Available {
-                prerelease,
-                version: version.to_string(),
-                url,
-                notes: release.notes,
-                published: (release.published_at > 0)
-                    .then(|| chrono::DateTime::from_timestamp(release.published_at, 0))
-                    .flatten()
-                    .map(|date| date.format("%Y-%m-%d").to_string()),
-            }
-        }
+        std::cmp::Ordering::Greater => State::Available {
+            prerelease,
+            version: version.to_string(),
+            url: format!("{RELEASES_PAGE}/download/{}/{asset}", release.tag_name),
+            notes: release.body.unwrap_or_default(),
+            published: release
+                .published_at
+                .as_deref()
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .map(|date| date.format("%Y-%m-%d").to_string()),
+        },
     })
 }
 
@@ -257,33 +260,65 @@ fn release_state(
 mod tests {
     use super::*;
 
-    fn release(version: &str, prerelease: bool) -> crate::account::api::ReleaseInfo {
-        crate::account::api::ReleaseInfo {
-            version: version.into(),
-            prerelease,
-            published_at: 1_760_000_000,
-            notes: "notes".into(),
-            url: "https://example.com/farwing.exe".into(),
+    fn release(version: &str) -> GitHubRelease {
+        GitHubRelease {
+            tag_name: format!("{TAG_PREFIX}{version}"),
+            draft: false,
+            prerelease: false,
+            published_at: Some("2026-12-04T12:00:00Z".into()),
+            body: Some("Notes".into()),
+            assets: vec![GitHubAsset {
+                name: format!("Farwing-v{version}-windows-{}.exe", std::env::consts::ARCH),
+                state: "uploaded".into(),
+            }],
         }
     }
 
     #[test]
-    fn compares_versions() {
+    fn compares_versions_and_respects_the_beta_toggle() {
         assert!(matches!(
-            release_state(release("1.0.1", false), "1.0.0", false).unwrap(),
-            State::Available { .. }
-        ));
-        assert!(matches!(
-            release_state(release("1.0.0", false), "1.0.0", false).unwrap(),
+            release_state(vec![release("1.0.0")], "1.0.0", false).unwrap(),
             State::Current
         ));
         assert!(matches!(
-            release_state(release("1.1.0-beta.1", true), "1.0.0", false).unwrap(),
+            release_state(vec![release("1.1.0-beta.1")], "1.0.0", false).unwrap(),
             State::NoRelease
         ));
         assert!(matches!(
-            release_state(release("0.9.0", false), "1.0.0", true).unwrap(),
+            release_state(vec![release("1.1.0-beta.1"), release("1.0.0")], "1.0.0", true)
+                .unwrap(),
+            State::Available { prerelease: true, .. }
+        ));
+        assert!(matches!(
+            release_state(vec![release("0.9.0")], "1.0.0", false).unwrap(),
             State::Ahead
+        ));
+    }
+
+    #[test]
+    fn offers_the_newest_published_personal_windows_asset() {
+        let mut upstream = release("9.0.0");
+        upstream.tag_name = "v9.0.0".into();
+        let mut draft = release("4.0.0");
+        draft.draft = true;
+        let mut unfinished = release("3.0.0");
+        unfinished.assets[0].state = "starter".into();
+        let state = release_state(
+            vec![release("1.1.0"), upstream, draft, unfinished, release("2.0.0")],
+            "1.0.0",
+            false,
+        )
+        .unwrap();
+        let expected_url = format!(
+            "{RELEASES_PAGE}/download/personal-v2.0.0/Farwing-v2.0.0-windows-{}.exe",
+            std::env::consts::ARCH
+        );
+        assert!(matches!(
+            state,
+            State::Available { version, url, published, .. }
+                if version == "2.0.0"
+                    && url == expected_url
+                    && published.as_deref() == Some("2026-12-04")
         ));
     }
 }

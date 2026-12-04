@@ -637,7 +637,6 @@ impl DeviceCenterApp {
                         if self.assist.last_list_error.is_some() {
                             self.request_assist_refresh();
                         }
-                        self.updates.retry_failed(ctx);
                         if let Some(id) = self.center_ui.detail_id() {
                             self.request_details(id.to_owned());
                         }

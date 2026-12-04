@@ -1,0 +1,66 @@
+name: Personal Windows release
+
+on:
+  push:
+    tags:
+      - 'personal-v*'
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    if: github.repository == 'nvidiaowner/farwing'
+    runs-on: windows-2025
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Validate the release tag
+        id: version
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          $metadata = cargo +1.100.0 metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq 'farwing').version
+          if ($env:GITHUB_REF_NAME -cne "personal-v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match the Farwing version $version."
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Set up NASM
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'nasm-2.16.03-win64.zip'
+          Invoke-WebRequest 'https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip' -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '3EE4782247BCB874378D02F7EAB4E294A84D3D15F3F6EE2DE2F47A46AA7226E6') {
+            throw 'NASM archive checksum mismatch.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          (Join-Path $env:RUNNER_TEMP 'nasm-2.16.03') >> $env:GITHUB_PATH
+
+      - name: Build and verify the Windows executable
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          cargo +1.100.0 dist --native
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $asset = "target/dist/native/Farwing-v$env:VERSION-windows-x86_64.exe"
+          $channel = @()
+          if (($env:VERSION -split '\+', 2)[0] -like '*-*') {
+            $channel += '--prerelease'
+          }
+          gh release create $env:GITHUB_REF_NAME $asset --repo $env:GITHUB_REPOSITORY --verify-tag --title "Farwing Personal v$env:VERSION" --notes-from-tag @channel

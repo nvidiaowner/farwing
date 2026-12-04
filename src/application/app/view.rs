@@ -909,17 +909,6 @@ impl DeviceCenterApp {
                 (text.no_public_release)(prerelease_offered).to_owned(),
                 None,
             ),
-            // The server's state, not an update failure: no warning here.
-            State::Unreachable => (
-                current.clone(),
-                muted_color(),
-                format!(
-                    "{}\n{}",
-                    (text.current_version)(&current),
-                    text.status_unreachable
-                ),
-                None,
-            ),
             State::Failed(error) => (
                 format!("{current} !"),
                 amber_color(),
