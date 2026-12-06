@@ -320,6 +320,7 @@ pub(crate) fn supervise(running: impl Fn() -> bool + Sync) -> Result<()> {
             while alive() {
                 let session = process::active_session();
                 let enabled = session != u32::MAX;
+                let desktop_changed = super::service::take_desktop_change(session);
                 if child
                     .as_ref()
                     .is_some_and(|(id, agent, _)| !enabled || *id != session || !agent.alive())
@@ -335,6 +336,14 @@ pub(crate) fn supervise(running: impl Fn() -> bool + Sync) -> Result<()> {
                     child_pid.store(0, Ordering::Release);
                     let _ = std::fs::remove_file(&pid_file);
                     next_start = std::time::Instant::now() + Duration::from_secs(1);
+                }
+                if desktop_changed && as_service && child.is_some() {
+                    // Logon can replace the ACLs of an existing session. Keep
+                    // the resident and reapply its original grants in place.
+                    match process::Agent::grant_desktop_access(session) {
+                        Ok(()) => tracing::info!(session, "background host desktop access refreshed"),
+                        Err(error) => tracing::warn!(session, error = %format!("{error:#}"), "background host desktop access refresh failed"),
+                    }
                 }
                 if enabled && child.is_none() && std::time::Instant::now() >= next_start {
                     // A previous resident's default audio devices go back to the user.

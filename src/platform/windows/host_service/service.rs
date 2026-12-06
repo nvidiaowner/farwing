@@ -1,11 +1,30 @@
 use crate::i18n::t;
 use anyhow::Result;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use windows::{
-    Win32::{Foundation::*, System::Services::*},
+    Win32::{
+        Foundation::*,
+        System::{RemoteDesktop::WTSSESSION_NOTIFICATION, Services::*},
+        UI::WindowsAndMessaging::{WTS_SESSION_LOGOFF, WTS_SESSION_LOGON},
+    },
     core::{PWSTR, w},
 };
 static STOP: AtomicBool = AtomicBool::new(false);
+static DESKTOP_CHANGES: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+// WinUser.h: the user's desktop has become active. Not in the windows crate.
+const WTS_SESSION_DESKTOP_READY: u32 = 0x0f;
+
+pub(super) fn take_desktop_change(session: u32) -> bool {
+    let mut changes = DESKTOP_CHANGES.lock().unwrap_or_else(|p| p.into_inner());
+    // A different active session gets its permissions when its host starts.
+    std::mem::take(&mut *changes).contains(&session)
+}
 pub(crate) fn secure_attention() -> Result<()> {
     use windows::Win32::System::{LibraryLoader::*, Registry::*};
     unsafe {
@@ -51,8 +70,8 @@ pub(crate) fn run() -> Result<()> {
 }
 unsafe extern "system" fn control(
     code: u32,
-    _event: u32,
-    _data: *mut core::ffi::c_void,
+    event: u32,
+    data: *mut core::ffi::c_void,
     _context: *mut core::ffi::c_void,
 ) -> u32 {
     match code {
@@ -61,6 +80,19 @@ unsafe extern "system" fn control(
             NO_ERROR.0
         }
         SERVICE_CONTROL_INTERROGATE => NO_ERROR.0,
+        SERVICE_CONTROL_SESSIONCHANGE => {
+            if matches!(
+                event,
+                WTS_SESSION_LOGON | WTS_SESSION_LOGOFF | WTS_SESSION_DESKTOP_READY
+            ) && let Some(change) = unsafe { data.cast::<WTSSESSION_NOTIFICATION>().as_ref() }
+            {
+                DESKTOP_CHANGES
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(change.dwSessionId);
+            }
+            NO_ERROR.0
+        }
         _ => ERROR_CALL_NOT_IMPLEMENTED.0,
     }
 }
@@ -72,7 +104,9 @@ unsafe extern "system" fn main(_argc: u32, _argv: *mut PWSTR) {
         let mut state = SERVICE_STATUS {
             dwServiceType: SERVICE_WIN32_OWN_PROCESS,
             dwCurrentState: SERVICE_RUNNING,
-            dwControlsAccepted: SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+            dwControlsAccepted: SERVICE_ACCEPT_STOP
+                | SERVICE_ACCEPT_SHUTDOWN
+                | SERVICE_ACCEPT_SESSIONCHANGE,
             ..Default::default()
         };
         unsafe {
@@ -149,4 +183,42 @@ fn serve_input() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{WTS_SESSION_LOCK, WTS_SESSION_UNLOCK};
+
+    #[test]
+    fn desktop_access_refresh_tracks_logon_of_the_active_session() {
+        let send = |event, session| {
+            let mut notification = WTSSESSION_NOTIFICATION {
+                cbSize: std::mem::size_of::<WTSSESSION_NOTIFICATION>() as u32,
+                dwSessionId: session,
+            };
+            assert_eq!(
+                unsafe {
+                    control(
+                        SERVICE_CONTROL_SESSIONCHANGE,
+                        event,
+                        std::ptr::from_mut(&mut notification).cast(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                NO_ERROR.0
+            );
+        };
+        send(WTS_SESSION_LOGON, 1);
+        send(WTS_SESSION_DESKTOP_READY, 1);
+        send(WTS_SESSION_LOGON, 2);
+        assert!(take_desktop_change(1));
+        assert!(!take_desktop_change(1));
+
+        send(WTS_SESSION_LOCK, 1);
+        send(WTS_SESSION_UNLOCK, 1);
+        assert!(!take_desktop_change(1));
+        send(WTS_SESSION_LOGOFF, 1);
+        assert!(take_desktop_change(1));
+    }
 }

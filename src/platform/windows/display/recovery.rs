@@ -16,7 +16,10 @@ pub(crate) struct Serial(Handle);
 impl Serial {
     pub fn acquire() -> Result<Self> {
         let name = crate::product::wide(&crate::product::local_object("DisplayMutation"));
-        let handle = Handle(unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }?);
+        let handle = Handle(
+            unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }
+                .context(t().system.display_lock_unavailable)?,
+        );
         let result = unsafe { WaitForSingleObject(handle.0, INFINITE) };
         ensure!(
             result == WAIT_OBJECT_0 || result == WAIT_ABANDONED,

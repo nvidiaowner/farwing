@@ -400,7 +400,7 @@ impl Agent {
                 tracing::warn!(%error, "host overlay UIAccess unavailable; fullscreen annotations may be occluded");
             }
         }
-        Self::start_role(session, "", "desktop-access")?.finish(Duration::from_secs(10))?;
+        Self::grant_desktop_access(session)?;
         let job = Handle(unsafe { CreateJobObjectW(None, None)? });
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -506,6 +506,9 @@ impl Agent {
     }
     pub fn alive(&self) -> bool {
         unsafe { WaitForSingleObject(self.process.0, 0) == WAIT_TIMEOUT }
+    }
+    pub(super) fn grant_desktop_access(session: u32) -> Result<()> {
+        Self::start_role(session, "", "desktop-access")?.finish(Duration::from_secs(10))
     }
     /// Wait for a one-shot role to succeed.
     fn finish(self, timeout: Duration) -> Result<()> {
