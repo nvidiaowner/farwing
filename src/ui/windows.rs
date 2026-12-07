@@ -71,6 +71,7 @@ struct DesktopWindow {
     viewport: egui::ViewportInfo,
     close_requested: bool,
     tray: Option<super::tray::Tray>,
+    control_center: Option<windows::Win32::Foundation::HWND>,
     exiting: bool,
     show_after_present: bool,
     focus_after_present: bool,
@@ -184,11 +185,13 @@ impl Runner {
             .context("desktop factory already consumed")?;
         let app = AppSession(factory(&context, Some(graphics)));
         let uses_tray = self.root && app.0.uses_tray();
-        if uses_tray {
-            crate::application::app::instance::register_window(super::d3d11::window_hwnd(
-                &window,
-            )?)?;
-        }
+        let control_center = if uses_tray {
+            let hwnd = super::d3d11::window_hwnd(&window)?;
+            crate::application::app::instance::register_window(hwnd)?;
+            Some(hwnd)
+        } else {
+            None
+        };
         let refresh = window
             .current_monitor()
             .and_then(|monitor| monitor.refresh_rate_millihertz())
@@ -201,6 +204,7 @@ impl Runner {
             input,
             viewport,
             close_requested: false,
+            control_center,
             tray: if uses_tray {
                 Some(super::tray::Tray::new()?)
             } else {
@@ -243,6 +247,21 @@ impl Runner {
 }
 
 impl DesktopWindow {
+    fn set_visible(&self, visible: bool) {
+        if self.control_center.is_some() {
+            crate::application::app::instance::set_tray_hidden(!visible);
+        }
+        self.window.set_visible(visible);
+        // An out-of-band native minimize/show can leave winit's cached
+        // visibility already false. Close must still hide the actual HWND.
+        if !visible && let Some(hwnd) = self.control_center {
+            use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_HIDE, ShowWindow};
+            if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            }
+        }
+    }
+
     fn schedule(&mut self, when: Instant) {
         let when = self
             .last_frame
@@ -366,7 +385,7 @@ impl DesktopWindow {
         {
             self.close_requested = false;
             self.show_after_present = false;
-            self.window.set_visible(false);
+            self.set_visible(false);
             self.app.0.on_focus_changed(false);
         }
         if self.close_requested && !self.app.0.on_close_requested() {
@@ -383,7 +402,7 @@ impl DesktopWindow {
             let presented = self.presenter.render(&self.context, drawing, false)?;
             if presented.ready() && self.show_after_present {
                 self.show_after_present = false;
-                self.window.set_visible(true);
+                self.set_visible(true);
                 if std::mem::take(&mut self.focus_after_present) {
                     // Respect Windows foreground permission. winit's Windows
                     // focus_window() synthesizes Alt input; activation here
@@ -621,7 +640,7 @@ impl ApplicationHandler<Event> for Windows {
                             Err(error) => tracing::warn!(%error, "tray icon not restored"),
                         }
                     }
-                    state.window.set_visible(true);
+                    state.set_visible(true);
                     state.window.set_minimized(false);
                     // winit's focus_window() injects Alt to bypass the
                     // foreground rules. Respect the user's Windows focus.
@@ -636,7 +655,7 @@ impl ApplicationHandler<Event> for Windows {
             Event::Request(Request::Leave) => {
                 if let Some(state) = &mut self.main.state {
                     state.show_after_present = false;
-                    state.window.set_visible(false);
+                    state.set_visible(false);
                     state.app.0.on_focus_changed(false);
                     // Opening Farwing again brings the tray icon back.
                     state.tray = None;

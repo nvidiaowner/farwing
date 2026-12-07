@@ -192,8 +192,13 @@ fn data(window: HWND, icon: HICON) -> NOTIFYICONDATAW {
 
 /// Add (or update) the icon for the current state and taskbar colour.
 fn show(window: HWND, message: NOTIFY_ICON_MESSAGE) -> bool {
-    let mut icon = icon(STATE.load(Ordering::Relaxed));
-    if VOICE.load(Ordering::Relaxed) & 1 != 0 && !icon.is_invalid() {
+    let state = STATE.load(Ordering::Relaxed);
+    let mut icon = icon(state);
+    // The voice badge must not cover the red remote-access indicator.
+    if state != TrayState::Controlled as u8
+        && VOICE.load(Ordering::Relaxed) & 1 != 0
+        && !icon.is_invalid()
+    {
         icon = with_dot(icon);
     }
     let shown = unsafe { Shell_NotifyIconW(message, &data(window, icon)).as_bool() };
@@ -241,7 +246,8 @@ impl Tray {
     pub fn set_state(&self, state: TrayState, full_exit: bool) {
         FULL_EXIT.store(full_exit, Ordering::Relaxed);
         if STATE.swap(state as u8, Ordering::Relaxed) != state as u8 {
-            show(self.window, NIM_MODIFY);
+            let updated = show(self.window, NIM_MODIFY);
+            tracing::debug!(?state, updated, "tray status changed");
         }
     }
 }

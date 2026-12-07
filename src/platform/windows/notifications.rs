@@ -45,6 +45,7 @@ pub(crate) struct ToastAction {
 pub(crate) struct Toast {
     pub progress: Option<u16>,
     pub key: String,
+    pub body_action: crate::application::app::notifications::Verb,
     pub title: String,
     pub body: String,
     pub expires_at: i64,
@@ -58,10 +59,7 @@ fn escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 fn xml(toast: &Toast) -> String {
-    let uri = crate::application::app::notifications::Action::uri(
-        &toast.key,
-        crate::application::app::notifications::Verb::Open,
-    );
+    let uri = Action::uri(&toast.key, toast.body_action);
     let actions = toast
         .buttons
         .iter()

@@ -58,7 +58,7 @@ pub(super) fn cards(notices: Vec<Notice>, now: i64) -> Vec<(String, Card)> {
                     pairing: false,
                     no_trust: false,
                     busy: false,
-                    connected: false,
+                    open_center: false,
                     transfer: Some(TransferCard { progress, folder }),
                 },
             )
@@ -99,6 +99,8 @@ mod tests {
             ..Default::default()
         };
         let running = cards(vec![notice(RUNNING, 1 << 30, 34 << 20)], 100);
+        assert_eq!(running[0].1.body_action(), super::super::Verb::Dismiss);
+        assert!(running[0].1.actions().is_empty());
         assert!(running[0].1.detail.ends_with("1.0 GiB / 4.0 GiB · 34.0 MiB/s"), "{}", running[0].1.detail);
         let done = cards(vec![notice(COMPLETE, 4 << 30, 30 << 20)], 100);
         assert!(done[0].1.detail.ends_with(" · 30.0 MiB/s"), "{}", done[0].1.detail);

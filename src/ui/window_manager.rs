@@ -23,6 +23,7 @@ pub(crate) enum MainWindowSource {
     Launcher,
     Tray,
     Notification,
+    ExitFailed,
 }
 pub(crate) enum Request {
     ShowMain(MainWindowSource),

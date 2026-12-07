@@ -1,21 +1,31 @@
 //! One control center per Windows login session, independent of the EXE name.
 use crate::product::{self, WideName};
 use anyhow::{Context, Result};
+use std::cell::Cell;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, GetPropW, GetWindowThreadProcessId, MB_ICONERROR, MB_OK,
-    MB_SETFOREGROUND, MessageBoxW, PostMessageW, RegisterWindowMessageW, RemovePropW, SetPropW,
-    WM_NCDESTROY,
+    AllowSetForegroundWindow, EnumWindows, GWL_STYLE, GetPropW, GetWindowThreadProcessId,
+    MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW, PostMessageW, RegisterWindowMessageW,
+    RemovePropW, STYLESTRUCT, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetPropW, WINDOWPOS, WM_NCDESTROY,
+    WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
 pub struct Instance(HANDLE);
 const SHOW_SUBCLASS: usize = 0x4f554943;
 const NOTIFICATION_MESSAGE: usize = 0x4f554e54;
+thread_local! {
+    // The UI thread owns one device-center HWND. A native show request must
+    // not change the app's decision to keep it in the tray.
+    static TRAY_HIDDEN: Cell<bool> = const { Cell::new(true) };
+}
+pub(crate) fn set_tray_hidden(hidden: bool) {
+    TRAY_HIDDEN.set(hidden);
+}
 // Every name below is profile-specific, so profiles never block, activate,
 // close or update each other's control center.
 static UPDATING: WideName = WideName::new(|| product::local_object("Updating.v1"));
@@ -96,6 +106,7 @@ fn acquire_with_activation(activate: bool) -> Result<Option<Instance>> {
 
 pub(crate) fn register_window(hwnd: HWND) -> Result<()> {
     anyhow::ensure!(show_message() != 0, crate::i18n::t().app.register_restore_failed);
+    set_tray_hidden(true);
     unsafe {
         SetWindowSubclass(hwnd, Some(window_message), SHOW_SUBCLASS, 0).ok()?;
     }
@@ -123,6 +134,22 @@ unsafe extern "system" fn window_message(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
+    if TRAY_HIDDEN.get() && lparam.0 != 0 {
+        match message {
+            WM_WINDOWPOSCHANGING => {
+                let position = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+                if position.flags.contains(SWP_SHOWWINDOW) {
+                    position.flags &= !SWP_SHOWWINDOW;
+                    position.flags |= SWP_NOACTIVATE;
+                }
+            }
+            WM_STYLECHANGING if wparam.0 as i32 == GWL_STYLE.0 => {
+                let style = unsafe { &mut *(lparam.0 as *mut STYLESTRUCT) };
+                style.styleNew &= !WS_VISIBLE.0;
+            }
+            _ => {}
+        }
+    }
     if message == windows::Win32::UI::WindowsAndMessaging::WM_COPYDATA && lparam.0 != 0 {
         // WM_COPYDATA owns this buffer for the duration of the synchronous call.
         let data =
@@ -293,18 +320,20 @@ fn running_image(expected: &std::path::Path) -> Result<Option<Running>> {
     }
     Ok(found)
 }
-pub(crate) fn deliver_notification(uri: &str) -> Result<()> {
+pub(crate) fn deliver_notification(uri: &str, opens_center: bool) -> Result<()> {
     use windows::Win32::{System::DataExchange::COPYDATASTRUCT, UI::WindowsAndMessaging::*};
     anyhow::ensure!(uri.len() <= 256, crate::i18n::t().app.notification_too_long);
     let running = running_image(&std::env::current_exe()?)?
         .context(crate::i18n::t().app.notification_expired)?;
     // Protocol activation carries the user's foreground grant to the existing UI.
-    let mut pid = 0;
-    unsafe {
-        GetWindowThreadProcessId(running.window, Some(&mut pid));
-    }
-    if pid != 0 {
-        let _ = unsafe { AllowSetForegroundWindow(pid) };
+    if opens_center {
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(running.window, Some(&mut pid));
+        }
+        if pid != 0 {
+            let _ = unsafe { AllowSetForegroundWindow(pid) };
+        }
     }
     let data = COPYDATASTRUCT {
         dwData: NOTIFICATION_MESSAGE,
@@ -377,6 +406,59 @@ impl Running {
             unsafe { WaitForSingleObject(self.process.0, 45_000) } == WAIT_OBJECT_0,
             crate::i18n::t().app.old_version_exit_timeout
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    #[test]
+    fn tray_hidden_blocks_native_background_restore() -> Result<()> {
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let window = TestWindow(unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                32,
+                32,
+                None,
+                None,
+                None,
+                None,
+            )?
+        });
+        register_window(window.0)?;
+        unsafe {
+            let _ = ShowWindow(window.0, SW_SHOWMINNOACTIVE);
+            assert!(!IsWindowVisible(window.0).as_bool());
+            SetWindowPos(
+                window.0,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )?;
+            assert!(!IsWindowVisible(window.0).as_bool());
+
+            set_tray_hidden(false);
+            let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
+            assert!(IsWindowVisible(window.0).as_bool());
+            let _ = ShowWindow(window.0, SW_HIDE);
+        }
         Ok(())
     }
 }

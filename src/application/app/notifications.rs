@@ -60,7 +60,7 @@ pub(crate) struct Card {
     /// participant asking for control.
     pub no_trust: bool,
     pub busy: bool,
-    pub connected: bool,
+    pub open_center: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verb {
@@ -135,24 +135,22 @@ impl Card {
             ]);
             return actions;
         }
-        let (label, verb) = if self.transfer.as_ref().is_some_and(|t| t.folder.is_some()) {
-            (text.open_folder, Verb::OpenFolder)
-        } else {
-            (
-                if self.expires_at == 0 {
-                    text.control_center
-                } else {
-                    text.view
-                },
-                Verb::Open,
-            )
-        };
-        let mut actions = vec![CardAction {
-            label,
-            verb,
-            kind: ButtonKind::Normal,
-            enabled: true,
-        }];
+        let mut actions = Vec::new();
+        if self.transfer.as_ref().is_some_and(|t| t.folder.is_some()) {
+            actions.push(CardAction {
+                label: text.open_folder,
+                verb: Verb::OpenFolder,
+                kind: ButtonKind::Normal,
+                enabled: true,
+            });
+        } else if self.open_center {
+            actions.push(CardAction {
+                label: text.view,
+                verb: Verb::Open,
+                kind: ButtonKind::Normal,
+                enabled: true,
+            });
+        }
         if self.disconnect.is_some() {
             actions.push(CardAction {
                 label: t().common.disconnect,
@@ -162,6 +160,14 @@ impl Card {
             });
         }
         actions
+    }
+
+    pub fn body_action(&self) -> Verb {
+        if self.open_center {
+            Verb::Open
+        } else {
+            Verb::Dismiss
+        }
     }
 }
 #[derive(Clone)]
@@ -187,6 +193,7 @@ impl Action {
             "trust" => Verb::Trust,
             "reject" => Verb::Reject,
             "open" => Verb::Open,
+            "dismiss" => Verb::Dismiss,
             "folder" => Verb::OpenFolder,
             "disconnect" => Verb::Disconnect,
             _ => anyhow::bail!(t().app.unsupported_notification_action),
@@ -203,7 +210,8 @@ impl Action {
             Verb::Reject => "reject",
             Verb::OpenFolder => "folder",
             Verb::Disconnect => "disconnect",
-            _ => "open",
+            Verb::Open => "open",
+            Verb::Dismiss => "dismiss",
         };
         format!(
             "{}://{verb}/{ticket}",
@@ -216,94 +224,9 @@ struct Target {
     folder: Option<std::path::PathBuf>,
     generation: u64,
     request: Option<assist::Confirmation>,
+    open_center: bool,
     /// A chat message's channel: "view" opens it.
     chat: Option<i64>,
-}
-struct EndNotice {
-    id: String,
-    peer: String,
-    card: Card,
-}
-/// A "being accessed" card: one per participant.
-struct Active {
-    key: String,
-    disconnect: Option<String>,
-    caption: crate::ui::chrome::TitleBarAlert,
-    lost: bool,
-}
-fn active_key(client_id: &str, device_id: &str, session_id: &str) -> String {
-    format!("active:{client_id}:{device_id}:{session_id}")
-}
-fn active_cards(
-    status: &crate::features::host::Status,
-    devices: Option<&crate::account::api::DeviceList>,
-    catalog: Option<&super::catalog::Catalog>,
-) -> Vec<Active> {
-    use super::controlled_caption::{caption, participant_status};
-    if status.connections.len() > 1 {
-        // Each card ends exactly its own participant.
-        return (0..status.connections.len())
-            .filter_map(|index| {
-                let single = participant_status(status, index)?;
-                let connection = single.connection.as_ref()?;
-                Some(Active {
-                    key: active_key(
-                        &connection.client_id,
-                        &connection.device_id,
-                        &connection.session_id,
-                    ),
-                    disconnect: single.disconnect_target().map(str::to_owned),
-                    caption: caption(&single, devices, catalog)?,
-                    lost: connection.observation_lost,
-                })
-            })
-            .collect();
-    }
-    caption(status, devices, catalog)
-        .map(|caption| Active {
-            key: status
-                .connection
-                .as_ref()
-                .map(|c| active_key(&c.client_id, &c.device_id, &c.session_id))
-                .unwrap_or_else(|| "active".into()),
-            disconnect: status.disconnect_target().map(str::to_owned),
-            caption,
-            lost: status
-                .connection
-                .as_ref()
-                .is_some_and(|c| c.observation_lost),
-        })
-        .into_iter()
-        .collect()
-}
-#[derive(Default)]
-struct EndNotices {
-    initialized: bool,
-    seen: Option<String>,
-    current: Option<EndNotice>,
-}
-impl EndNotices {
-    fn observe(&mut self, notice: Option<EndNotice>, now: i64) {
-        if let Some(notice) = notice {
-            if self.initialized
-                && self.seen.as_ref() != Some(&notice.id)
-                && notice.card.expires_at > now
-            {
-                self.seen = Some(notice.id.clone());
-                self.current = Some(notice);
-            } else {
-                self.seen = Some(notice.id);
-            }
-        }
-        self.initialized = true;
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|n| n.card.expires_at <= now)
-        {
-            self.current = None;
-        }
-    }
 }
 pub(super) struct Center {
     pub mode: Mode,
@@ -324,10 +247,6 @@ pub(super) struct Center {
     claimed: HashSet<String>,
     preview: HashSet<String>,
     feedback: Option<(String, i64)>,
-    assist_error: Option<String>,
-    ended: EndNotices,
-    /// Each participant's last shown source, for its end notice.
-    last_source: HashMap<String, String>,
     /// The account's notifications (`docs/notifications.md`), by ID.
     account: Vec<(i64, Card)>,
     /// Chat messages, by channel (a newer one replaces the card).
@@ -364,9 +283,6 @@ impl Center {
             claimed: HashSet::new(),
             preview: HashSet::new(),
             feedback: None,
-            assist_error: None,
-            ended: EndNotices::default(),
-            last_source: HashMap::new(),
             account: Vec::new(),
             chat: Vec::new(),
         }
@@ -405,7 +321,7 @@ impl Center {
             pairing: false,
             no_trust: false,
             busy: false,
-            connected: false,
+            open_center: true,
             transfer: None,
         }
     }
@@ -444,8 +360,6 @@ impl Center {
         generation: u64,
         host: Option<&crate::features::host::Handle>,
         status_snapshot: Option<crate::features::host::Status>,
-        active: Vec<Active>,
-        ended: Option<EndNotice>,
     ) {
         for event in self.worker.events.try_iter() {
             match event {
@@ -464,16 +378,10 @@ impl Center {
             self.claimed.clear();
             self.preview.clear();
             self.feedback = None;
-            self.assist_error = None;
             self.targets.clear();
-            self.ended = EndNotices::default();
-            self.last_source.clear();
         }
         if host.is_none() {
             self.feedback = None;
-            self.assist_error = None;
-            self.ended = EndNotices::default();
-            self.last_source.clear();
         }
         let now = chrono::Utc::now().timestamp();
         let text = &t().app;
@@ -485,20 +393,7 @@ impl Center {
             .map(str::to_owned);
         let mut items = Vec::new();
         if let Some(host) = host {
-            let ended = ended.map(|mut notice| {
-                if let Some(source) = self.last_source.get(&notice.peer) {
-                    notice.card.body = source.clone();
-                }
-                notice
-            });
-            self.ended.observe(ended, now);
             let snapshot = host.assistance.snapshot();
-            if snapshot.error != self.assist_error {
-                self.assist_error = snapshot.error.clone();
-                if let Some(error) = snapshot.error {
-                    self.report(error);
-                }
-            }
             if let Some(p) = snapshot.pending.filter(|p| p.expires_at > now) {
                 let key = format!("confirm:{}", p.token);
                 // What the visitor gets once allowed: the visitor
@@ -554,74 +449,11 @@ impl Center {
                         pairing: pairing.is_some(),
                         no_trust: browser || p.control,
                         busy: p.responding,
-                        connected: false,
+                        open_center: false,
                         transfer: None,
                     },
                     Some(p),
                 ));
-            } else if let Some(a) = snapshot.attempt.filter(|p| p.expires_at > now) {
-                items.push((
-                    format!("attempt:{}", a.id),
-                    Card {
-                        disconnect: None,
-                        ticket: String::new(),
-                        at: 0,
-                        title: text.connection_attempt.into(),
-                        body: text.incoming_connection.into(),
-                        detail: if a.verifying {
-                            text.verifying_access_code.into()
-                        } else {
-                            text.no_control_permission.into()
-                        },
-                        expires_at: a.expires_at,
-                        confirmation: false,
-                        pairing: false,
-                        no_trust: false,
-                        busy: false,
-                        connected: false,
-                        transfer: None,
-                    },
-                    None,
-                ));
-            }
-            let connected = status_snapshot.as_ref().is_some_and(|s| s.connected);
-            let keys: HashSet<_> = active.iter().map(|a| a.key.clone()).collect();
-            for active in active {
-                let title = if active.lost {
-                    text.confirming_host
-                } else if connected {
-                    text.being_accessed
-                } else {
-                    text.remote_connection_lost
-                };
-                if connected && !active.lost {
-                    self.last_source
-                        .insert(active.key.clone(), clean(&active.caption.source));
-                }
-                items.push((
-                    active.key,
-                    Card {
-                        disconnect: active.disconnect,
-                        ticket: String::new(),
-                        at: 0,
-                        title: title.into(),
-                        body: clean(&active.caption.source),
-                        detail: active.caption.duration,
-                        expires_at: 0,
-                        confirmation: false,
-                        pairing: false,
-                        no_trust: false,
-                        busy: false,
-                        connected,
-                        transfer: None,
-                    },
-                    None,
-                ));
-            }
-            // A departed participant's source outlives its card until its
-            // end notice was shown; bound what is kept.
-            if self.last_source.len() > 16 {
-                self.last_source.retain(|key, _| keys.contains(key));
             }
         }
         if let Some(snapshot) = status_snapshot {
@@ -631,9 +463,6 @@ impl Center {
                 }
                 items.push((key, card, None));
             }
-        }
-        if let Some(notice) = &self.ended.current {
-            items.push((format!("ended:{}", notice.id), notice.card.clone(), None));
         }
         if let Some((error, until)) = self.feedback.as_ref().filter(|(_, until)| *until > now) {
             items.push((
@@ -650,7 +479,7 @@ impl Center {
                     pairing: false,
                     no_trust: false,
                     busy: false,
-                    connected: false,
+                    open_center: false,
                     transfer: None,
                 },
                 None,
@@ -688,6 +517,7 @@ impl Center {
                     folder: card.transfer.as_ref().and_then(|t| t.folder.clone()),
                     generation,
                     request,
+                    open_center: card.open_center,
                     chat,
                 },
             );
@@ -841,58 +671,7 @@ impl DeviceCenterApp {
             self.host.as_ref()
         };
         let snapshot = host.map(|h| h.status());
-        let active = snapshot
-            .as_ref()
-            .map(|status| active_cards(status, self.devices.as_ref(), self.catalog.as_ref()))
-            .unwrap_or_default();
-        let ended = snapshot
-            .as_ref()
-            .and_then(|s| s.ended_connection.clone())
-            .map(|end| {
-                let seconds = end.connection.elapsed_seconds.unwrap_or(0);
-                let peer = active_key(
-                    &end.connection.client_id,
-                    &end.connection.device_id,
-                    &end.connection.session_id,
-                );
-                let status = crate::features::host::Status {
-                    connected: true,
-                    session_active: true,
-                    assistance: end.assistance,
-                    connection: Some(end.connection),
-                    ..Default::default()
-                };
-                let source = super::controlled_caption::caption(
-                    &status,
-                    self.devices.as_ref(),
-                    self.catalog.as_ref(),
-                )
-                .map(|c| c.source)
-                .unwrap_or_else(|| t().app.remote_device.into());
-                EndNotice {
-                    id: end.id,
-                    peer,
-                    card: Card {
-                        disconnect: None,
-                        ticket: String::new(),
-                        at: 0,
-                        title: t().app.remote_connection_ended.into(),
-                        body: clean(&source),
-                        detail: (t().app.session_length)(&super::controlled_caption::duration(
-                            seconds,
-                        )),
-                        expires_at: end.ended_at.saturating_add(10),
-                        confirmation: false,
-                        pairing: false,
-                        no_trust: false,
-                        busy: false,
-                        connected: false,
-                        transfer: None,
-                    },
-                }
-            });
-        self.notifications
-            .update(self.login_generation, host, snapshot, active, ended);
+        self.notifications.update(self.login_generation, host, snapshot);
         while let Ok(action) = self.notifications.events.try_recv() {
             let Some(target) = self.notifications.targets.get(&action.ticket) else {
                 continue;
@@ -919,7 +698,7 @@ impl DeviceCenterApp {
                         self.notifications.worker.open_folder(folder);
                     }
                 }
-                Verb::Open => {
+                Verb::Open if target.open_center => {
                     if let Some(channel) = target.chat {
                         self.open_chat(farwing_protocol::chat::Id(channel));
                     }
@@ -929,6 +708,7 @@ impl DeviceCenterApp {
                         ),
                     );
                 }
+                Verb::Open => {}
                 Verb::Allow | Verb::Trust | Verb::Reject => {
                     if let Some(answer) = self.notifications.claim(&action, self.login_generation) {
                         if self

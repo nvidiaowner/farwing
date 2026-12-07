@@ -98,8 +98,8 @@ fn window_title() -> String {
 }
 
 pub fn notification_activation(uri: &str) -> Result<()> {
-    notifications::Action::parse(uri)?;
-    instance::deliver_notification(uri)
+    let action = notifications::Action::parse(uri)?;
+    instance::deliver_notification(uri, action.verb == notifications::Verb::Open)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -281,7 +281,11 @@ impl DeviceCenterApp {
                             let text = &t().app;
                             self.status =
                                 StatusMessage::error((text.exit_failed_with)(&error.to_string()));
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                            let _ = crate::ui::window_manager::send(
+                                crate::ui::window_manager::Request::ShowMain(
+                                    crate::ui::window_manager::MainWindowSource::ExitFailed,
+                                ),
+                            );
                             // The status line is not on every page (startup, login).
                             crate::ui::controls::notice(
                                 ctx,

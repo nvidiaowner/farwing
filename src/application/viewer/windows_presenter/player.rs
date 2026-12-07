@@ -658,7 +658,6 @@ impl ThreadedWindowsApp {
             crate::application::viewer::show_performance_overlay(
                 &ctx,
                 &self.performance,
-                &self.stream_control.audio(),
                 view.performance_mode,
                 view.performance_always_visible,
                 annotation_rect.unwrap_or_else(|| ui.available_rect_before_wrap()),
