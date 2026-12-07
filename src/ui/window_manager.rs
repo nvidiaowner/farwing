@@ -18,8 +18,14 @@ pub(crate) enum Event {
     Repaint(Repaint),
     Request(Request),
 }
+#[derive(Debug)]
+pub(crate) enum MainWindowSource {
+    Launcher,
+    Tray,
+    Notification,
+}
 pub(crate) enum Request {
-    ShowMain,
+    ShowMain(MainWindowSource),
     Exit,
     /// Close the main window and its tray icon; the process keeps working
     /// in the background until it is opened again.

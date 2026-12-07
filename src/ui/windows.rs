@@ -613,7 +613,7 @@ impl ApplicationHandler<Event> for Windows {
                     viewer.runner.user_event(event_loop, Event::Repaint(event));
                 }
             }
-            Event::Request(Request::ShowMain) => {
+            Event::Request(Request::ShowMain(source)) => {
                 if let Some(state) = &mut self.main.state {
                     if state.tray.is_none() && state.app.0.uses_tray() {
                         match super::tray::Tray::new() {
@@ -623,7 +623,13 @@ impl ApplicationHandler<Event> for Windows {
                     }
                     state.window.set_visible(true);
                     state.window.set_minimized(false);
-                    state.window.focus_window();
+                    // winit's focus_window() injects Alt to bypass the
+                    // foreground rules. Respect the user's Windows focus.
+                    let activated = super::d3d11::window_hwnd(&state.window).is_ok_and(|hwnd| {
+                        unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd) }
+                            .as_bool()
+                    });
+                    tracing::info!(?source, activated, "control center open requested");
                     state.context.request_repaint();
                 }
             }

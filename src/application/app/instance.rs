@@ -161,7 +161,8 @@ unsafe extern "system" fn window_message(
     if message == show_message() {
         // Updating visibility through the UI owner keeps winit's WindowFlags in
         // sync. Showing the HWND directly leaves VISIBLE false after tray hide.
-        let _ = crate::ui::window_manager::send(crate::ui::window_manager::Request::ShowMain);
+        use crate::ui::window_manager::{MainWindowSource, Request, send};
+        let _ = send(Request::ShowMain(MainWindowSource::Launcher));
         return LRESULT(0);
     }
     if message == WM_NCDESTROY {
@@ -192,8 +193,10 @@ fn activate_existing() -> Result<()> {
         if let Some(hwnd) = window {
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid != 0 {
-                let _ = AllowSetForegroundWindow(pid);
+            // Background launches do not have the foreground grant. Do not
+            // ask the running instance to restore a hidden or minimized window.
+            if pid == 0 || AllowSetForegroundWindow(pid).is_err() {
+                return Ok(());
             }
             let message = show_message();
             anyhow::ensure!(message != 0, crate::i18n::t().app.register_restore_failed);

@@ -269,9 +269,10 @@ unsafe extern "system" fn procedure(
         show(window, NIM_MODIFY);
     }
     if message == CALLBACK {
+        use super::window_manager::{MainWindowSource, Request, send};
         match lparam.0 as u32 {
             WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                let _ = super::window_manager::send(super::window_manager::Request::ShowMain);
+                let _ = send(Request::ShowMain(MainWindowSource::Tray));
             }
             WM_RBUTTONUP | WM_CONTEXTMENU => unsafe {
                 if let Ok(menu) = CreatePopupMenu() {
@@ -318,13 +319,13 @@ unsafe extern "system" fn procedure(
                         VOICE_ACTION.store((selected - 10) as u8, Ordering::Relaxed);
                     }
                     let request = match selected {
-                        1 => Some(super::window_manager::Request::ShowMain),
-                        2 => Some(super::window_manager::Request::Exit),
-                        3 => Some(super::window_manager::Request::Leave),
+                        1 => Some(Request::ShowMain(MainWindowSource::Tray)),
+                        2 => Some(Request::Exit),
+                        3 => Some(Request::Leave),
                         _ => None,
                     };
                     if let Some(request) = request {
-                        let _ = super::window_manager::send(request);
+                        let _ = send(request);
                     }
                 }
             },

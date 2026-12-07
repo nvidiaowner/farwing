@@ -924,7 +924,9 @@ impl DeviceCenterApp {
                         self.open_chat(farwing_protocol::chat::Id(channel));
                     }
                     let _ = crate::ui::window_manager::send(
-                        crate::ui::window_manager::Request::ShowMain,
+                        crate::ui::window_manager::Request::ShowMain(
+                            crate::ui::window_manager::MainWindowSource::Notification,
+                        ),
                     );
                 }
                 Verb::Allow | Verb::Trust | Verb::Reject => {
