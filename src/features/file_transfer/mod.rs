@@ -3,6 +3,7 @@
 //! the bulk channel.
 pub(crate) mod host;
 pub(crate) mod model;
+pub(crate) mod multipath;
 mod storage;
 pub(crate) use storage::Store;
 pub(crate) mod service;
@@ -16,17 +17,22 @@ use model::FileEntry;
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
     },
     time::Duration,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use webrtc::data_channel::RTCDataChannel;
+use webrtc::{
+    data_channel::RTCDataChannel,
+    ice_transport::{ice_candidate_type::RTCIceCandidateType, ice_server::RTCIceServer},
+    peer_connection::RTCPeerConnection,
+};
 
 use crate::i18n::t;
-use crate::transport::transfer::{Chunk, Credit, INITIAL_WINDOW, Window};
+use crate::transport::transfer::{Chunk, Credit, INITIAL_WINDOW};
+use multipath::{Lane, ReceiveWindow, RelayPeer, RelaySlot};
 use wire::{Body, Frame};
 
 pub(crate) fn lock<T>(v: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -47,7 +53,7 @@ struct Stream {
     /// Upload: what the host allows us to send.
     credit: Mutex<Credit>,
     /// Download: what we allowed the host to send.
-    window: Mutex<Window>,
+    window: Mutex<ReceiveWindow>,
     changed: Notify,
     stop: CancellationToken,
     fault: Mutex<Option<String>>,
@@ -71,7 +77,11 @@ pub(crate) struct Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        lock(&self.transport.streams).remove(&self.id);
+        let mut streams = lock(&self.transport.streams);
+        streams.remove(&self.id);
+        if streams.is_empty() {
+            lock(&self.transport.relay.peer).take();
+        }
     }
 }
 
@@ -99,6 +109,10 @@ pub(crate) struct Transport {
     fragments: Mutex<wire::Reassembly>,
     /// The host declared the `files` feature.
     supported: AtomicBool,
+    dual_lane: AtomicBool,
+    desktop: OnceLock<Weak<RTCPeerConnection>>,
+    relay_servers: Mutex<Vec<RTCIceServer>>,
+    relay: RelaySlot,
     /// 0 unknown, 1 revoked, 2 granted (`PERMISSIONS`).
     permission: AtomicI32,
     changed: Notify,
@@ -137,7 +151,16 @@ impl Transport {
             _ => {}
         }
     }
-    pub(crate) fn capabilities(&self, files: bool) {
+    pub(crate) fn bind_desktop(&self, desktop: &Arc<RTCPeerConnection>) {
+        self.desktop.set(Arc::downgrade(desktop)).expect("file transport bound once");
+    }
+
+    pub(crate) fn set_relay_servers(&self, servers: Vec<RTCIceServer>) {
+        *lock(&self.relay_servers) = servers;
+    }
+
+    pub(crate) fn capabilities(&self, files: bool, dual_lane: bool) {
+        self.dual_lane.store(dual_lane, Ordering::Release);
         self.supported.store(files, Ordering::Release);
         self.changed.notify_waiters();
     }
@@ -154,6 +177,8 @@ impl Transport {
     pub(crate) fn close(&self) {
         self.permission.store(0, Ordering::Release);
         self.supported.store(false, Ordering::Release);
+        self.dual_lane.store(false, Ordering::Release);
+        lock(&self.relay.peer).take();
         // Dropping the senders fails every waiting request.
         lock(&self.pending).clear();
         *lock(&self.fragments) = Default::default();
@@ -214,14 +239,73 @@ impl Transport {
             .context(t().features.transfer_data_send_failed)
     }
 
+    /// Open the server-forwarded lane only when the desktop already has a
+    /// direct path. Failure to open the extra lane leaves the desktop alone.
+    pub(super) async fn relay_lane(self: &Arc<Self>, stop: &CancellationToken) -> Option<Arc<RelayPeer>> {
+        if !self.dual_lane.load(Ordering::Acquire) {
+            return None;
+        }
+        let desktop = self.desktop.get()?.upgrade()?;
+        let transport = desktop.sctp().transport();
+        let pair = transport.ice_transport().get_selected_candidate_pair().await?;
+        if pair.local.typ == RTCIceCandidateType::Relay || pair.remote.typ == RTCIceCandidateType::Relay {
+            return None;
+        }
+
+        let session = lock(&self.session).clone();
+        let setup = async {
+            let _setup = self.relay.setup.lock().await;
+            if let Some(peer) = self.relay.open() {
+                return Ok(peer);
+            }
+            let servers = lock(&self.relay_servers).clone();
+            let peer = RelayPeer::new(servers).await?;
+            let this = Arc::downgrade(self);
+            peer.on_chunk(move |bytes| {
+                let this = this.clone();
+                Box::pin(async move {
+                    if let Some(this) = this.upgrade()
+                        && let Err(error) = this.receive(&bytes).await
+                    {
+                        tracing::warn!(%error, "invalid file relay frame");
+                    }
+                })
+            });
+            let sdp = peer.offer().await?;
+            let Body::RelayAnswer(answer) = self.request(Body::RelayOffer(wire::RelayDescription { sdp }), stop).await?
+            else { anyhow::bail!("unexpected file relay answer") };
+            peer.accept(answer.sdp).await?;
+            let current = lock(&self.session);
+            ensure!(current.ptr_eq(&session) && self.supported() && self.allowed(), "{}", t().features.transfer_connection_ended);
+            *lock(&self.relay.peer) = Some(peer.clone());
+            tracing::info!("file relay ready alongside the direct desktop path");
+            Ok::<_, anyhow::Error>(peer)
+        };
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => None,
+            result = tokio::time::timeout(multipath::SETUP_TIMEOUT, setup) => match result {
+                Ok(Ok(peer)) => Some(peer),
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, "using only the existing file path");
+                    None
+                }
+                Err(_) => {
+                    tracing::debug!("file relay setup timed out; using only the existing file path");
+                    None
+                }
+            },
+        }
+    }
+
     /// Register a new transfer stream of this connection.
-    pub(crate) fn register(self: &Arc<Self>, stop: CancellationToken) -> Result<Registration> {
+    pub(super) fn register(self: &Arc<Self>, stop: CancellationToken) -> Result<Registration> {
         self.ready()?;
         let (inbound, receiver) = mpsc::unbounded_channel();
         let stream = Arc::new(Stream {
             inbound,
             credit: Mutex::new(Credit::new(INITIAL_WINDOW)),
-            window: Mutex::new(Window::new()),
+            window: Mutex::default(),
             changed: Notify::new(),
             stop,
             fault: Mutex::new(None),
@@ -266,13 +350,22 @@ impl Transport {
     }
 
     /// Send one chunk of an upload within its credit.
-    pub(crate) async fn send_chunk(&self, transfer: &Registration, chunk: Chunk) -> Result<()> {
+    pub(super) async fn send_chunk(&self, transfer: &Registration, chunk: Chunk, lane: Lane, relay: Option<&RelayPeer>) -> Result<()> {
         ensure!(!transfer.stopped(), "{}", transfer.failure());
         lock(&transfer.stream.credit).spend(chunk.data.len())?;
         tokio::select! {
             biased;
             _ = transfer.cancelled() => anyhow::bail!(transfer.failure()),
-            sent = self.send_bulk(wire::chunk(&chunk)) => sent,
+            sent = async {
+                let frame = wire::chunk(&chunk);
+                if lane == Lane::DirectOnly {
+                    return self.send_bulk(frame).await;
+                }
+                let direct = lock(&self.bulk).upgrade().context(t().features.transfer_data_channel_not_connected)?;
+                relay.expect("a dual-lane sender owns its relay").send(&direct, lane, frame.into(), || {
+                    self.allowed() && self.supported() && !transfer.stopped()
+                }).await
+            } => sent,
         }
     }
 
@@ -298,16 +391,11 @@ impl Transport {
                     // Chunks still in flight after a pause or cancel.
                     return Ok(true);
                 };
-                let accounted = {
-                    let mut window = lock(&stream.window);
-                    let received = window.received();
-                    window.receive(received, chunk.data.len())
-                };
-                match accounted {
-                    Ok(()) => {
-                        let _ = stream.inbound.send(Inbound::Chunk(chunk));
-                    }
-                    Err(error) => stream.fail((t().features.transfer_host_flow_violation)(&error.to_string())),
+                let accounted = lock(&stream.window).receive(chunk, |chunk| {
+                    let _ = stream.inbound.send(Inbound::Chunk(chunk));
+                });
+                if let Err(error) = accounted {
+                    stream.fail((t().features.transfer_host_flow_violation)(&error.to_string()));
                 }
             }
             Frame::Flow(flow) => {

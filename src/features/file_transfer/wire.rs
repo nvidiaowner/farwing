@@ -20,7 +20,7 @@ pub(crate) const MAX_MESSAGE: usize = 32 * 1024 * 1024;
 pub(crate) struct FileMessage {
     #[prost(
         oneof = "Body",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 21, 22, 23, 24, 25, 26, 30"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 20, 21, 22, 23, 24, 25, 26, 27, 30"
     )]
     pub body: Option<Body>,
 }
@@ -48,6 +48,8 @@ pub(crate) enum Body {
     DownloadStart(DownloadStart),
     #[prost(message, tag = "10")]
     Cancel(Cancel),
+    #[prost(message, tag = "11")]
+    RelayOffer(RelayDescription),
     // ----------------------------------------------- responses (H→C)
     #[prost(message, tag = "20")]
     Listing(Listing),
@@ -61,6 +63,8 @@ pub(crate) enum Body {
     Manifest(Manifest),
     #[prost(message, tag = "25")]
     Accepted(Accepted),
+    #[prost(message, tag = "27")]
+    RelayAnswer(RelayDescription),
     // ------------------------------------------------- pushes (H→C)
     #[prost(message, tag = "30")]
     ItemDone(ItemDone),
@@ -86,6 +90,8 @@ impl Body {
             Self::Manifest(_) => "Manifest",
             Self::Accepted(_) => "Accepted",
             Self::ItemDone(_) => "ItemDone",
+            Self::RelayOffer(_) => "RelayOffer",
+            Self::RelayAnswer(_) => "RelayAnswer",
         }
     }
 }
@@ -355,10 +361,30 @@ pub(crate) struct Manifest {
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub(crate) struct DownloadStart {
+    #[prost(bool, tag = "3")]
+    pub dual_lane: bool,
     #[prost(uint32, tag = "1")]
     pub transfer: u32,
     #[prost(message, repeated, tag = "2")]
     pub items: Vec<ItemPlan>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct RelayDescription {
+    #[prost(string, tag = "1")]
+    pub sdp: String,
+}
+
+/// A relay offer is sent in a single FILE request frame.
+pub(crate) fn relay_offer(bytes: &[u8]) -> Option<(u32, RelayDescription)> {
+    let (header, body) = crate::protocol::peer::decode(bytes).ok()?;
+    if header.frame_type() != Some(FrameType::File) || header.flags != 0 || header.request_id == 0 {
+        return None;
+    }
+    match decode_message(&header, body).ok()?.body {
+        Ok(Body::RelayOffer(offer)) => Some((header.request_id, offer)),
+        _ => None,
+    }
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -775,6 +801,7 @@ mod tests {
     #[test]
     fn data_frames_are_classified_by_kind() {
         let data = chunk(&Chunk {
+            sequence: 0,
             stream: 4,
             kind: transfer::kind::FILE,
             offset: 0,

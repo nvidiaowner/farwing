@@ -235,6 +235,9 @@ impl NativePeer {
             core.control.clone(),
             Arc::downgrade(&connection),
         );
+        let files = data_channels.stream_control.file_transfer();
+        files.bind_desktop(&connection);
+        files.set_relay_servers(configured_ice_servers.iter().cloned().map(Into::into).collect());
         let microphone = data_channels.stream_control.microphone().clone();
         data_channels.workers.spawn(async move {
             microphone.send(audio_track).await;
@@ -494,6 +497,7 @@ impl NativePeer {
         denied: Option<&'static str>,
     ) -> Result<()> {
         let has_relay = has_turn(&servers);
+        self.stream_control_handle().file_transfer().set_relay_servers(servers.iter().cloned().map(Into::into).collect());
         *std_mutex_lock(&self.ice_servers) = servers;
         let network = self.stream_control_handle().network_control();
         network.relays_changed(has_relay, denied);

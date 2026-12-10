@@ -541,8 +541,8 @@ async fn send_items(
     items: &[FileInfo],
     progress: &mut notices::Progress,
 ) -> Result<()> {
-    let (start, plans) = match run.next().await? {
-        Event::Start(id, Body::DownloadStart(start)) => (id, start.items),
+    let (start, plans, dual_lane) = match run.next().await? {
+        Event::Start(id, Body::DownloadStart(start)) => (id, start.items, start.dual_lane),
         Event::Start(id, _) => {
             let error = Failure::new(code::PROTOCOL, t().features.transfer_download_got_upload_start).into();
             output.fail(id, &error).await?;
@@ -595,6 +595,7 @@ async fn send_items(
             .map(|i| if plans[i].skip { items[i].size } else { offsets[i] })
             .sum(),
     );
+    let mut lanes = super::super::multipath::Lanes::new(dual_lane);
     for (index, item) in items.iter().enumerate() {
         if plans[index].skip {
             continue;
@@ -629,14 +630,18 @@ async fn send_items(
             }
             let last = position + len as u64 == item.size;
             super::super::lock(&run.shared.credit).spend(len)?;
-            let packet = Packet::bulk(wire::chunk(&Chunk {
+            let mut chunk = Chunk {
+                sequence: 0,
                 stream: run.id,
                 kind: kind::FILE,
                 offset: position,
                 data: bytes::Bytes::from(data),
                 last,
                 entry,
-            }));
+            };
+            let lane = lanes.route(&mut chunk, item.size);
+            let mut packet = Packet::bulk(wire::chunk(&chunk));
+            packet.lane = lane as i32;
             tokio::select! {
                 biased;
                 _ = run.shared.stop.cancelled() => return Err(Stopped.into()),

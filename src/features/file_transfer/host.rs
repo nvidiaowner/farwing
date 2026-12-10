@@ -11,7 +11,7 @@ use super::{
     wire::{self, Body, Failure, Frame, code},
 };
 use crate::i18n::t;
-use crate::transport::transfer::{Chunk, Credit, INITIAL_WINDOW, Window};
+use crate::transport::transfer::{Chunk, Credit, INITIAL_WINDOW};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::HashMap,
@@ -44,13 +44,16 @@ pub(crate) struct Packet {
     /// Sent on the bulk channel (`TRANSFER`, `FLOW`) instead of the session channel.
     #[prost(bool, tag = "2")]
     pub bulk: bool,
+    /// Lane preference for a file chunk that can travel on both paths.
+    #[prost(enumeration = "super::multipath::Lane", tag = "3")]
+    pub lane: i32,
 }
 impl Packet {
     fn session(data: Vec<u8>) -> Self {
-        Self { data, bulk: false }
+        Self { data, bulk: false, lane: 0 }
     }
     fn bulk(data: Vec<u8>) -> Self {
-        Self { data, bulk: true }
+        Self { data, bulk: true, lane: 0 }
     }
 }
 
@@ -166,7 +169,7 @@ struct Shared {
     /// Download: what the controller allows us to send.
     credit: Mutex<Credit>,
     /// Upload: what we allowed the controller to send.
-    window: Mutex<Window>,
+    window: Mutex<super::multipath::ReceiveWindow>,
     changed: Notify,
     /// Pause/cancel request (`Cancel`), answered once the task stopped.
     cancel: Mutex<Option<(u32, bool)>>,
@@ -250,17 +253,14 @@ impl Engine {
                     // In flight after a cancel or a failure; dropped.
                     return Ok(());
                 };
-                let accounted = {
-                    let mut window = super::lock(&active.shared.window);
-                    let received = window.received();
-                    window.receive(received, chunk.data.len())
-                };
+                let accounted = super::lock(&active.shared.window).receive(chunk, |chunk| {
+                    let _ = active.events.send(Event::Chunk(chunk));
+                });
                 if let Err(error) = accounted {
                     *super::lock(&active.shared.fault) = Some((t().features.transfer_controller_exceeded_window)(&error.to_string()));
                     active.shared.stop.cancel();
                     return Ok(());
                 }
-                let _ = active.events.send(Event::Chunk(chunk));
             }
             Frame::Flow(flow) => {
                 if let Some(active) = self.transfers.get(&flow.stream)
@@ -412,7 +412,7 @@ impl Engine {
         let (events, receiver) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             credit: Mutex::new(Credit::new(INITIAL_WINDOW)),
-            window: Mutex::new(Window::new()),
+            window: Mutex::default(),
             changed: Notify::new(),
             cancel: Mutex::new(None),
             fault: Mutex::new(None),
@@ -640,6 +640,7 @@ mod tests {
                 credit.spend(len).unwrap();
                 let last = position + len == data.len();
                 c.send(&wire::chunk(&Chunk {
+                    sequence: 0,
                     stream: 1,
                     kind: kind::FILE,
                     offset: position as u64,
@@ -700,6 +701,7 @@ mod tests {
         assert_eq!(manifest.items.len(), items.len());
         let id = c
             .request(Body::DownloadStart(wire::DownloadStart {
+                dual_lane: false,
                 transfer: 2,
                 items: vec![Default::default(); manifest.items.len()],
             }))
@@ -709,7 +711,7 @@ mod tests {
         };
         assert!(accepted.offsets.iter().all(|o| *o == 0));
         let mut files: Vec<Vec<u8>> = vec![Vec::new(); manifest.items.len()];
-        let mut window = Window::new();
+        let mut window = crate::transport::transfer::Window::new();
         let mut done = 0;
         // Deliver nothing until the host stalls at its initial credit.
         let mut withheld = true;

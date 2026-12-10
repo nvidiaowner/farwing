@@ -344,7 +344,7 @@ impl StreamControlHandle {
         };
         let hello = &received.hello;
         let features = received.features();
-        self.files.capabilities(features.has(feature::FILES));
+        self.files.capabilities(features.has(feature::FILES), features.has(feature::FILES_DUAL_LANE));
         let mut state = lock(&self.shared);
         state.peer = features;
         let mut response = None;

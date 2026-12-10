@@ -42,6 +42,10 @@ pub(crate) struct Chunk {
     /// sent one after another.
     #[prost(uint32, tag = "6")]
     pub entry: u32,
+    /// FILE sequence across the two lanes, one-based. Zero keeps the original
+    /// single-lane order. Other transfer kinds leave it unset.
+    #[prost(uint64, tag = "7")]
+    pub sequence: u64,
 }
 
 /// Body of a `FLOW` frame: the receiver allows the sender to have sent up to
@@ -208,6 +212,7 @@ pub(crate) fn chunks(
             data,
             last,
             entry,
+            sequence: 0,
         }];
     }
     let count = data.len().div_ceil(CHUNK);
@@ -222,6 +227,7 @@ pub(crate) fn chunks(
                 data: data.slice(start..end),
                 last: last && index + 1 == count,
                 entry,
+            sequence: 0,
             }
         })
         .collect()

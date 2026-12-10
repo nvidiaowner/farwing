@@ -749,6 +749,7 @@ impl Inner {
             while sent < BURST && self.can_send(&stream) {
                 let end = (stream.offset + transfer::CHUNK).min(stream.data.len());
                 let chunk = Chunk {
+                    sequence: 0,
                     stream: stream.stream,
                     kind: self.kind,
                     offset: stream.offset as u64,

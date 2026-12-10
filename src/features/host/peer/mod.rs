@@ -38,7 +38,7 @@ pub(crate) struct Peer {
     remote_ice: tokio::sync::Mutex<RemoteIce>,
     transport: super::transport::Transport,
     /// The server's relays (renewed when its relay restarts).
-    ice_servers: std::sync::Mutex<Vec<RTCIceServer>>,
+    ice_servers: Arc<std::sync::Mutex<Vec<RTCIceServer>>>,
     relay_only: AtomicBool,
     input: super::input::Session,
     audio: super::audio::Audio,
@@ -598,7 +598,8 @@ impl Peer {
                 (screens, viewing)
             },
         ));
-        let files = super::files::Receiver::default();
+        let ice_servers = Arc::new(std::sync::Mutex::new(ice_servers));
+        let files = super::files::Receiver::new(ice_servers.clone());
         files.capabilities(file_capabilities);
         let file_worker = tokio::spawn(super::files::run(
             files.clone(),
@@ -817,7 +818,7 @@ impl Peer {
             control_receiver,
             remote_ice: Default::default(),
             transport: peer_transport,
-            ice_servers: std::sync::Mutex::new(ice_servers),
+            ice_servers,
             relay_only: AtomicBool::new(relay),
             input,
             audio,

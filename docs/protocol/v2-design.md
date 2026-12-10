@@ -401,7 +401,7 @@ Upload { transfer, dir, folder, items: [Item{ path, size, mtime_ns, dir }], conf
                                       → Plan { transfer, items: [ItemPlan{ offset, tail_sha256, skip }] }
 UploadStart { transfer, offsets }     → Done                   // 主控核对 tail 后确定的起点（计划值或 0）；随后主控在 bulk 上发送 TRANSFER
 Download { transfer, paths, key }     → Manifest { transfer, folder, items: [Item] }
-DownloadStart { transfer, items: [ItemPlan{ offset, tail_sha256, skip }] }
+DownloadStart { transfer, items: [ItemPlan{ offset, tail_sha256, skip }], dual_lane?: bool }
                                       → Accepted { offsets }   // 被控核对 tail 后的最终起点（计划值或 0）；随后被控发送 TRANSFER
 Cancel { transfer, key, discard }     → Done                   // 停止传输后回复；默认双方保留部分文件以便续传，
                                                                // discard 时被控删除 key 的部分文件与记录（取消上传任务；无传输时 transfer 为 0）
@@ -417,6 +417,12 @@ ItemDone { transfer, entry, error }                            // 上传：条�
 - **续传：** 被控按 `key` 保存上传记录与部分文件；`Plan`/`DownloadStart` 中 `offset` 为接收方已有的字节数，`skip` 表示已保存或按 SKIP 策略跳过。部分文件已不存在但目标文件大小与 mtime 与条目一致时视为已保存。
 - 部分文件写在目标目录的隐藏临时文件 `.{名称}.{key}.downloading` 里，完成后按冲突策略改名为最终名称（RENAME 取空闲的“名称 (n)”，SKIP 在计划时与完成时遇到同名均跳过），并设置 mtime（100 ns 精度）、去掉隐藏属性。上传文件夹时 RENAME 对顶层文件夹同样取空闲名称，OVERWRITE/SKIP 并入已有文件夹。
 - 被控的磁盘操作始终在被控用户的普通权限进程中执行（安装服务模式下为用户子进程），不在 SYSTEM 中执行。
+
+#### 原生客户端大文件双路传输
+
+双方在 HELLO 声明 `files.dual-lane`、桌面当前直连且有服务器中转时，至少有一个待传文件严格超过 10 MiB 才建立第二条文件通道。文件传输不改变远程桌面的 ICE 选路策略。主控通过同一会话的 FILE `RelayOffer { sdp }` / `RelayAnswer { sdp }` 建立独立的 TURN-only WebRTC 数据连接，复用该会话的中转权限、凭据和服务器限额。没有可用的中转、桌面本来在中转上，或对端未声明此能力时，文件继续走现有 bulk 通道。
+
+双路传输的 `TRANSFER` 块带从 1 开始的流内 `sequence`（字段 7）；`sequence=0` 保持原来的单路顺序。大文件交替优先使用两路，某路排队较多时优先让空闲一路继续发送。接收端在同一信用窗口内重排后交给顺序写入器，`FLOW` 仍走原 bulk 通道。小文件的数据、文件操作、画面和输入不使用第二条连接；传输结束后释放这条连接。
 
 ### 8.2 CLIPBOARD v2
 

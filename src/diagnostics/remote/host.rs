@@ -305,6 +305,7 @@ impl Host {
                 credit.spend(count).map_err(after)?;
             }
             let chunk = Chunk {
+                sequence: 0,
                 stream,
                 kind: transfer::kind::DIAGNOSTICS,
                 offset,

@@ -406,6 +406,12 @@ async fn send_items(
         resumed = offsets.iter().sum::<u64>(),
         "file upload starting"
     );
+    let relay = if pending.iter().zip(&plan.items).any(|(item, plan)| !plan.skip && super::multipath::large(item.size)) {
+        wire.relay_lane(stop).await
+    } else {
+        None
+    };
+    let mut lanes = super::multipath::Lanes::new(relay.is_some());
     let start = wire::UploadStart {
         transfer: transfer.id,
         offsets: offsets.clone(),
@@ -479,7 +485,8 @@ async fn send_items(
                 }
             }
             let last = position + len as u64 == item.size;
-            let chunk = Chunk {
+            let mut chunk = Chunk {
+                sequence: 0,
                 stream: transfer.id,
                 kind: kind::FILE,
                 offset: position,
@@ -487,7 +494,8 @@ async fn send_items(
                 last,
                 entry,
             };
-            wire.send_chunk(transfer, chunk).await?;
+            let lane = lanes.route(&mut chunk, item.size);
+            wire.send_chunk(transfer, chunk, lane, relay.as_deref()).await?;
             position += len as u64;
             sent += len as u64;
             repo.progress(&r.key, sent, false);
@@ -617,7 +625,10 @@ async fn receive_items(
         upsert(r, holding.partial.clone());
     }
     repo.save(r)?;
+    let dual_lane = r.files.iter().zip(&holdings).any(|(item, holding)| !holding.plan.skip && super::multipath::large(item.size))
+        && wire.relay_lane(stop).await.is_some();
     let start = wire::DownloadStart {
+        dual_lane,
         transfer: transfer.id,
         items: holdings.iter().map(|h| h.plan.clone()).collect(),
     };
