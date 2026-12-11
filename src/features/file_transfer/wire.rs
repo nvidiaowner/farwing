@@ -5,7 +5,8 @@
 //! `RESPONSE` flag; `ItemDone` pushes carry ID 0. A message larger than
 //! [`crate::protocol::peer::FRAGMENT`] is split over consecutive frames of the same ID, all but the
 //! last flagged `MORE` (§5.1). File data travels as `TRANSFER{kind: FILE}`
-//! paced by `FLOW{channel: BULK, kind: FILE}` on the bulk channel.
+//! paced by `FLOW{channel: BULK, kind: FILE}` on the same file transport.
+//! Older peers and small files use the session's bulk channel.
 use super::model::{FileEntry, FileInfo, entry};
 use crate::i18n::t;
 use crate::protocol::peer::{FrameType, Header, flags};
@@ -336,6 +337,8 @@ pub(crate) struct UploadStart {
     /// Start of every item after the controller checked the tails.
     #[prost(uint64, repeated, tag = "2")]
     pub offsets: Vec<u64>,
+    #[prost(enumeration = "super::multipath::Paths", tag = "3")]
+    pub paths: i32,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -363,6 +366,8 @@ pub(crate) struct Manifest {
 pub(crate) struct DownloadStart {
     #[prost(bool, tag = "3")]
     pub dual_lane: bool,
+    #[prost(enumeration = "super::multipath::Paths", tag = "4")]
+    pub paths: i32,
     #[prost(uint32, tag = "1")]
     pub transfer: u32,
     #[prost(message, repeated, tag = "2")]
@@ -373,6 +378,9 @@ pub(crate) struct DownloadStart {
 pub(crate) struct RelayDescription {
     #[prost(string, tag = "1")]
     pub sdp: String,
+    /// False keeps the legacy TURN-only offer/answer meaning.
+    #[prost(bool, tag = "2")]
+    pub direct: bool,
 }
 
 /// A relay offer is sent in a single FILE request frame.

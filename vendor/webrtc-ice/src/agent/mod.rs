@@ -19,6 +19,7 @@ mod load_test;
 mod local_port;
 pub(crate) mod network_catalog;
 mod punch;
+pub use crate::candidate::path_quality::AccessPathQuality;
 pub use punch::NatMapping;
 mod shared_socket;
 pub(crate) mod tcp_port;
@@ -504,6 +505,16 @@ impl Agent {
             .media_counts
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some((expected, arrived, bytes));
+    }
+
+    /// Local access quality measured independently of this ICE connection.
+    pub async fn report_access_path(&self, quality: AccessPathQuality, recovered: bool) {
+        *self.internal.access_path.lock().unwrap_or_else(|e| e.into_inner()) = quality;
+        let auto_can_try_direct = self.candidate_types.read().unwrap_or_else(|e| e.into_inner())
+            .iter().any(|kind| *kind != CandidateType::Relay);
+        if recovered && self.is_controlling() && auto_can_try_direct {
+            self.internal.retry_direct_after_access_recovery().await;
+        }
     }
 
     /// Both sides' NAT mappings as measured by the application, for probe

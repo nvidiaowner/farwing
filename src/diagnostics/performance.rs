@@ -28,6 +28,7 @@ pub struct PerformanceSnapshot {
     /// Remote new-picture markers counted at successful presentation.
     pub actual_fps: f64,
     pub current_delay_ms: Option<f64>,
+    pub(crate) baidu_rtt_ms: Option<u32>,
     /// HUD frame delay: host capture to presentation here, averaged over
     /// the last second; where the capture time is not known yet, interval
     /// processing + interval sending + measured RTT.
@@ -232,6 +233,7 @@ struct PerformanceInner {
     presentation_queue_peak_frames: AtomicU64,
     connection: RwLock<String>,
     session_traffic_bytes: AtomicU64,
+    baidu_rtt_ms: AtomicU64,
     server_budget_kbps: AtomicU64,
     decoder: RwLock<String>,
     video_codec: RwLock<String>,
@@ -665,6 +667,7 @@ impl PerformanceMonitor {
                 presentation_queue_frames: AtomicU64::new(0),
                 presentation_queue_peak_frames: AtomicU64::new(0),
                 session_traffic_bytes: AtomicU64::new(0),
+                baidu_rtt_ms: AtomicU64::new(u64::MAX),
                 connection: RwLock::new(crate::i18n::t().session.perf_connecting.to_owned()),
                 server_budget_kbps: AtomicU64::new(0),
                 decoder: RwLock::new(crate::i18n::t().session.perf_waiting_video.to_owned()),
@@ -1163,6 +1166,10 @@ impl PerformanceMonitor {
         self.inner.session_traffic_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    pub(crate) fn set_baidu_rtt(&self, ms: Option<u32>) {
+        self.inner.baidu_rtt_ms.store(ms.map_or(u64::MAX, u64::from), Ordering::Relaxed);
+    }
+
     pub(crate) fn set_connection(&self, connection: impl Into<String>) {
         *write_lock(&self.inner.connection) = connection.into();
     }
@@ -1504,6 +1511,7 @@ impl PerformanceMonitor {
         let mut snapshot = PerformanceSnapshot {
             health: health::Assessment::default(),
             connection: read_lock(&common.connection).clone(),
+            baidu_rtt_ms: u32::try_from(common.baidu_rtt_ms.load(Ordering::Relaxed)).ok(),
             session_traffic_bytes: common.session_traffic_bytes.load(Ordering::Relaxed),
             server_budget_kbps: common.server_budget_kbps.load(Ordering::Relaxed),
             decoder: read_lock(&self.inner.decoder).clone(),

@@ -104,6 +104,13 @@ impl RTCIceTransport {
         }
     }
 
+    /// External access probe used by the controlling agent's path choice.
+    pub async fn report_access_path(&self, quality: ice::agent::AccessPathQuality, recovered: bool) {
+        if let Some(agent) = self.gatherer.get_agent().await {
+            agent.report_access_path(quality, recovered).await;
+        }
+    }
+
     /// Both sides' measured NAT mappings, for the agent's probe punching.
     pub async fn set_nat_mappings(
         &self,

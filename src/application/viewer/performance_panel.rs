@@ -168,6 +168,7 @@ pub(super) fn show(
                         super::hud::frame_rate_color(s),
                         now,
                     );
+                    ui.label(egui::RichText::new(super::hud::baidu_rtt_line(s)).color(theme::muted_color()));
                     panel.trace(
                         ui,
                         1,

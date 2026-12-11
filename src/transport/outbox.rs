@@ -74,6 +74,10 @@ impl Outbox {
             .await;
     }
 
+    fn fits(&self, queued: usize, len: usize) -> bool {
+        queued == 0 || queued + len <= self.queue
+    }
+
     /// Wait for room for `len` bytes (a frame larger than the queue goes
     /// once the queue is empty), then enqueue. The caller holds the writer.
     async fn enqueue(&self, channel: &RTCDataChannel, frame: &Bytes, alive: &impl Fn() -> bool) -> Result<()> {
@@ -87,7 +91,7 @@ impl Outbox {
                 crate::i18n::t().session.data_channel_closed
             );
             let queued = channel.buffered_amount().await;
-            if queued == 0 || queued + frame.len() <= self.queue {
+            if self.fits(queued, frame.len()) {
                 break;
             }
             // Above the low-water mark the callback wakes us; below it (a
@@ -119,6 +123,48 @@ pub(crate) async fn send_while(
     alive: impl Fn() -> bool,
 ) -> Result<()> {
     send_all(channel, [frame], alive).await
+}
+
+/// Queue one frame on the first path with space. Waiting for both outboxes
+/// avoids blocking a writable link behind a full one. Never race two sends.
+pub(crate) async fn send_either(
+    first: &Arc<RTCDataChannel>,
+    second: &Arc<RTCDataChannel>,
+    frame: Bytes,
+    alive: impl Fn() -> bool,
+) -> Result<()> {
+    let first_out = outbox(first);
+    let second_out = outbox(second);
+    let paths = [(&first_out, first), (&second_out, second)];
+    tokio::join!(first_out.install(first), second_out.install(second));
+    tokio::time::timeout(SEND_TIMEOUT, async {
+        loop {
+            let wake_first = first_out.drained.notified();
+            let wake_second = second_out.drained.notified();
+            tokio::pin!(wake_first, wake_second);
+            wake_first.as_mut().enable();
+            wake_second.as_mut().enable();
+            ensure!(
+                alive() && paths.iter().all(|(_, ch)| ch.ready_state() == RTCDataChannelState::Open),
+                "{}", crate::i18n::t().session.data_channel_closed,
+            );
+            for (out, ch) in paths {
+                let Ok(_writer) = out.writer.try_lock() else { continue };
+                if out.fits(ch.buffered_amount().await, frame.len()) {
+                    ensure!(alive(), "{}", crate::i18n::t().session.data_channel_closed);
+                    ch.send(&frame).await?;
+                    return Ok(());
+                }
+            }
+            tokio::select! {
+                _ = wake_first => {}
+                _ = wake_second => {}
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
+    })
+    .await
+    .context(crate::i18n::t().session.data_channel_send_timeout)?
 }
 
 /// Send `frames` back to back (the fragments of one message), no other

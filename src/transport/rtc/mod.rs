@@ -11,6 +11,7 @@ mod negotiation;
 mod peer;
 mod receive;
 pub(crate) mod recovery;
+mod access_probe;
 mod statistics;
 mod tracks;
 mod workers;

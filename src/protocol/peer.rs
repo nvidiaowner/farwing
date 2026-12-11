@@ -251,6 +251,7 @@ pub(crate) fn controller_features() -> BTreeMap<String, u32> {
         feature::CLIPBOARD_FILES,
         feature::FILES,
         feature::FILES_DUAL_LANE,
+        feature::FILES_INDEPENDENT_LANES,
         feature::CURSOR_PARTICIPANTS,
     ]);
     if !RECOVERY_DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -291,6 +292,7 @@ fn host_static_features() -> BTreeMap<String, u32> {
         feature::CLIPBOARD_FILES,
         feature::FILES,
         feature::FILES_DUAL_LANE,
+        feature::FILES_INDEPENDENT_LANES,
         feature::CURSOR_PARTICIPANTS,
         feature::VIDEO_RECOVERY,
         feature::ANNOTATION,

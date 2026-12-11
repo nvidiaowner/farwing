@@ -1,6 +1,5 @@
 //! File management and transfer, FILE v2 (`docs/protocol/v2-design.md` §8.1):
-//! typed requests on the session channel, file data as `TRANSFER`/`FLOW` on
-//! the bulk channel.
+//! typed requests on the session channel and a separate data plane for large files.
 pub(crate) mod host;
 pub(crate) mod model;
 pub(crate) mod multipath;
@@ -32,7 +31,7 @@ use webrtc::{
 
 use crate::i18n::t;
 use crate::transport::transfer::{Chunk, Credit, INITIAL_WINDOW};
-use multipath::{Lane, ReceiveWindow, RelayPeer, RelaySlot};
+use multipath::{FilePeers, Lane, LanePeer, Paths, PeerKind, ReceiveWindow};
 use wire::{Body, Frame};
 
 pub(crate) fn lock<T>(v: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -80,7 +79,7 @@ impl Drop for Registration {
         let mut streams = lock(&self.transport.streams);
         streams.remove(&self.id);
         if streams.is_empty() {
-            lock(&self.transport.relay.peer).take();
+            *lock(&self.transport.peers) = FilePeers::default();
         }
     }
 }
@@ -110,9 +109,11 @@ pub(crate) struct Transport {
     /// The host declared the `files` feature.
     supported: AtomicBool,
     dual_lane: AtomicBool,
+    independent_lanes: AtomicBool,
     desktop: OnceLock<Weak<RTCPeerConnection>>,
-    relay_servers: Mutex<Vec<RTCIceServer>>,
-    relay: RelaySlot,
+    ice_servers: Mutex<Vec<RTCIceServer>>,
+    peers: Mutex<FilePeers>,
+    setup: tokio::sync::Mutex<()>,
     /// 0 unknown, 1 revoked, 2 granted (`PERMISSIONS`).
     permission: AtomicI32,
     changed: Notify,
@@ -155,12 +156,13 @@ impl Transport {
         self.desktop.set(Arc::downgrade(desktop)).expect("file transport bound once");
     }
 
-    pub(crate) fn set_relay_servers(&self, servers: Vec<RTCIceServer>) {
-        *lock(&self.relay_servers) = servers;
+    pub(crate) fn set_ice_servers(&self, servers: Vec<RTCIceServer>) {
+        *lock(&self.ice_servers) = servers;
     }
 
-    pub(crate) fn capabilities(&self, files: bool, dual_lane: bool) {
+    pub(crate) fn capabilities(&self, files: bool, dual_lane: bool, independent: bool) {
         self.dual_lane.store(dual_lane, Ordering::Release);
+        self.independent_lanes.store(independent, Ordering::Release);
         self.supported.store(files, Ordering::Release);
         self.changed.notify_waiters();
     }
@@ -178,7 +180,8 @@ impl Transport {
         self.permission.store(0, Ordering::Release);
         self.supported.store(false, Ordering::Release);
         self.dual_lane.store(false, Ordering::Release);
-        lock(&self.relay.peer).take();
+        self.independent_lanes.store(false, Ordering::Release);
+        *lock(&self.peers) = FilePeers::default();
         // Dropping the senders fails every waiting request.
         lock(&self.pending).clear();
         *lock(&self.fragments) = Default::default();
@@ -239,60 +242,89 @@ impl Transport {
             .context(t().features.transfer_data_send_failed)
     }
 
-    /// Open the server-forwarded lane only when the desktop already has a
-    /// direct path. Failure to open the extra lane leaves the desktop alone.
-    pub(super) async fn relay_lane(self: &Arc<Self>, stop: &CancellationToken) -> Option<Arc<RelayPeer>> {
-        if !self.dual_lane.load(Ordering::Acquire) {
-            return None;
+    /// Set up only the data paths required by this transfer. Small files and
+    /// legacy peers keep their old transport, including the legacy relay offer.
+    pub(super) async fn file_paths(self: &Arc<Self>, large: bool, stop: &CancellationToken) -> Result<(Paths, bool)> {
+        if !large {
+            return Ok((Paths::Desktop, false));
         }
-        let desktop = self.desktop.get()?.upgrade()?;
-        let transport = desktop.sctp().transport();
-        let pair = transport.ice_transport().get_selected_candidate_pair().await?;
-        if pair.local.typ == RTCIceCandidateType::Relay || pair.remote.typ == RTCIceCandidateType::Relay {
-            return None;
+        let _setup = tokio::select! {
+            biased;
+            _ = stop.cancelled() => anyhow::bail!("{}", t().features.transfer_task_paused),
+            lock = self.setup.lock() => lock,
+        };
+        if self.independent_lanes.load(Ordering::Acquire) {
+            let (direct, relay) = tokio::join!(
+                self.open_lane(PeerKind::Direct, stop),
+                self.open_lane(PeerKind::Relay, stop),
+            );
+            let paths = match (direct, relay) {
+                (true, true) => Paths::Both,
+                (true, false) => Paths::Direct,
+                (false, true) => Paths::Relay,
+                (false, false) => {
+                    ensure!(!stop.is_cancelled(), "{}", t().features.transfer_task_paused);
+                    anyhow::bail!("{}", t().features.transfer_data_channel_not_connected);
+                }
+            };
+            tracing::info!(?paths, "independent file transfer paths selected");
+            return Ok((paths, false));
         }
+        let legacy_relay = self.dual_lane.load(Ordering::Acquire)
+            && self.desktop_direct().await
+            && self.open_lane(PeerKind::Relay, stop).await;
+        Ok((Paths::Desktop, legacy_relay))
+    }
 
+    async fn desktop_direct(&self) -> bool {
+        let Some(desktop) = self.desktop.get().and_then(Weak::upgrade) else { return false; };
+        desktop.sctp().transport().ice_transport().get_selected_candidate_pair().await.is_some_and(|pair| {
+            pair.local.typ != RTCIceCandidateType::Relay && pair.remote.typ != RTCIceCandidateType::Relay
+        })
+    }
+
+    async fn open_lane(self: &Arc<Self>, kind: PeerKind, stop: &CancellationToken) -> bool {
+        if lock(&self.peers).slot(kind).as_ref().is_some_and(|peer| peer.is_open()) {
+            return true;
+        }
         let session = lock(&self.session).clone();
         let setup = async {
-            let _setup = self.relay.setup.lock().await;
-            if let Some(peer) = self.relay.open() {
-                return Ok(peer);
-            }
-            let servers = lock(&self.relay_servers).clone();
-            let peer = RelayPeer::new(servers).await?;
+            let servers = lock(&self.ice_servers).clone();
+            let peer = LanePeer::new(kind, servers).await?;
             let this = Arc::downgrade(self);
-            peer.on_chunk(move |bytes| {
+            peer.on_frame(move |bytes| {
                 let this = this.clone();
                 Box::pin(async move {
                     if let Some(this) = this.upgrade()
                         && let Err(error) = this.receive(&bytes).await
                     {
-                        tracing::warn!(%error, "invalid file relay frame");
+                        tracing::warn!(%error, "invalid independent file data frame");
                     }
                 })
             });
+            let direct = kind == PeerKind::Direct;
             let sdp = peer.offer().await?;
-            let Body::RelayAnswer(answer) = self.request(Body::RelayOffer(wire::RelayDescription { sdp }), stop).await?
-            else { anyhow::bail!("unexpected file relay answer") };
+            let Body::RelayAnswer(answer) = self.request(Body::RelayOffer(wire::RelayDescription { sdp, direct }), stop).await?
+            else { anyhow::bail!("unexpected file lane answer") };
+            ensure!(answer.direct == direct, "unexpected file lane kind");
             peer.accept(answer.sdp).await?;
             let current = lock(&self.session);
             ensure!(current.ptr_eq(&session) && self.supported() && self.allowed(), "{}", t().features.transfer_connection_ended);
-            *lock(&self.relay.peer) = Some(peer.clone());
-            tracing::info!("file relay ready alongside the direct desktop path");
-            Ok::<_, anyhow::Error>(peer)
+            *lock(&self.peers).slot(kind) = Some(peer);
+            Ok::<_, anyhow::Error>(())
         };
         tokio::select! {
             biased;
-            _ = stop.cancelled() => None,
+            _ = stop.cancelled() => false,
             result = tokio::time::timeout(multipath::SETUP_TIMEOUT, setup) => match result {
-                Ok(Ok(peer)) => Some(peer),
+                Ok(Ok(())) => true,
                 Ok(Err(error)) => {
-                    tracing::debug!(%error, "using only the existing file path");
-                    None
+                    tracing::debug!(?kind, %error, "file data path unavailable");
+                    false
                 }
                 Err(_) => {
-                    tracing::debug!("file relay setup timed out; using only the existing file path");
-                    None
+                    tracing::debug!(?kind, "file data path setup timed out");
+                    false
                 }
             },
         }
@@ -349,31 +381,37 @@ impl Transport {
         }
     }
 
+    async fn send_data(&self, transfer: &Registration, paths: Paths, lane: Lane, frame: Vec<u8>) -> Result<()> {
+        let current = || self.allowed() && self.supported() && !transfer.stopped();
+        if paths != Paths::Desktop {
+            let peers = lock(&self.peers).clone();
+            return peers.send(paths, lane, frame.into(), current).await;
+        }
+        if lane == Lane::DirectOnly {
+            return self.send_bulk(frame).await;
+        }
+        let bulk = lock(&self.bulk).upgrade().context(t().features.transfer_data_channel_not_connected)?;
+        let relay = lock(&self.peers).relay.clone().context(t().features.transfer_data_channel_not_connected)?;
+        multipath::send_pair(&bulk, &relay.channel, lane, frame.into(), current).await
+    }
+
     /// Send one chunk of an upload within its credit.
-    pub(super) async fn send_chunk(&self, transfer: &Registration, chunk: Chunk, lane: Lane, relay: Option<&RelayPeer>) -> Result<()> {
+    pub(super) async fn send_chunk(&self, transfer: &Registration, chunk: Chunk, paths: Paths, lane: Lane) -> Result<()> {
         ensure!(!transfer.stopped(), "{}", transfer.failure());
         lock(&transfer.stream.credit).spend(chunk.data.len())?;
         tokio::select! {
             biased;
             _ = transfer.cancelled() => anyhow::bail!(transfer.failure()),
-            sent = async {
-                let frame = wire::chunk(&chunk);
-                if lane == Lane::DirectOnly {
-                    return self.send_bulk(frame).await;
-                }
-                let direct = lock(&self.bulk).upgrade().context(t().features.transfer_data_channel_not_connected)?;
-                relay.expect("a dual-lane sender owns its relay").send(&direct, lane, frame.into(), || {
-                    self.allowed() && self.supported() && !transfer.stopped()
-                }).await
-            } => sent,
+            sent = self.send_data(transfer, paths, lane, wire::chunk(&chunk)) => sent,
         }
     }
 
     /// `len` downloaded bytes were written; grant the host more credit.
-    pub(crate) async fn delivered(&self, transfer: &Registration, len: usize) -> Result<()> {
+    pub(crate) async fn delivered(&self, transfer: &Registration, paths: Paths, len: usize) -> Result<()> {
         let credit = lock(&transfer.stream.window).deliver(len);
         if let Some(credit) = credit {
-            self.send_bulk(wire::flow(transfer.id, credit)).await?;
+            let lane = if paths == Paths::Both { Lane::PreferDirect } else { Lane::DirectOnly };
+            self.send_data(transfer, paths, lane, wire::flow(transfer.id, credit)).await?;
         }
         Ok(())
     }

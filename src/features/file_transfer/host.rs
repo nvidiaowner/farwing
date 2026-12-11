@@ -7,6 +7,7 @@ mod transfer;
 
 use super::{
     model::FileInfo,
+    multipath::{Lane, Paths},
     storage,
     wire::{self, Body, Failure, Frame, code},
 };
@@ -47,13 +48,15 @@ pub(crate) struct Packet {
     /// Lane preference for a file chunk that can travel on both paths.
     #[prost(enumeration = "super::multipath::Lane", tag = "3")]
     pub lane: i32,
+    #[prost(enumeration = "Paths", tag = "4")]
+    pub paths: i32,
 }
 impl Packet {
     fn session(data: Vec<u8>) -> Self {
-        Self { data, bulk: false, lane: 0 }
+        Self { data, bulk: false, lane: 0, paths: 0 }
     }
-    fn bulk(data: Vec<u8>) -> Self {
-        Self { data, bulk: true, lane: 0 }
+    fn bulk(data: Vec<u8>, paths: Paths, lane: Lane) -> Self {
+        Self { data, bulk: true, lane: lane as i32, paths: paths as i32 }
     }
 }
 
@@ -607,6 +610,7 @@ mod tests {
         assert!(plan.items.iter().all(|p| p.offset == 0 && !p.skip));
         let id = c
             .request(Body::UploadStart(wire::UploadStart {
+                paths: 0,
                 transfer: 1,
                 offsets: vec![0; items.len()],
             }))
@@ -701,6 +705,7 @@ mod tests {
         assert_eq!(manifest.items.len(), items.len());
         let id = c
             .request(Body::DownloadStart(wire::DownloadStart {
+                paths: 0,
                 dual_lane: false,
                 transfer: 2,
                 items: vec![Default::default(); manifest.items.len()],
@@ -768,6 +773,7 @@ mod tests {
         let frame = wire::request(
             99,
             Body::UploadStart(wire::UploadStart {
+                paths: 0,
                 transfer: 9,
                 offsets: vec![],
             }),

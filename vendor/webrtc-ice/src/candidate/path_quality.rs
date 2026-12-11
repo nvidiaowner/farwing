@@ -20,10 +20,13 @@
 //! measured on its media; the alternatives carry none and are probed with
 //! connectivity checks four times a second. The session moves to another
 //! relay, or from a direct path to a relay, that is cheaper by
-//! max(30 ms, 25 %), and back to a direct path that is no more expensive
-//! than the relay (direct paths spare the server), once the verdict has held
-//! for three seconds in a row. Among several alternatives that qualify, the
-//! cheapest wins.
+//! max(30 ms, 25 %). Leaving a direct path without measured loss above 1 %
+//! needs twice that margin: a relay's idle probe should not displace a
+//! working direct path for a modest RTT gain. Concurrent degradation on a
+//! public reference path discounts the part of that gain it can explain.
+//! A direct path can take over
+//! when it costs no more than the relay. The verdict holds for three
+//! seconds before switching; the cheapest qualifying alternative wins.
 //!
 //! Probes understate what a path loses under load (a carrier that throttles
 //! a heavy P2P flow drops few small checks), so a path left for its loss is
@@ -153,40 +156,75 @@ impl Measure {
     }
 }
 
+/// Concurrent degradation of an external reference path, measured locally.
+/// Zero means no evidence of shared degradation (including no usable probe).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AccessPathQuality {
+    /// Recent median RTT above this destination's usual RTT.
+    pub rtt_increase_ms: u32,
+    /// Share of unanswered probes in a populated window.
+    pub loss: f64,
+}
+
 /// Why `alternative` should carry the session instead of `current`, if it
-/// should: clearly cheaper, or no more expensive when it is `preferred` (a
-/// direct path against a relay). The alternative's loss must be known.
-pub(crate) fn better(current: &Measure, alternative: &Measure, preferred: bool) -> Option<String> {
+/// should. The alternative's loss must be known.
+pub(crate) fn better(
+    current: &Measure,
+    current_class: PathClass,
+    alternative: &Measure,
+    alternative_class: PathClass,
+    access: AccessPathQuality,
+) -> Option<String> {
     alternative.loss?;
-    let current_cost = current.cost();
-    let alternative_cost = alternative.cost();
-    let margin = if preferred {
-        0.0
+    let leaving_direct = current_class == PathClass::Direct && alternative_class != PathClass::Direct;
+    let check_alarm = !current.media && current.loss.is_some_and(|loss| loss >= ALARM_LOSS);
+    let adjusted = if leaving_direct && !check_alarm {
+        let rtt_gap = current.rtt_ms.saturating_sub(alternative.rtt_ms);
+        Measure {
+            rtt_ms: current.rtt_ms - access.rtt_increase_ms.min(rtt_gap),
+            loss: current.loss.map(|loss| (loss - access.loss).max(0.0)),
+            ..*current
+        }
     } else {
-        (current_cost * MARGIN_SHARE).max(MARGIN_MS)
+        *current
+    };
+    let current_cost = adjusted.cost();
+    let alternative_cost = alternative.cost();
+    let normal_margin = (current_cost * MARGIN_SHARE).max(MARGIN_MS);
+    let margin = match (current_class, alternative_class) {
+        (PathClass::Direct, PathClass::UdpRelay | PathClass::StreamRelay)
+            if adjusted.penalty() == 0.0 => 2.0 * normal_margin,
+        (PathClass::UdpRelay | PathClass::StreamRelay, PathClass::Direct) => 0.0,
+        _ => normal_margin,
     };
     (alternative_cost + margin <= current_cost).then(|| {
+        let discount = current.cost() - current_cost;
+        let access = if discount > 0.0 {
+            format!(", {discount:.0} ms discounted by access probe")
+        } else {
+            String::new()
+        };
         format!(
-            "cost {current_cost:.0} ms ({}) against {alternative_cost:.0} ms ({})",
+            "cost {current_cost:.0} ms ({}{access}) against {alternative_cost:.0} ms ({})",
             current.describe(),
             alternative.describe()
         )
     })
 }
 
-/// Which of `alternatives` (their measures, and whether each is
-/// `preferred`, a direct path) should carry the session instead of
-/// `current`: the cheapest of those [`better`] accepts, with its reason.
+/// The cheapest alternative accepted by [`better`], with its reason.
 pub(crate) fn cheapest_better(
     current: &Measure,
-    alternatives: &[(Option<Measure>, bool)],
+    current_class: PathClass,
+    alternatives: &[(Option<Measure>, PathClass)],
+    access: AccessPathQuality,
 ) -> Option<(usize, String)> {
     alternatives
         .iter()
         .enumerate()
-        .filter_map(|(i, (measure, preferred))| {
+        .filter_map(|(i, (measure, class))| {
             let measure = measure.as_ref()?;
-            better(current, measure, *preferred).map(|reason| (i, measure.cost(), reason))
+            better(current, current_class, measure, *class, access).map(|reason| (i, measure.cost(), reason))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(i, _, reason)| (i, reason))
@@ -332,6 +370,11 @@ impl PathQuality {
         Duration::from_nanos(span)
     }
 
+    /// Reopen the current retry without forgetting prior strikes.
+    pub(crate) fn retry_now(&mut self) {
+        self.retry_after = 0;
+    }
+
     /// Not to be retried yet.
     pub(crate) fn blocked(&self, now: u64) -> bool {
         now < self.retry_after
@@ -346,6 +389,17 @@ impl PathQuality {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use PathClass::{Direct, StreamRelay, UdpRelay};
+
+    fn better(current: &Measure, on: PathClass, alternative: &Measure, class: PathClass) -> Option<String> {
+        super::better(current, on, alternative, class, AccessPathQuality::default())
+    }
+
+    fn cheapest_better(
+        current: &Measure, on: PathClass, alternatives: &[(Option<Measure>, PathClass)],
+    ) -> Option<(usize, String)> {
+        super::cheapest_better(current, on, alternatives, AccessPathQuality::default())
+    }
 
     /// `seconds` of samples at one per second, from `start`.
     fn feed(
@@ -423,7 +477,7 @@ mod tests {
 
     #[test]
     fn throttled_direct_path_loses_to_a_clean_relay() {
-        let to_relay = |direct: Measure, relay: Measure| better(&direct, &relay, false);
+        let to_relay = |direct: Measure, relay: Measure| better(&direct, Direct, &relay, UdpRelay);
         // Carrier QoS on P2P: 15 % media loss at 30 ms vs a 60 ms relay.
         assert!(to_relay(measure(30, 0.15, true), measure(60, 0.0, false)).is_some());
         // 4 % at 30 ms vs a 60 ms relay: switch.
@@ -441,8 +495,50 @@ mod tests {
     }
 
     #[test]
+    fn a_working_direct_path_stays_for_the_rtt_gaps_seen_in_desktop_logs() {
+        // v0.1.10 had clean media; v0.1.11 had not measured its media or check loss.
+        let healthy_direct = measure(68, 0.002, true);
+        let no_loss_sample = Measure { rtt_ms: 72, loss: None, media: false };
+        for (direct, relay) in [
+            (healthy_direct, measure(37, 0.0, false)),
+            (no_loss_sample, measure(40, 0.0, false)),
+        ] {
+            assert!(better(&direct, Direct, &relay, UdpRelay).is_none());
+            assert!(better(&direct, Direct, &relay, StreamRelay).is_none());
+        }
+        // A persistent, large latency disadvantage still warrants a relay.
+        assert!(better(&measure(181, 0.0, true), Direct, &measure(41, 0.0, false), UdpRelay).is_some());
+    }
+
+    #[test]
+    fn shared_access_degradation_does_not_displace_direct() {
+        let relay = measure(40, 0.0, false);
+        let direct = measure(110, 0.12, true);
+        let shared = AccessPathQuality { rtt_increase_ms: 65, loss: 0.12 };
+        assert!(better(&direct, Direct, &relay, UdpRelay).is_some());
+        assert!(super::better(&direct, Direct, &relay, UdpRelay, shared).is_none());
+
+        let loss_only = AccessPathQuality { rtt_increase_ms: 0, loss: 0.10 };
+        let latency_only = AccessPathQuality { rtt_increase_ms: 65, loss: 0.0 };
+        assert!(super::better(&measure(42, 0.10, true), Direct, &relay, UdpRelay, loss_only).is_none());
+        assert!(super::better(&measure(110, 0.0, true), Direct, &relay, UdpRelay, latency_only).is_none());
+
+        assert!(super::better(&measure(110, 0.25, true), Direct, &relay, UdpRelay, shared).is_some());
+        assert!(super::better(&measure(110, 0.40, false), Direct, &relay, UdpRelay, shared).is_some());
+        // The reference never biases relay-to-direct or relay-to-relay choices.
+        assert_eq!(
+            super::better(&direct, UdpRelay, &relay, StreamRelay, shared),
+            better(&direct, UdpRelay, &relay, StreamRelay),
+        );
+        assert_eq!(
+            super::better(&direct, UdpRelay, &relay, Direct, shared),
+            better(&direct, UdpRelay, &relay, Direct),
+        );
+    }
+
+    #[test]
     fn a_direct_path_no_worse_than_the_relay_takes_over() {
-        let to_direct = |relay: Measure, direct: Measure| better(&relay, &direct, true);
+        let to_direct = |relay: Measure, direct: Measure| better(&relay, UdpRelay, &direct, Direct);
         assert!(to_direct(measure(60, 0.0, true), measure(20, 0.0, false)).is_some());
         assert!(to_direct(measure(30, 0.0, true), measure(30, 0.0, false)).is_some());
         // Slower, or losing more: stay on the relay.
@@ -470,26 +566,27 @@ mod tests {
         let udp_relay = Some(measure(50, 0.12, false));
         let tls_relay = Some(measure(70, 0.0, false));
         assert_eq!(
-            cheapest_better(&direct, &[(udp_relay, false), (tls_relay, false)]).map(|(i, _)| i),
+            cheapest_better(&direct, Direct, &[(udp_relay, UdpRelay), (tls_relay, StreamRelay)]).map(|(i, _)| i),
             Some(1)
         );
         // On the TLS relay: a clean UDP relay at the same delay is no better
         // than the margin; a much faster one takes over.
         let on_tls = measure(70, 0.0, true);
-        assert!(cheapest_better(&on_tls, &[(Some(measure(60, 0.0, false)), false)]).is_none());
+        assert!(cheapest_better(&on_tls, StreamRelay, &[(Some(measure(60, 0.0, false)), UdpRelay)]).is_none());
         assert_eq!(
-            cheapest_better(&on_tls, &[(Some(measure(30, 0.0, false)), false)]).map(|(i, _)| i),
+            cheapest_better(&on_tls, StreamRelay, &[(Some(measure(30, 0.0, false)), UdpRelay)]).map(|(i, _)| i),
             Some(0)
         );
         // A direct path as costly as the relay (preferred) and a faster UDP
         // relay both qualify: the cheaper wins.
         let picked = cheapest_better(
             &on_tls,
-            &[(Some(measure(40, 0.0, false)), false), (Some(measure(70, 0.0, false)), true)],
+            StreamRelay,
+            &[(Some(measure(40, 0.0, false)), UdpRelay), (Some(measure(70, 0.0, false)), Direct)],
         );
         assert_eq!(picked.map(|(i, _)| i), Some(0));
         // Unknown measures never qualify.
-        assert!(cheapest_better(&direct, &[(None, false), (None, true)]).is_none());
+        assert!(cheapest_better(&direct, Direct, &[(None, UdpRelay), (None, StreamRelay)]).is_none());
     }
 
     #[test]
@@ -500,14 +597,25 @@ mod tests {
             media: false,
         };
         // On the alternative: no verdict.
-        assert!(better(&measure(300, 0.3, true), &unknown, false).is_none());
-        assert!(better(&measure(300, 0.3, true), &unknown, true).is_none());
+        assert!(better(&measure(300, 0.3, true), Direct, &unknown, UdpRelay).is_none());
+        assert!(better(&measure(300, 0.3, true), UdpRelay, &unknown, Direct).is_none());
         // On the current path: counts as none.
         let current = Measure {
             rtt_ms: 30,
             ..unknown
         };
-        assert!(better(&current, &measure(60, 0.0, false), false).is_none());
+        assert!(better(&current, Direct, &measure(60, 0.0, false), UdpRelay).is_none());
+    }
+
+    #[test]
+    fn access_recovery_reopens_the_retry_without_resetting_backoff() {
+        let mut quality = PathQuality::default();
+        assert_eq!(quality.left(SECOND), Duration::from_secs(60));
+        assert!(quality.blocked(2 * SECOND));
+        quality.retry_now();
+        assert!(!quality.blocked(2 * SECOND));
+        assert!(quality.was_left(2 * SECOND));
+        assert_eq!(quality.left(3 * SECOND), Duration::from_secs(120));
     }
 
     #[test]

@@ -399,9 +399,10 @@ Remove { path, recursive }            → Done { path }
 Exists { dir, names: [string] }       → Existing { present: [string], writing: [string] }
 Upload { transfer, dir, folder, items: [Item{ path, size, mtime_ns, dir }], conflict: OVERWRITE=1|RENAME=2|SKIP=3, key }
                                       → Plan { transfer, items: [ItemPlan{ offset, tail_sha256, skip }] }
-UploadStart { transfer, offsets }     → Done                   // 主控核对 tail 后确定的起点（计划值或 0）；随后主控在 bulk 上发送 TRANSFER
+UploadStart { transfer, offsets, file_paths? }
+                                      → Done                   // 主控核对 tail 后确定的起点（计划值或 0）；随后主控发送 TRANSFER
 Download { transfer, paths, key }     → Manifest { transfer, folder, items: [Item] }
-DownloadStart { transfer, items: [ItemPlan{ offset, tail_sha256, skip }], dual_lane?: bool }
+DownloadStart { transfer, items: [ItemPlan{ offset, tail_sha256, skip }], dual_lane?: bool, file_paths? }
                                       → Accepted { offsets }   // 被控核对 tail 后的最终起点（计划值或 0）；随后被控发送 TRANSFER
 Cancel { transfer, key, discard }     → Done                   // 停止传输后回复；默认双方保留部分文件以便续传，
                                                                // discard 时被控删除 key 的部分文件与记录（取消上传任务；无传输时 transfer 为 0）
@@ -420,9 +421,11 @@ ItemDone { transfer, entry, error }                            // 上传：条�
 
 #### 原生客户端大文件双路传输
 
-双方在 HELLO 声明 `files.dual-lane`、桌面当前直连且有服务器中转时，至少有一个待传文件严格超过 10 MiB 才建立第二条文件通道。文件传输不改变远程桌面的 ICE 选路策略。主控通过同一会话的 FILE `RelayOffer { sdp }` / `RelayAnswer { sdp }` 建立独立的 TURN-only WebRTC 数据连接，复用该会话的中转权限、凭据和服务器限额。没有可用的中转、桌面本来在中转上，或对端未声明此能力时，文件继续走现有 bulk 通道。
+双方声明 `files.independent-lanes` 时，若有未跳过的文件严格超过 10 MiB，主控并行建立两条文件专用 WebRTC 连接：一条只接受 UDP 直连候选（本机或 STUN 发现的地址），另一条只走 TURN。文件连接不复用桌面的 ICE、SCTP 或 bulk；桌面仍按原有策略选路。FILE 控制请求及两条连接的指纹交换留在已认证的会话中，沿用 `RelayOffer { sdp, direct? }` / `RelayAnswer { sdp, direct? }`。TURN 沿用会话已有的服务器和凭据。
 
-双路传输的 `TRANSFER` 块带从 1 开始的流内 `sequence`（字段 7）；`sequence=0` 保持原来的单路顺序。大文件交替优先使用两路，某路排队较多时优先让空闲一路继续发送。接收端在同一信用窗口内重排后交给顺序写入器，`FLOW` 仍走原 bulk 通道。小文件的数据、文件操作、画面和输入不使用第二条连接；传输结束后释放这条连接。
+`UploadStart`（字段 3）和 `DownloadStart`（字段 4）的 `file_paths` 指定当前任务的数据连接：0 为原 bulk，1 为 UDP 直连，2 为 TURN，3 为两路并发。两个独立连接都可用就同时发送；只有一路建立成功就用这一路，两路都不可用则报告文件连接失败。新版之间的独立传输不会把文件块或 FLOW 回退到桌面 bulk。
+
+双路的 `TRANSFER` 块带从 1 开始的流内 `sequence`（字段 7）；单路保持 `sequence=0`。大文件交替优先使用两路，优先一路队列装不下时让另一路继续发送。接收端在同一信用窗口内重排，落盘后通过文件连接归还 FLOW。传输结束后释放文件连接；小文件单独传输时继续使用原 bulk。只声明 `files.dual-lane` 的旧对端保留原先的桌面直连加独立 TURN 协议（`file_paths=0`，下载使用 `dual_lane`）。
 
 ### 8.2 CLIPBOARD v2
 
@@ -542,7 +545,8 @@ HostEvent { kind: UPDATING|RESTARTING|SLEEPING|SHUTTING_DOWN|SESSION_SWITCH|DISP
   - 中继候选对作为备份保持同意检查（剪枝时每种中转——UDP、TCP / TLS——各保留第一条活动的候选对）。控制方（主控）每秒为各候选对记录检查发送 / 应答计数与平滑 RTT；当前选中的路径另记主控收到的视频包（应收 / 实收，所有画面合计，重传与 FEC 不算）。路径分三类：直连、UDP 中转、TCP / TLS 中转（按本端到中转服务器那一段的协议；中转服务器到对端总是 UDP）。当前路径以外的两类各取 RTT 最低的一条，每 250 ms 探测一次。TCP / TLS 中转只在本端那一段丢包时因重传而卡顿，运营商限速 UDP 时它常不受影响，所以两种中转之间不按规则排先后，只按实测代价比较。
   - 每条路径 10 s 窗口（至少 5 s 才判断）：RTT 取窗口内平滑 RTT 的最低值；丢包率当前路径用媒体（窗口内至少 300 个包），否则用检查（至少 8 次）。20 s 内至少 6 次检查且丢失 ≥ 40% 时按检查丢包计（不论媒体）。
   - 代价 = RTT + 25 ms ×（丢包 % − 1），丢包 1% 以内不计（FEC 与重传能补）。例：直连 30 ms 丢 15% 代价 380 ms，中继 60 ms 不丢代价 60 ms。
-  - 切到（另一条）中转：代价比当前低 max(30 ms, 25%)；切回直连：直连代价不高于当前中转（直连不占服务器带宽）。几条都满足时取代价最低的。判断连续 3 s 成立才切换；当前路径没有足够媒体时只比延迟。都丢包时由延迟决定。
+  - 切到（另一条）中转：代价比当前低 max(30 ms, 25%)；直连仍可用、且未测到超过 1% 的丢包时，切到中转要求两倍的差距，即 max(60 ms, 50%)。切回直连仍要求直连代价不高于当前中转。几条都满足时取代价最低的。判断连续 3 s 成立才切换；路径不可写时照常回退。
+  - 主控用 `www.baidu.com` 的 IPv4 ICMP 作本地网络参考，HUD 在会话 RTT 上方显示去抖后的百度 RTT。仅在直连考虑主动切到中转时，扣除这条参考路径同时出现的丢包和相对历史中位数的延迟升高；无响应不能视为丢包证据，直连不可写或检查告警不受限。中转期间参考路径连续三次恢复时，提前重试直连候选，并在双方允许探针打洞时重启现有打洞流程。直连仍须通过压测才接管，不重启 ICE，也不打断中转。
   - “使用中转”（观看窗口）：只收集中转候选，使用服务器提供的全部中转方式，TLS 排在最前（还没有测量时先用它），之后同样按实测在 UDP 与 TCP / TLS 中转之间选择；服务器没有 TLS 中转时从 UDP / TCP 中转开始。
   - 探测包少，测不出按流量限速的 QoS，所以因媒体丢包离开的路径 60 s 内不再尝试，再次因丢包离开时翻倍，最长 10 min，10 min 内没再离开则从 60 s 重新计。
   - **切回前先压测：** 切到直连（以及重新尝试一条曾因丢包离开的 UDP 中转）之前，主控请对端沿那条路径发 4 s 填充数据（当前码率的一半，1–8 Mbps），按实收计算丢包；会话在此期间留在原路径。压测下的代价仍满足切换条件才切换；不满足时不切，该路径按“因丢包离开”计入冷却（翻倍）。TCP 路径不压测。

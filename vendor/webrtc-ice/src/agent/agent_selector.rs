@@ -708,6 +708,27 @@ impl AgentInternal {
                     <= current.smoothed_round_trip_ms.load(Ordering::Relaxed))
     }
 
+    pub(super) async fn retry_direct_after_access_recovery(&self) {
+        if !self.agent_conn.get_selected_pair().is_some_and(|pair| path_class(&pair) != PathClass::Direct) {
+            return;
+        }
+        {
+            let pairs = self.agent_conn.checklist.lock().await;
+            for pair in pairs.iter().filter(|pair| {
+                path_class(pair) == PathClass::Direct
+                    && pair.local_candidate().network_type().is_udp()
+                    && pair.remote.network_type().is_udp()
+            }) {
+                pair.quality.lock().expect("path quality poisoned").retry_now();
+            }
+        }
+        log::info!(target: "webrtc_ice::agent::path", "access path recovered; retrying direct UDP while keeping relay");
+        self.request_connectivity_check();
+        if !self.probe_punching_disabled {
+            self.punch.retry(self).await;
+        }
+    }
+
     /// Keep the session on the cheapest of the selected path and the best
     /// path of each other kind (direct, UDP relay, TCP/TLS relay), by
     /// measured RTT and loss (`candidate::path_quality`). Probes those
@@ -721,6 +742,7 @@ impl AgentInternal {
             return;
         }
         let on = path_class(&selected);
+        let access = *self.access_path.lock().unwrap_or_else(|e| e.into_inner());
         let mut alternatives: Vec<Arc<CandidatePair>> = Vec::new();
         for class in [PathClass::Direct, PathClass::UdpRelay, PathClass::StreamRelay] {
             if class == on {
@@ -839,8 +861,8 @@ impl AgentInternal {
                 media: true,
                 ..probed
             };
-            let preferred = path_class(alternative) == PathClass::Direct;
-            let verdict = current.and_then(|current| better(&current, &loaded, preferred));
+            let class = path_class(alternative);
+            let verdict = current.and_then(|current| better(&current, on, &loaded, class, access));
             match verdict {
                 Some(reason) => {
                     let reason = format!(
@@ -883,14 +905,14 @@ impl AgentInternal {
                 .iter()
                 .map(|pair| choice.trial_from(pair, now))
                 .collect();
-            let eligible: Vec<(Option<Measure>, bool)> = alternatives
+            let eligible: Vec<(Option<Measure>, PathClass)> = alternatives
                 .iter()
                 .zip(&measured)
                 .zip(&fallback)
                 .map(|((pair, (measure, blocked, _)), fallback)| {
                     (
                         measure.filter(|_| *fallback || !*blocked),
-                        path_class(pair) == PathClass::Direct,
+                        path_class(pair),
                     )
                 })
                 .collect();
@@ -900,12 +922,12 @@ impl AgentInternal {
                     .iter()
                     .position(|f| *f)
                     .and_then(|i| {
-                        let (measure, preferred) = eligible[i];
+                        let (measure, class) = eligible[i];
                         measure
-                            .and_then(|m| better(&current, &m, preferred))
+                            .and_then(|m| better(&current, on, &m, class, access))
                             .map(|reason| (i, reason))
                     })
-                    .or_else(|| cheapest_better(&current, &eligible))
+                    .or_else(|| cheapest_better(&current, on, &eligible, access))
             });
             match picked {
                 None => {

@@ -212,6 +212,7 @@ pub struct AgentInternal {
     /// The application's media counters (packets expected, arrived), for
     /// the selected path's loss.
     pub(crate) media_counts: std::sync::Mutex<Option<(u64, u64, u64)>>,
+    pub(crate) access_path: std::sync::Mutex<super::AccessPathQuality>,
     /// The controlling agent's choice between direct and relay paths.
     pub(crate) path_choice: std::sync::Mutex<super::agent_selector::PathChoice>,
     /// The load test this agent asked for (tag, id), and packets received.
@@ -325,6 +326,7 @@ impl AgentInternal {
             controller_serial: Mutex::new(()),
             last_ping_sent_nanos: AtomicU64::new(0),
             media_counts: std::sync::Mutex::new(None),
+            access_path: std::sync::Mutex::default(),
             path_choice: std::sync::Mutex::default(),
             load_receiving: std::sync::Mutex::new(None),
             load_received: AtomicU32::new(0),

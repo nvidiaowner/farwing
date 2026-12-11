@@ -406,13 +406,12 @@ async fn send_items(
         resumed = offsets.iter().sum::<u64>(),
         "file upload starting"
     );
-    let relay = if pending.iter().zip(&plan.items).any(|(item, plan)| !plan.skip && super::multipath::large(item.size)) {
-        wire.relay_lane(stop).await
-    } else {
-        None
-    };
-    let mut lanes = super::multipath::Lanes::new(relay.is_some());
+    let large = pending.iter().zip(&plan.items)
+        .any(|(item, plan)| !plan.skip && super::multipath::large(item.size));
+    let (paths, legacy_dual) = wire.file_paths(large, stop).await?;
+    let mut lanes = super::multipath::Lanes::new(paths == super::Paths::Both || legacy_dual);
     let start = wire::UploadStart {
+        paths: paths as i32,
         transfer: transfer.id,
         offsets: offsets.clone(),
     };
@@ -495,7 +494,7 @@ async fn send_items(
                 entry,
             };
             let lane = lanes.route(&mut chunk, item.size);
-            wire.send_chunk(transfer, chunk, lane, relay.as_deref()).await?;
+            wire.send_chunk(transfer, chunk, paths, lane).await?;
             position += len as u64;
             sent += len as u64;
             repo.progress(&r.key, sent, false);
@@ -625,10 +624,12 @@ async fn receive_items(
         upsert(r, holding.partial.clone());
     }
     repo.save(r)?;
-    let dual_lane = r.files.iter().zip(&holdings).any(|(item, holding)| !holding.plan.skip && super::multipath::large(item.size))
-        && wire.relay_lane(stop).await.is_some();
+    let large = r.files.iter().zip(&holdings)
+        .any(|(item, holding)| !holding.plan.skip && super::multipath::large(item.size));
+    let (paths, dual_lane) = wire.file_paths(large, stop).await?;
     let start = wire::DownloadStart {
         dual_lane,
+        paths: paths as i32,
         transfer: transfer.id,
         items: holdings.iter().map(|h| h.plan.clone()).collect(),
     };
@@ -723,7 +724,7 @@ async fn receive_items(
             .await
             .context(t().features.transfer_local_write_failed)?;
         receiving.position = end;
-        wire.delivered(transfer, len).await?;
+        wire.delivered(transfer, paths, len).await?;
         received += len as u64;
         repo.progress(&r.key, received, false);
         if chunk.last {

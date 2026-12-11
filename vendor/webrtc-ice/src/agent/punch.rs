@@ -340,6 +340,15 @@ impl Coordinator {
         });
     }
 
+    pub(super) async fn retry(self: &Arc<Self>, agent: &AgentInternal) {
+        let generation = self.latest.lock().expect("punch allocation poisoned")
+            .as_ref().map(|allocation| allocation.generation);
+        let Some(generation) = generation else { return; };
+        if let Some(snapshot) = agent.credentials_for_generation(generation).await {
+            self.analyze(snapshot).await;
+        }
+    }
+
     async fn analyze(self: &Arc<Self>, snapshot: crate::candidate::IceCredentials) {
         let Some(allocation) = self
             .latest

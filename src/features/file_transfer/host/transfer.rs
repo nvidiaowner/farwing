@@ -311,6 +311,17 @@ pub(super) async fn upload(
     conclude(id, ending, entry, &output, &mut progress, succeeded).await;
 }
 
+async fn requested_paths(output: &Output, request: u32, paths: i32) -> Result<Paths> {
+    match Paths::try_from(paths) {
+        Ok(paths) => Ok(paths),
+        Err(_) => {
+            let error = Failure::new(code::PROTOCOL, "Invalid file data path selection").into();
+            output.fail(request, &error).await?;
+            Err(error)
+        }
+    }
+}
+
 async fn receive_items(
     run: &mut Run,
     output: &Output,
@@ -319,8 +330,8 @@ async fn receive_items(
     open: &mut Option<storage::Receiving>,
     progress: &mut notices::Progress,
 ) -> Result<()> {
-    let (start, offsets) = match run.next().await? {
-        Event::Start(id, Body::UploadStart(start)) => (id, start.offsets),
+    let (start, request) = match run.next().await? {
+        Event::Start(id, Body::UploadStart(start)) => (id, start),
         Event::Start(id, _) => {
             let error = Failure::new(code::PROTOCOL, t().features.transfer_upload_got_download_start).into();
             output.fail(id, &error).await?;
@@ -330,6 +341,8 @@ async fn receive_items(
             return Err(Failure::new(code::PROTOCOL, t().features.transfer_upload_data_before_start).into());
         }
     };
+    let paths = requested_paths(output, start, request.paths).await?;
+    let offsets = request.offsets;
     let holdings = &prepared.holdings;
     if offsets.len() != holdings.len()
         || holdings
@@ -428,7 +441,10 @@ async fn receive_items(
             // The data is written: the controller may send more.
             let credit = super::super::lock(&run.shared.window).deliver(len);
             if let Some(credit) = credit {
-                output.send(Packet::bulk(wire::flow(run.id, credit))).await?;
+                output.send(Packet::bulk(
+                    wire::flow(run.id, credit), paths,
+                    if paths == Paths::Both { Lane::PreferDirect } else { Lane::DirectOnly },
+                )).await?;
             }
             if !chunk.last {
                 continue;
@@ -541,8 +557,8 @@ async fn send_items(
     items: &[FileInfo],
     progress: &mut notices::Progress,
 ) -> Result<()> {
-    let (start, plans, dual_lane) = match run.next().await? {
-        Event::Start(id, Body::DownloadStart(start)) => (id, start.items, start.dual_lane),
+    let (start, request) = match run.next().await? {
+        Event::Start(id, Body::DownloadStart(start)) => (id, start),
         Event::Start(id, _) => {
             let error = Failure::new(code::PROTOCOL, t().features.transfer_download_got_upload_start).into();
             output.fail(id, &error).await?;
@@ -552,6 +568,8 @@ async fn send_items(
             return Err(Failure::new(code::PROTOCOL, t().features.transfer_download_got_data).into());
         }
     };
+    let paths = requested_paths(output, start, request.paths).await?;
+    let plans = request.items;
     // Resume where the controller's tail matches our bytes, else from 0.
     let offsets = if plans.len() == items.len() {
         let (root, items, plans) = (root.to_owned(), items.to_vec(), plans.clone());
@@ -595,7 +613,7 @@ async fn send_items(
             .map(|i| if plans[i].skip { items[i].size } else { offsets[i] })
             .sum(),
     );
-    let mut lanes = super::super::multipath::Lanes::new(dual_lane);
+    let mut lanes = super::super::multipath::Lanes::new(paths == Paths::Both || request.dual_lane && paths == Paths::Desktop);
     for (index, item) in items.iter().enumerate() {
         if plans[index].skip {
             continue;
@@ -640,8 +658,7 @@ async fn send_items(
                 entry,
             };
             let lane = lanes.route(&mut chunk, item.size);
-            let mut packet = Packet::bulk(wire::chunk(&chunk));
-            packet.lane = lane as i32;
+            let packet = Packet::bulk(wire::chunk(&chunk), paths, lane);
             tokio::select! {
                 biased;
                 _ = run.shared.stop.cancelled() => return Err(Stopped.into()),

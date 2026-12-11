@@ -64,6 +64,7 @@ fn show_compact_performance(ctx: &egui::Context, stats: &PerformanceSnapshot) {
             compact_hud_line(ui, &format!("{:.1} Mbps", stats.bitrate_mbps), HUD_INK);
             compact_hud_line(ui, &session_traffic(stats), HUD_INK);
             let text = &crate::i18n::t().viewer;
+            compact_hud_line(ui, &baidu_rtt_line(stats), HUD_MUTED);
             compact_hud_line(
                 ui,
                 &(text.hud_rtt)(&format_optional_ms(stats.health.value(Metric::Rtt))),
@@ -196,6 +197,10 @@ pub(super) fn bad_color() -> egui::Color32 {
     crate::ui::theme::red_color()
 }
 
+pub(super) fn baidu_rtt_line(stats: &PerformanceSnapshot) -> String {
+    (t().viewer.hud_baidu_rtt)(&format_optional_ms(stats.baidu_rtt_ms.map(f64::from)))
+}
+
 pub(super) fn format_optional_ms(value: Option<f64>) -> String {
     value.map_or_else(|| "—".to_owned(), |value| format!("{value:.0} ms"))
 }
@@ -211,6 +216,7 @@ mod tests {
         let mut stats = (*PerformanceMonitor::new("auto").snapshot()).clone();
         stats.connection = "P2P · UDP".into();
         stats.actual_fps = 29.0;
+        stats.baidu_rtt_ms = Some(24);
         let mut output = egui::FullOutput::default();
         for time in [0.0, 0.4] {
             output = ctx.run_ui(
@@ -231,7 +237,7 @@ mod tests {
         while let Some(shape) = shapes.pop() {
             match shape {
                 Shape::Vec(shapes_in_window) => shapes.extend(shapes_in_window),
-                Shape::Text(label) => text.push(label.galley.text()),
+                Shape::Text(label) => text.push((label.galley.text(), label.pos.y)),
                 Shape::Rect(rect) if rect.fill == compact_performance_frame().fill => {
                     translucent_background = (120..150).contains(&rect.fill.a());
                 }
@@ -239,7 +245,11 @@ mod tests {
             }
         }
         assert!(translucent_background);
-        assert!(text.contains(&"P2P · UDP") && text.contains(&"29 fps"));
-        assert!(!text.iter().any(|label| matches!(*label, "L" | "R" | "dB")));
+        let row = |value: &str| text.iter().find(|(label, _)| *label == value).map(|(_, y)| *y);
+        assert!(row("P2P · UDP").is_some() && row("29 fps").is_some());
+        let baidu = (t().viewer.hud_baidu_rtt)("24 ms");
+        let remote = (t().viewer.hud_rtt)("—");
+        assert!(row(&baidu).unwrap() < row(&remote).unwrap());
+        assert!(!text.iter().any(|(label, _)| matches!(*label, "L" | "R" | "dB")));
     }
 }

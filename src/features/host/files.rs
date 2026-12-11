@@ -3,7 +3,7 @@
 use super::{Lease, lock};
 use crate::features::file_transfer::{
     host::{self as executor, agent::Backend},
-    multipath::{Lane, RelayPeer, SETUP_TIMEOUT},
+    multipath::{self, FilePeers, Lane, LanePeer, Paths, PeerKind, SETUP_TIMEOUT},
     wire::{self, Body, RelayDescription},
 };
 use crate::i18n::t;
@@ -34,7 +34,7 @@ struct State {
     generation: u64,
     incoming: Option<mpsc::Sender<(u64, Vec<u8>)>>,
     receiver: Option<mpsc::Receiver<(u64, Vec<u8>)>>,
-    relay: Option<Arc<RelayPeer>>,
+    peers: FilePeers,
 }
 #[derive(Clone)]
 pub(crate) struct Receiver {
@@ -55,7 +55,7 @@ impl Receiver {
         }
     }
 
-    async fn answer_relay(
+    async fn answer_lane(
         &self,
         generation: u64,
         id: u32,
@@ -72,9 +72,10 @@ impl Receiver {
         let setup = async {
             ensure!(lease.file_access(), "{}", t().features.transfer_permission_off);
             let servers = lock(&self.ice_servers).clone();
-            let peer = RelayPeer::new(servers).await?;
+            let kind = if offer.direct { PeerKind::Direct } else { PeerKind::Relay };
+            let peer = LanePeer::new(kind, servers).await?;
             let receiver = Arc::downgrade(&self.state);
-            peer.on_chunk(move |bytes| {
+            peer.on_frame(move |bytes| {
                 let receiver = receiver.clone();
                 Box::pin(async move {
                     let Some(receiver) = receiver.upgrade() else { return; };
@@ -88,27 +89,28 @@ impl Receiver {
                 })
             });
             let receiver = Arc::downgrade(&self.state);
-            let relay = Arc::downgrade(&peer);
+            let closing = Arc::downgrade(&peer);
             peer.on_close(move || {
                 if let Some(receiver) = receiver.upgrade() {
                     let mut state = lock(&receiver);
-                    if state.relay.as_ref().is_some_and(|current| Arc::as_ptr(current) == relay.as_ptr()) {
-                        state.relay.take();
+                    let slot = state.peers.slot(kind);
+                    if slot.as_ref().is_some_and(|current| Arc::as_ptr(current) == closing.as_ptr()) {
+                        slot.take();
                     }
                 }
             });
             let sdp = peer.answer(offer.sdp).await?;
             let mut state = lock(&self.state);
             ensure!(state.generation == generation && lease.file_access(), "{}", t().features.transfer_connection_ended);
-            state.relay = Some(peer);
-            Ok::<_, anyhow::Error>(Body::RelayAnswer(RelayDescription { sdp }))
+            *state.peers.slot(kind) = Some(peer);
+            Ok::<_, anyhow::Error>(Body::RelayAnswer(RelayDescription { sdp, direct: offer.direct }))
         };
         let frames = tokio::select! {
             _ = cancel.cancelled() => return,
             result = tokio::time::timeout(SETUP_TIMEOUT, setup) => match result {
                 Ok(Ok(answer)) => wire::response(id, answer),
                 error => {
-                    tracing::debug!(?error, "file relay not available");
+                    tracing::debug!(?error, "file data path not available");
                     wire::failed(id, &wire::Failure::new(wire::code::DENIED, ""))
                 }
             },
@@ -130,7 +132,7 @@ impl Receiver {
             .is_some_and(|old| !old.ptr_eq(&Arc::downgrade(channel)))
         {
             s.generation = s.generation.wrapping_add(1);
-            s.relay.take();
+            s.peers = FilePeers::default();
         }
         s.channels
             .insert(channel.label().to_owned(), Arc::downgrade(channel));
@@ -143,7 +145,7 @@ impl Receiver {
         {
             s.channels.remove(channel.label());
             s.generation = s.generation.wrapping_add(1);
-            s.relay.take();
+            s.peers = FilePeers::default();
         }
     }
     pub async fn receive(&self, channel: &Arc<RTCDataChannel>, bytes: &[u8]) -> Result<bool> {
@@ -184,7 +186,7 @@ pub(super) async fn run(
     let mut tick = tokio::time::interval(Duration::from_millis(25));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending: Option<(u64, Vec<u8>)> = None;
-    let mut relay_setup = tokio::task::JoinSet::new();
+    let mut lane_setup = tokio::task::JoinSet::new();
     loop {
         if cancel.is_cancelled() || !lease.requested() {
             break;
@@ -223,7 +225,7 @@ pub(super) async fn run(
         let file_access = lease.file_access();
         let allowed = file_access && connected.load(Ordering::Acquire);
         if !file_access {
-            lock(&receiver.state).relay.take();
+            lock(&receiver.state).peers = FilePeers::default();
         }
         let revision = backend.as_ref().map_or(0, |(_, b)| {
             b.policy(allowed, lock(&receiver.state).capabilities)
@@ -240,17 +242,17 @@ pub(super) async fn run(
         tokio::select! {
             _=cancel.cancelled()=>break,
             _=tick.tick()=>{},
-            _=relay_setup.join_next(), if !relay_setup.is_empty()=>{},
+            _=lane_setup.join_next(), if !lane_setup.is_empty()=>{},
             packet=input.recv(), if pending.is_none() && text_ready=>{
                 let Some((g,packet))=packet else{break};
                 if g != generation {continue;}
                 if let Some((id, offer)) = wire::relay_offer(&packet) {
-                    if relay_setup.is_empty() {
+                    if lane_setup.len() < 2 {
                         let receiver = receiver.clone();
                         let cancel = cancel.clone();
                         let lease = lease.clone();
-                        relay_setup.spawn(async move {
-                            receiver.answer_relay(g, id, offer, &cancel, &lease).await;
+                        lane_setup.spawn(async move {
+                            receiver.answer_lane(g, id, offer, &cancel, &lease).await;
                         });
                     }
                     continue;
@@ -279,7 +281,7 @@ pub(super) async fn run(
     {
         let mut state = lock(&receiver.state);
         state.incoming = None;
-        state.relay.take();
+        state.peers = FilePeers::default();
     }
     lease.file_status(Status::default());
 }
@@ -295,31 +297,39 @@ async fn send(
         return Ok(());
     }
     let lane = packet.lane();
-    let (channel, relay) = {
-        let s = lock(&receiver.state);
-        ensure!(s.generation == generation, "{}", t().features.host_file_channel_replaced);
-        let channel = s.channels
-            .get(if packet.bulk {
-                crate::protocol::peer::channel::BULK
-            } else {
-                crate::protocol::peer::channel::SESSION
-            })
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| anyhow::anyhow!(t().features.host_file_channel_closed))?;
-        (channel, s.relay.clone())
-    };
+    let paths = packet.paths();
     let permitted = || lease.requested() && (lease.file_access() || rejection);
-    // Both channels go through their outboxes: file data shares the bulk
-    // one with clipboard, drag and diagnostics data.
     let current = || {
         permitted() && !cancel.is_cancelled() && lock(&receiver.state).generation == generation
     };
     if !current() {
         return Ok(());
     }
-    if lane == Lane::DirectOnly {
-        crate::transport::outbox::send_while(&channel, packet.data.into(), current).await
+    let (desktop_channel, peers) = {
+        let s = lock(&receiver.state);
+        ensure!(s.generation == generation, "{}", t().features.host_file_channel_replaced);
+        let channel = if paths == Paths::Desktop {
+            let label = if packet.bulk {
+                crate::protocol::peer::channel::BULK
+            } else {
+                crate::protocol::peer::channel::SESSION
+            };
+            Some(s.channels.get(label).and_then(Weak::upgrade)
+                .context(t().features.host_file_channel_closed)?)
+        } else {
+            None
+        };
+        (channel, s.peers.clone())
+    };
+    let frame = packet.data.into();
+    if let Some(channel) = desktop_channel {
+        if lane == Lane::DirectOnly {
+            crate::transport::outbox::send_while(&channel, frame, current).await
+        } else {
+            let relay = peers.relay.context(t().features.host_file_channel_closed)?;
+            multipath::send_pair(&channel, &relay.channel, lane, frame, current).await
+        }
     } else {
-        relay.context(t().features.host_file_channel_closed)?.send(&channel, lane, packet.data.into(), current).await
+        peers.send(paths, lane, frame, current).await
     }
 }

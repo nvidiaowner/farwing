@@ -53,6 +53,7 @@ pub mod feature {
     pub const CLIPBOARD_FILES: &str = "clipboard.files";
     pub const FILES: &str = "files";
     pub const FILES_DUAL_LANE: &str = "files.dual-lane";
+    pub const FILES_INDEPENDENT_LANES: &str = "files.independent-lanes";
     /// Loss recovery with long-term references: `frame-meta` RTP extension
     /// and SESSION `VideoFeedback` (`docs/protocol/rfi-ltr-brief.md`).
     pub const VIDEO_RECOVERY: &str = "video.recovery";
