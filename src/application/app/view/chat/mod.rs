@@ -596,7 +596,10 @@ impl DeviceCenterApp {
                 .and_then(|p| state.members.values().flatten().find(|m| m.user.user_id == p.user_id))
                 .map(|m| parts::display_name(&m.user, &m.nickname))
                 .unwrap_or_else(|| crate::account::api::device_id_text(&device));
-            self.spawn_viewer(name, Some(device), None, false);
+            self.spawn_viewer(name, viewing::Target::Device(device), ConnectionMediaOptions {
+                audio_only: false,
+                ..self.media
+            });
         }
         let Some(request) = state.control_asks.first().cloned() else { return };
         let v = &t().voice;
@@ -638,8 +641,7 @@ impl DeviceCenterApp {
 
     /// Connect to a device a friend shares (from a direct message).
     fn connect_shared_device(&mut self, device: DeviceInfo) {
-        self.selected_device_id = Some(device.device_id);
-        self.start_viewer();
+        self.device_action(device.device_id, devices::DeviceAction::Connect { view_only: false });
     }
 
     fn chat_header(

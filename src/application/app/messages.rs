@@ -7,6 +7,12 @@ use crate::account::login::{self, LoginProgress};
 use crate::media::ConnectionMediaOptions;
 use crate::session::presence::PresenceState;
 
+#[derive(Clone, Copy)]
+pub(super) enum DeviceTool {
+    Files,
+    Ports,
+}
+
 pub(super) enum GuiCommand {
     /// Save the server chosen on the login page, before any account.
     UseServer {
@@ -26,19 +32,12 @@ pub(super) enum GuiCommand {
         generation: u64,
         key: super::viewing::Key,
         alias: String,
-        device_id: Option<String>,
-        assist: Option<crate::account::assist::AssistRequest>,
-        /// A host reached directly, without the server (§12).
-        direct: Option<crate::session::controller::DirectRequest>,
+        target: super::viewing::Target,
         options: ConnectionMediaOptions,
         background: Option<crate::application::wallpaper::Source>,
     },
-    Ports {
-        generation: u64,
-        device: DeviceInfo,
-        options: ConnectionMediaOptions,
-    },
-    Files {
+    OpenTool {
+        tool: DeviceTool,
         generation: u64,
         device: DeviceInfo,
         options: ConnectionMediaOptions,

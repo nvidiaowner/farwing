@@ -170,32 +170,11 @@ fn corner(work: RECT, size: PhysicalSize<u32>, scale: f64) -> PhysicalPosition<i
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::{Win32::UI::WindowsAndMessaging::*, core::w};
+    use windows::Win32::UI::WindowsAndMessaging::*;
 
     #[test]
     fn notice_stays_passive_after_extended_style_rewrite() -> Result<()> {
-        struct TestWindow(HWND);
-        impl Drop for TestWindow {
-            fn drop(&mut self) {
-                let _ = unsafe { DestroyWindow(self.0) };
-            }
-        }
-        let window = TestWindow(unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                w!("STATIC"),
-                w!(""),
-                WS_POPUP,
-                0,
-                0,
-                32,
-                32,
-                None,
-                None,
-                None,
-                None,
-            )?
-        });
+        let window = crate::platform::windows::test::Window::new()?;
         keep_passive(window.0)?;
         unsafe {
             assert_ne!(GetWindowLongW(window.0, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0, 0);

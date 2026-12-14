@@ -23,6 +23,10 @@ pub(crate) enum TaskState {
     Skipped,
 }
 impl TaskState {
+    pub(super) fn finished(self) -> bool {
+        matches!(self, Self::Done | Self::Cancelled | Self::Skipped)
+    }
+
     pub fn label(self) -> &'static str {
         let text = &t().features;
         match self {
@@ -175,36 +179,82 @@ impl Handle {
 }
 pub(super) struct Repository {
     store: Store,
-    records: Mutex<Vec<Record>>,
+    writer: Mutex<()>,
     view: Arc<Mutex<Snapshot>>,
 }
 impl Repository {
-    pub fn save(&self, record: &Record) -> Result<()> {
-        let mut records = lock(&self.records);
-        let mut next = records.clone();
-        if let Some(v) = next.iter_mut().find(|v| v.key == record.key) {
-            *v = record.clone()
-        } else {
-            next.push(record.clone())
-        }
+    /// Serialize writers, but keep the UI and progress updates responsive during disk I/O.
+    /// Unchanged manifests are shared with the last published snapshot.
+    fn edit(&self, change: impl FnOnce(&mut Vec<Arc<Record>>) -> Result<()>) -> Result<()> {
+        let _writer = lock(&self.writer);
+        let mut next = lock(&self.view).records.clone();
+        change(&mut next)?;
         self.store.save(&next)?;
-        *records = next;
         let mut view = lock(&self.view);
-        let completed = record.state == TaskState::Done
-            && !view
-                .records
-                .iter()
-                .any(|r| r.key == record.key && r.state == TaskState::Done);
-        if let Some(item) = view.records.iter_mut().find(|r| r.key == record.key) {
-            *item = Arc::new(record.clone());
-        } else {
-            view.records.push(Arc::new(record.clone()));
+        if next.len() < view.records.len() {
+            view.progress.retain(|key, _| next.iter().any(|r| r.key == *key));
         }
-        if completed {
+        view.records = next;
+        Ok(())
+    }
+
+    fn add(&self, batch: Vec<Record>) -> Result<()> {
+        self.edit(|records| {
+            ensure!(
+                records.len() + batch.len() <= storage::MAX_RECORDS,
+                "{}",
+                t().features.transfer_records_full
+            );
+            for r in batch {
+                ensure!(
+                    matches!(r.policy, 1..=3) && !r.source.is_empty() && !r.destination.is_empty(),
+                    "{}", t().features.transfer_parameters_invalid
+                );
+                let duplicate = records.iter().any(|old| {
+                    matches!(old.state, TaskState::Queued | TaskState::Running | TaskState::Paused)
+                        && old.direction == r.direction
+                        && old.source == r.source
+                        && old.destination == r.destination
+                });
+                ensure!(!duplicate, "{}", t().features.transfer_duplicate_task);
+                records.push(Arc::new(r));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn save(&self, record: &Record) -> Result<()> {
+        self.edit(|records| {
+            let current = records
+                .iter_mut()
+                .find(|r| r.key == record.key)
+                .context(t().features.transfer_task_missing)?;
+            *current = Arc::new(record.clone());
+            Ok(())
+        })?;
+        if record.state == TaskState::Done {
+            let mut view = lock(&self.view);
             view.mutation = view.mutation.wrapping_add(1);
         }
         Ok(())
     }
+
+    fn pause_queued(&self) -> Result<()> {
+        if !self.queued() {
+            return Ok(());
+        }
+        self.edit(|records| {
+            for r in records.iter_mut().filter(|r| r.state == TaskState::Queued) {
+                Arc::make_mut(r).state = TaskState::Paused;
+            }
+            Ok(())
+        })
+    }
+
+    fn queued(&self) -> bool {
+        lock(&self.view).records.iter().any(|r| r.state == TaskState::Queued)
+    }
+
     pub fn report(&self, error: String) {
         lock(&self.view).error = Some(error);
     }
@@ -231,9 +281,29 @@ impl Repository {
         }
     }
     fn get(&self, key: &str) -> Option<Record> {
-        lock(&self.records).iter().find(|r| r.key == key).cloned()
+        lock(&self.view).records.iter().find(|r| r.key == key).map(|r| (**r).clone())
     }
 }
+
+/// A duplicate partway through a multiselection used to enqueue the earlier files.
+#[test]
+fn duplicate_aborts_the_whole_batch_on_disk_and_in_the_queue() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("farwing-queue-{}.json", uuid::Uuid::new_v4()));
+    let repo =
+        Repository { store: Store::test_file(path.clone()), writer: Mutex::default(), view: Arc::default() };
+    let upload =
+        |name: &str| Record::new(Direction::Upload, name.into(), "dest".into(), wire::conflict::RENAME);
+    repo.add(vec![upload("a")])?;
+    assert!(repo.add(vec![upload("b"), upload("a")]).is_err());
+    assert!(repo.add(vec![upload("")]).is_err());
+    assert_eq!(lock(&repo.view).records.len(), 1);
+    let stored = repo.store.load()?;
+    std::fs::remove_file(path)?;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].source, "a");
+    Ok(())
+}
+
 fn jobs() -> &'static Mutex<Vec<(CancellationToken, CancellationToken)>> {
     static V: std::sync::OnceLock<Mutex<Vec<(CancellationToken, CancellationToken)>>> =
         std::sync::OnceLock::new();
@@ -377,10 +447,10 @@ async fn run(
             r.state = TaskState::Paused;
         }
     }
-    lock(&state).records = records.iter().cloned().map(Arc::new).collect();
+    lock(&state).records = records.into_iter().map(Arc::new).collect();
     let repo = Arc::new(Repository {
         store,
-        records: Mutex::new(records),
+        writer: Mutex::new(()),
         view: state.clone(),
     });
     let mut wire: Option<Arc<Transport>> = None;
@@ -407,12 +477,7 @@ async fn run(
             s.remote.busy = false;
         }
         had_window = visible;
-        if !visible
-            && running.is_empty()
-            && !lock(&repo.records)
-                .iter()
-                .any(|r| r.state == TaskState::Queued)
-        {
+        if !visible && running.is_empty() && !repo.queued() {
             connecting = false;
         }
         if connecting && !stop.is_cancelled() {
@@ -465,42 +530,30 @@ async fn run(
             lock(&state).connecting = false;
             connecting = cancelled && *windows.borrow() > 0 && !stop.is_cancelled();
         }
-        if wire.as_ref().is_some_and(|w| !w.allowed()) {
-            for (c, _) in running.values() {
-                c.cancel();
-            }
+        let revoked = wire.as_ref().is_some_and(|w| !w.allowed());
+        if let Some(task) = &mut alive && (revoked || task.is_finished()) {
+            wire = None;
             remote_query.cancel();
-            if let Err(error) = pause_queued(&repo) {
-                repo.report(error.to_string());
+            for (token, _) in running.values() {
+                token.cancel();
             }
             if let Some(tx) = end.take() {
                 let _ = tx.send(());
             }
-            if let Some(task) = alive.take() {
-                let _ = task.await;
-            }
-            wire = None;
-            let mut s = lock(&state);
-            s.connected = false;
-            s.error = Some(t().features.transfer_permission_off_paused.into());
-        }
-        if alive.as_ref().is_some_and(|a| a.is_finished()) {
-            let result = alive.take().unwrap().await;
-            wire = None;
-            end = None;
-            for (c, _) in running.values() {
-                c.cancel();
-            }
-            if let Err(error) = pause_queued(&repo) {
-                repo.report(error.to_string());
-            }
-            remote_query.cancel();
+            let result = task.await;
+            alive = None;
+            let message = match result {
+                _ if revoked => t().features.transfer_permission_off_paused.into(),
+                Ok(Err(e)) => (t().features.transfer_connection_ended_with)(&e.to_string()),
+                _ => t().features.transfer_connection_ended_paused.into(),
+            };
+            let paused = repo.pause_queued();
             let mut s = lock(&state);
             s.connected = false;
             s.remote.busy = false;
-            s.error = Some(match result {
-                Ok(Err(e)) => (t().features.transfer_connection_ended_with)(&e.to_string()),
-                _ => t().features.transfer_connection_ended_paused.into(),
+            s.error = Some(match paused {
+                Ok(()) => message,
+                Err(error) => format!("{message}: {error}"),
             });
         }
         let finished = running
@@ -529,37 +582,32 @@ async fn run(
         if let Some(w) = &wire {
             // Files sharing a destination must choose duplicate names serially.
             // Separate destinations and uploads can still run concurrently.
-            let mut destinations = lock(&repo.records)
-                .iter()
+            let records = lock(&state).records.clone();
+            let mut destinations = records.iter()
                 .filter(|r| r.direction == Direction::Download && running.contains_key(&r.key))
                 .map(|r| r.destination.to_lowercase())
                 .collect::<HashSet<_>>();
-            let pending = lock(&repo.records)
-                .iter()
+            let pending = records.iter()
                 .filter(|r| r.state == TaskState::Queued && !running.contains_key(&r.key))
                 .filter(|r| {
                     r.direction != Direction::Download
                         || destinations.insert(r.destination.to_lowercase())
                 })
                 .take(4usize.saturating_sub(running.len()))
-                .cloned()
                 .collect::<Vec<_>>();
             for r in pending {
                 let token = stop.child_token();
                 let t = tokio::spawn(tasks::run(
                     w.clone(),
-                    r.clone(),
+                    (**r).clone(),
                     repo.clone(),
                     token.clone(),
                 ));
-                running.insert(r.key, (token, t));
+                running.insert(r.key.clone(), (token, t));
             }
         }
         let attached = *windows.borrow() > 0;
-        let queued = lock(&repo.records)
-            .iter()
-            .any(|r| r.state == TaskState::Queued);
-        if !attached && running.is_empty() && !queued && queries.is_empty() && commands.is_empty() {
+        if !attached && running.is_empty() && !repo.queued() && queries.is_empty() && commands.is_empty() {
             // Release only the file-transfer connection lease; viewing and port
             // forwarding keep their own leases on the shared device session.
             if let Some(tx) = end.take() {
@@ -596,52 +644,25 @@ async fn run(
                     for (_, (_, task)) in running.drain() {
                         task.await?;
                     }
-                    let mut records = lock(&repo.records);
-                    let mut next = records.clone();
-                    for r in &mut next {
-                        if r.state == TaskState::Queued {
-                            r.state = TaskState::Paused;
-                        }
-                    }
-                    repo.store.save(&next)?;
-                    *records = next;
-                    lock(&state).records = records.iter().cloned().map(Arc::new).collect();
+                    repo.pause_queued()?;
                 }
                 Command::ResumeAll => {
                     ensure!(wire.is_some(), "{}", t().features.transfer_device_not_connected);
-                    let mut records = lock(&repo.records);
-                    let mut next = records.clone();
-                    for r in &mut next {
-                        if matches!(r.state, TaskState::Paused | TaskState::Failed)
-                            && !running.contains_key(&r.key)
-                        {
-                            r.state = TaskState::Queued;
-                            r.error = None;
+                    repo.edit(|records| {
+                        for r in records {
+                            if matches!(r.state, TaskState::Paused | TaskState::Failed) && !running.contains_key(&r.key) {
+                                let r = Arc::make_mut(r);
+                                r.state = TaskState::Queued;
+                                r.error = None;
+                            }
                         }
-                    }
-                    repo.store.save(&next)?;
-                    *records = next;
-                    lock(&state).records = records.iter().cloned().map(Arc::new).collect();
+                        Ok(())
+                    })?;
                 }
-                Command::ClearCompleted => {
-                    let mut records = lock(&repo.records);
-                    let next = records
-                        .iter()
-                        .filter(|r| {
-                            !matches!(
-                                r.state,
-                                TaskState::Done | TaskState::Cancelled | TaskState::Skipped
-                            )
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    repo.store.save(&next)?;
-                    *records = next;
-                    let mut s = lock(&state);
-                    s.records = records.iter().cloned().map(Arc::new).collect();
-                    s.progress
-                        .retain(|key, _| records.iter().any(|r| r.key == *key));
-                }
+                Command::ClearCompleted => repo.edit(|records| {
+                    records.retain(|r| !r.state.finished());
+                    Ok(())
+                })?,
                 Command::Connect => {
                     if wire.is_none() {
                         connecting = true;
@@ -649,15 +670,10 @@ async fn run(
                 }
                 Command::Browse(remote, path) => {
                     ensure!(!path.contains('\0') && path.len() < 65536, "{}", t().features.transfer_directory_path_invalid);
-                    let token = if remote {
-                        remote_query.cancel();
-                        remote_query = stop.child_token();
-                        remote_query.clone()
-                    } else {
-                        local_query.cancel();
-                        local_query = stop.child_token();
-                        local_query.clone()
-                    };
+                    let query = if remote { &mut remote_query } else { &mut local_query };
+                    query.cancel();
+                    *query = stop.child_token();
+                    let token = query.clone();
                     let rev = {
                         let mut s = lock(&state);
                         let l = if remote { &mut s.remote } else { &mut s.local };
@@ -691,44 +707,14 @@ async fn run(
                         }
                         l.busy = false;
                         match result {
-                            Ok(v) => {
-                                l.entries = Arc::new(v);
-                                l.error = None
-                            }
-                            Err(e) => {
-                                l.entries = Arc::default();
-                                l.error = Some(e.to_string())
-                            }
+                            Ok(entries) => l.entries = Arc::new(entries),
+                            Err(e) => l.error = Some(e.to_string()),
                         }
                     });
                 }
                 Command::Add(records) => {
                     ensure!(wire.is_some(), "{}", t().features.transfer_device_not_connected);
-                    ensure!(
-                        lock(&repo.records).len() + records.len() <= 256,
-                        "{}", t().features.transfer_records_full
-                    );
-                    for r in records {
-                        ensure!(
-                            matches!(r.policy, 1..=3)
-                                && !r.source.is_empty()
-                                && !r.destination.is_empty(),
-                            "{}", t().features.transfer_parameters_invalid
-                        );
-                        ensure!(
-                            !lock(&repo.records)
-                                .iter()
-                                .any(|old| old.direction == r.direction
-                                    && old.source == r.source
-                                    && old.destination == r.destination
-                                    && matches!(
-                                        old.state,
-                                        TaskState::Queued | TaskState::Running | TaskState::Paused
-                                    )),
-                            "{}", t().features.transfer_duplicate_task
-                        );
-                        repo.save(&r)?;
-                    }
+                    repo.add(records)?;
                 }
                 Command::Pause(key) => {
                     if let Some((c, t)) = running.remove(&key) {
@@ -759,10 +745,7 @@ async fn run(
                         t.await?;
                     }
                     let mut r = repo.get(&key).context(t().features.transfer_task_missing)?;
-                    if !matches!(
-                        r.state,
-                        TaskState::Done | TaskState::Cancelled | TaskState::Skipped
-                    ) {
+                    if !r.state.finished() {
                         let cleanup: Result<()> = async {
                             if r.direction == Direction::Download {
                                 if let Some(root) = &r.local_root {
@@ -782,15 +765,10 @@ async fn run(
                             .map(|e| (t().features.transfer_cancelled_cleanup_failed)(&format!("{e:#}")));
                         repo.save(&r)?;
                     } else {
-                        let mut records = lock(&repo.records);
-                        let next = records
-                            .iter()
-                            .filter(|v| v.key != key)
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        repo.store.save(&next)?;
-                        *records = next;
-                        lock(&state).records.retain(|r| r.key != key);
+                        repo.edit(|records| {
+                            records.retain(|v| v.key != key);
+                            Ok(())
+                        })?;
                     }
                 }
                 c @ (Command::Create(..) | Command::Rename(..) | Command::Delete(..)) => {
@@ -823,7 +801,7 @@ async fn run(
     }
     remote_query.cancel();
     local_query.cancel();
-    if let Err(error) = pause_queued(&repo) {
+    if let Err(error) = repo.pause_queued() {
         repo.report(error.to_string());
     }
     for (c, _) in running.values() {
@@ -843,17 +821,17 @@ async fn run(
     }
     Ok(())
 }
-fn pause_queued(repo: &Repository) -> Result<()> {
-    let queued = lock(&repo.records)
-        .iter()
-        .filter(|r| r.state == TaskState::Queued)
-        .cloned()
-        .collect::<Vec<_>>();
-    for mut record in queued {
-        record.state = TaskState::Paused;
-        repo.save(&record)?;
-    }
-    Ok(())
+
+pub(super) fn locations() -> impl Iterator<Item = FileEntry> {
+    crate::platform::windows::file_locations::known_folders().into_iter().map(|(path, name, icon)| {
+        FileEntry {
+            entry_type: entry::DIRECTORY,
+            name: name.into(),
+            full_path: path.to_string_lossy().into_owned(),
+            icon_type: icon.into(),
+            ..Default::default()
+        }
+    })
 }
 
 pub(super) fn local_list(path: &str) -> Result<Vec<FileEntry>> {
@@ -870,17 +848,7 @@ pub(super) fn local_list(path: &str) -> Result<Vec<FileEntry>> {
                 })
             })
             .collect();
-        entries.extend(
-            crate::platform::windows::file_locations::known_folders()
-                .into_iter()
-                .map(|(path, name, icon)| FileEntry {
-                    entry_type: entry::DIRECTORY,
-                    name: name.into(),
-                    full_path: path.to_string_lossy().into_owned(),
-                    icon_type: icon.into(),
-                    ..Default::default()
-                }),
-        );
+        entries.extend(locations());
         return Ok(entries);
     }
     let root = storage::canonical_dir(std::path::Path::new(path))?;
@@ -916,10 +884,7 @@ pub(super) fn local_list(path: &str) -> Result<Vec<FileEntry>> {
         });
         ensure!(entries.len() <= storage::MAX_FILES, "{}", t().features.transfer_too_many_entries);
     }
-    entries.sort_by(|a, b| {
-        (a.entry_type >= entry::FILE, a.name.to_lowercase())
-            .cmp(&(b.entry_type >= entry::FILE, b.name.to_lowercase()))
-    });
+    entries.sort_by_cached_key(|e| (e.entry_type >= entry::FILE, e.name.to_lowercase()));
     Ok(entries)
 }
 async fn manage(c: Command, wire: Option<Arc<Transport>>, stop: CancellationToken) -> Result<()> {

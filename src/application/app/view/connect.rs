@@ -6,6 +6,7 @@
 use super::access::{Blocker, server_button};
 use super::cards::{self, Tone};
 use super::device_list::{self, Order, StateFilter, Tile};
+use super::devices::DeviceAction;
 use super::*;
 use crate::account::assist::{SavedDevice, SavedKind};
 use crate::application::app::assist::{DeletePrompt, FavoriteEditor};
@@ -278,8 +279,7 @@ impl DeviceCenterApp {
             .as_ref()
             .is_some_and(|l| l.devices.iter().chain(&l.shared).any(|d| d.device_id == id));
         if account_device && code.is_empty() && !ask {
-            self.selected_device_id = Some(id.to_owned());
-            self.start_viewer_mode(view_only, false);
+            self.device_action(id.to_owned(), DeviceAction::Connect { view_only });
             return;
         }
         if let Some(host) = self
@@ -330,7 +330,11 @@ impl DeviceCenterApp {
                     Some(id) => request.expecting(id),
                     None => request,
                 };
-                self.spawn_direct_viewer(request, view_only);
+                self.spawn_viewer(
+                    request.title(),
+                    viewing::Target::Direct(request),
+                    ConnectionMediaOptions { view_only, ..self.media },
+                );
             }
             Err(error) => self.direct.error = Some(format!("{error:#}")),
         }
@@ -423,79 +427,15 @@ impl DeviceCenterApp {
                 );
                 for device in devices {
                     let on_lan = nearby.contains(&device.device_id);
-                    if let Some(action) = self.shared_row(ui, device, on_lan, false) {
+                    if let Some(action) = self.account_row(ui, device, on_lan, false) {
                         picked = Some((device.device_id.clone(), action));
                     }
                 }
             }
         });
-        match picked {
-            Some((id, super::friends::DeviceAction::Connect { view_only })) => {
-                self.selected_device_id = Some(id);
-                self.start_viewer_mode(view_only, false);
-            }
-            Some((id, super::friends::DeviceAction::Details)) => self.open_details(id),
-            None => {}
+        if let Some((id, action)) = picked {
+            self.device_action(id, action);
         }
-    }
-
-    /// One device a friend shares, as in every other device list (`inset`:
-    /// inside a card).
-    pub(super) fn shared_row(
-        &mut self,
-        ui: &mut egui::Ui,
-        device: &DeviceInfo,
-        on_lan: bool,
-        inset: bool,
-    ) -> Option<super::friends::DeviceAction> {
-        use super::friends::DeviceAction;
-        let status = self.device_status(device);
-        let issue = self.viewer_action_issue(device);
-        let selected = self.selected_device_id.as_deref() == Some(&device.device_id);
-        let texture =
-            self.center_ui
-                .wallpapers
-                .texture(ui.ctx(), &device.device_id, &device.wallpaper_url);
-        let chips: Vec<(&str, Color32)> = if on_lan {
-            vec![(t().center.on_lan, green_color())]
-        } else {
-            Vec::new()
-        };
-        let detail = super::devices::detail_line(device);
-        let row = device_list::Row {
-            title: display_alias(device),
-            tile: Tile::Wallpaper {
-                texture: texture.as_ref(),
-                platform: device.platform,
-            },
-            status: Some((status.label(), status.color())),
-            chips: &chips,
-            grants: Some(&device.granted),
-            detail: &detail,
-            selected,
-        };
-        let mut action = None;
-        let actions = |ui: &mut egui::Ui| {
-            if let Some(view_only) = device_list::connection_buttons(ui, issue.as_deref()) {
-                action = Some(DeviceAction::Connect { view_only });
-            }
-            if ui
-                .add(crate::ui::controls::secondary(t().common.details))
-                .clicked()
-            {
-                action = Some(DeviceAction::Details);
-            }
-        };
-        let clicked = ui
-            .push_id(&device.device_id, |ui| {
-                if inset {
-                    device_list::inset_row(ui, &row, actions)
-                } else {
-                    device_list::row(ui, &row, actions)
-                }
-            })
-            .inner;
-        action.or_else(|| clicked.then_some(DeviceAction::Details))
     }
 
     fn nearby_tab(&mut self, ui: &mut egui::Ui) {
@@ -663,10 +603,7 @@ impl DeviceCenterApp {
             Some(Pick::Key(target, name, id, view_only)) => {
                 self.connect_address(&target, "", false, Some(&name), Some(&id), view_only)
             }
-            Some(Pick::Server(id, view_only)) => {
-                self.selected_device_id = Some(id);
-                self.start_viewer_mode(view_only, false);
-            }
+            Some(Pick::Server(id, view_only)) => self.device_action(id, DeviceAction::Connect { view_only }),
             Some(Pick::Code(target, name, view_only)) => self.ask_for_code(target, &name, view_only),
             Some(Pick::Pair(target, device_id, name)) => match crate::transport::direct::Target::parse(&target) {
                 Ok(target) => {

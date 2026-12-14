@@ -266,36 +266,19 @@ pub(super) async fn bind_channel(
                 }
                 return;
             }
-            // One decode, one owner per frame type.
             use crate::protocol::peer::FrameType;
             let Ok((header, _)) = farwing_protocol::peer::decode(&message.data) else {
                 return;
             };
-            let kind = header.frame_type();
-            match kind {
-                Some(FrameType::Transfer | FrameType::Flow) => {
-                    // Streams by kind: clipboard and drag data go to the
-                    // clipboard backend, diagnostics to its sender, files below.
-                    if file {
-                        match clipboard.receive_bulk(&channel, &message.data) {
-                            Ok(true) => return,
-                            Ok(false) => {}
-                            Err(error) => {
-                                tracing::warn!(%error, "clipboard stream data rejected");
-                                return;
-                            }
-                        }
-                    }
-                    if crate::diagnostics::remote::claims(&message.data) {
-                        if let Err(error) = diagnostics.receive(&message.data) {
-                            tracing::warn!(%error, "diagnostics message rejected");
-                        }
-                        return;
-                    }
-                    if let Err(error) = files.receive(&channel, &message.data).await {
-                        tracing::warn!(%error, "host file message rejected");
+            match crate::transport::transfer::owner(channel.label(), &header, &message.data) {
+                Some(FrameType::Clipboard | FrameType::Drag)
+                    if matches!(header.frame_type(), Some(FrameType::Transfer | FrameType::Flow)) =>
+                {
+                    if file && let Err(error) = clipboard.receive_bulk(&channel, &message.data) {
+                        tracing::warn!(%error, "clipboard stream data rejected");
                     }
                 }
+                None => return,
                 Some(FrameType::Diagnostics) => {
                     if let Err(error) = diagnostics.receive(&message.data) {
                         tracing::warn!(%error, "diagnostics message rejected");

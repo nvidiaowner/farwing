@@ -3,6 +3,7 @@ use super::performance_panel;
 use crate::diagnostics::performance::health::{Level, Metric};
 use crate::diagnostics::performance::{PerformanceMonitor, PerformanceSnapshot};
 use crate::i18n::t;
+use crate::ui::theme;
 use std::time::Duration;
 
 const COMPACT_HUD_WIDTH: f32 = 139.0;
@@ -59,34 +60,24 @@ fn show_compact_performance(ctx: &egui::Context, stats: &PerformanceSnapshot) {
             compact_hud_line(
                 ui,
                 &format!("{:.0} fps", stats.actual_fps),
-                frame_rate_color(stats),
+                compact_health_color(stats.health.level(Metric::PresentationStall)),
             );
             compact_hud_line(ui, &format!("{:.1} Mbps", stats.bitrate_mbps), HUD_INK);
             compact_hud_line(ui, &session_traffic(stats), HUD_INK);
-            let text = &crate::i18n::t().viewer;
+            let text = &t().viewer;
             compact_hud_line(ui, &baidu_rtt_line(stats), HUD_MUTED);
-            compact_hud_line(
-                ui,
-                &(text.hud_rtt)(&format_optional_ms(stats.health.value(Metric::Rtt))),
-                compact_health_color(stats.health.level(Metric::Rtt)),
-            );
-            compact_hud_line(
-                ui,
-                &(text.hud_frame_delay)(&format_optional_ms(
-                    stats.health.value(Metric::FrameDelay),
-                )),
-                compact_health_color(stats.health.level(Metric::FrameDelay)),
-            );
-            compact_hud_line(
-                ui,
-                &(text.hud_loss)(
-                    &stats
-                        .health
-                        .value(Metric::Loss)
-                        .map_or_else(|| "—".into(), |v| format!("{v:.2}%")),
-                ),
-                compact_health_color(stats.health.level(Metric::Loss)),
-            );
+            for (metric, label) in [
+                (Metric::Rtt, text.hud_rtt),
+                (Metric::FrameDelay, text.hud_frame_delay),
+                (Metric::Loss, text.hud_loss),
+            ] {
+                let value = match stats.health.value(metric) {
+                    Some(v) if metric == Metric::Loss => metric.format(v),
+                    Some(v) => format!("{v:.0} ms"),
+                    None => "—".into(),
+                };
+                compact_hud_line(ui, &label(&value), compact_health_color(stats.health.level(metric)));
+            }
             compact_hud_line(ui, &stats.quality, HUD_INK);
         });
 }
@@ -117,7 +108,7 @@ fn compact_hud_line(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
     let (position, galley, _) = egui::Label::new(
         egui::RichText::new(text)
             .monospace()
-            .size(crate::ui::theme::SMALL)
+            .size(theme::SMALL)
             .color(color),
     )
     .truncate()
@@ -133,7 +124,7 @@ fn compact_hud_line(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
 }
 
 /// `LAN`/`P2P` good, `TURN` a warning, `SFU` neutral.
-pub(super) fn connection_color(connection: &str) -> egui::Color32 {
+fn connection_color(connection: &str) -> egui::Color32 {
     if connection.starts_with("P2P") || connection.starts_with("LAN") {
         HUD_GOOD
     } else if connection.starts_with("TURN") {
@@ -141,11 +132,6 @@ pub(super) fn connection_color(connection: &str) -> egui::Color32 {
     } else {
         HUD_INK
     }
-}
-
-pub(super) fn frame_rate_color(stats: &PerformanceSnapshot) -> egui::Color32 {
-    // Receiving more frames than can be presented is not itself a failure.
-    compact_health_color(stats.health.level(Metric::PresentationStall))
 }
 
 fn compact_health_color(level: Option<Level>) -> egui::Color32 {
@@ -178,31 +164,16 @@ pub(super) fn format_resolution(value: Option<(u32, u32)>) -> String {
 
 pub(super) fn health_color(level: Option<Level>) -> egui::Color32 {
     match level {
-        Some(Level::Normal) => good_color(),
-        Some(Level::Warning) => warning_color(),
-        Some(Level::Bad) => bad_color(),
-        None => crate::ui::theme::muted_color(),
+        Some(Level::Normal) => theme::green_color(),
+        Some(Level::Warning) => theme::amber_color(),
+        Some(Level::Bad) => theme::red_color(),
+        None => theme::muted_color(),
     }
 }
 
-pub(super) fn good_color() -> egui::Color32 {
-    crate::ui::theme::green_color()
-}
-
-pub(super) fn warning_color() -> egui::Color32 {
-    crate::ui::theme::amber_color()
-}
-
-pub(super) fn bad_color() -> egui::Color32 {
-    crate::ui::theme::red_color()
-}
-
 pub(super) fn baidu_rtt_line(stats: &PerformanceSnapshot) -> String {
-    (t().viewer.hud_baidu_rtt)(&format_optional_ms(stats.baidu_rtt_ms.map(f64::from)))
-}
-
-pub(super) fn format_optional_ms(value: Option<f64>) -> String {
-    value.map_or_else(|| "—".to_owned(), |value| format!("{value:.0} ms"))
+    let ms = stats.baidu_rtt_ms.map_or_else(|| "—".into(), |v| format!("{v} ms"));
+    (t().viewer.hud_baidu_rtt)(&ms)
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 //! no RefCell borrow or application mutex is held across a call into OLE/network.
 use super::formats::{self, Format};
 use super::*;
+use anyhow::Context;
 use std::{
     cell::{Cell, RefCell},
     io::{Read, Seek, SeekFrom},
@@ -628,8 +629,19 @@ fn local_change() -> Result<()> {
     }
     Ok(())
 }
-/// The offerable formats of a clipboard data object: a file list as
-/// `FileGroupDescriptorW` + `FileContents`, otherwise every supported format.
+
+/// Enumeration and GetData must agree on the media we can read.
+fn clipboard_media(id: u32, name: &str) -> u32 {
+    if matches!(id, 14 | 0x8e) {
+        TYMED_ENHMF.0 as u32
+    } else if formats::image(id, name) || formats::rich_text(name) {
+        (TYMED_HGLOBAL.0 | TYMED_ISTREAM.0) as u32
+    } else {
+        TYMED_HGLOBAL.0 as u32
+    }
+}
+
+/// Describe the native formats and any bitmap or WebP we can synthesize.
 fn describe(object: IDataObject) -> Result<(Arc<LocalSource>, Vec<(u32, String)>)> {
     let enumeration = clipboard_retry(|| unsafe { object.EnumFormatEtc(DATADIR_GET.0 as u32) })?;
     let mut ids = Vec::new();
@@ -647,11 +659,8 @@ fn describe(object: IDataObject) -> Result<(Arc<LocalSource>, Vec<(u32, String)>
         let id = f[0].cfFormat as u32;
         let name = formats::name(id);
         bitmap |= id == 2 && f[0].tymed & TYMED_GDI.0 as u32 != 0;
-        if id == 15 || name == "FileGroupDescriptorW" {
-            has_files = true;
-        }
-        if (f[0].tymed & (TYMED_HGLOBAL.0 | TYMED_ENHMF.0) as u32 != 0
-            || ((formats::image(id, &name) || formats::rich_text(&name)) && f[0].tymed & TYMED_ISTREAM.0 as u32 != 0))
+        has_files |= id == 15 || name == "FileGroupDescriptorW";
+        if f[0].tymed & clipboard_media(id, &name) != 0
             && formats::supported(id, &name, false)
             && !ids.iter().any(|(i, _)| *i == id)
         {
@@ -665,19 +674,13 @@ fn describe(object: IDataObject) -> Result<(Arc<LocalSource>, Vec<(u32, String)>
     if has_files {
         // Some editors advertise a file representation alongside formatted text.
         // Do not publish shell-private formats or path-only text from Explorer.
-        if ids.iter().any(|(_, name)| formats::rich_text(name)) {
-            ids.retain(|(id, name)| matches!(id, 1 | 7 | 8 | 13 | 16 | 17)
-                || formats::rich_text(name) || formats::image(*id, name));
-        } else {
-            ids.retain(|(id, name)| formats::image(*id, name));
+        let rich = ids.iter().any(|(_, name)| formats::rich_text(name));
+        ids.retain(|(id, name)| {
+            formats::image(*id, name) || rich && (matches!(id, 1 | 7 | 13 | 16) || formats::rich_text(name))
+        });
+        for name in ["FileGroupDescriptorW", "FileContents"] {
+            ids.push((formats::register(name), name.into()));
         }
-        ids.extend([
-            (
-                formats::register("FileGroupDescriptorW"),
-                "FileGroupDescriptorW".into(),
-            ),
-            (formats::register("FileContents"), "FileContents".into()),
-        ]);
     }
     let webp_source = if ids.iter().any(|(_, name)| formats::webp(name)) { None } else {
         ids.iter().filter(|(id, name)| formats::image(*id, name))
@@ -881,41 +884,23 @@ impl LocalSource {
     fn data(&self, format: &Format) -> Result<Vec<u8>> {
         ensure!(!formats::file_format(format.local, &format.wire.name), "{}", t().features.clipboard_files_need_request);
         if formats::webp(&format.wire.name) && let Some((id, name)) = &self.webp_source {
-            let original = Format { local: *id, wire: wire::Format { id: *id, name: name.clone() } };
-            let bytes = self.native_data(&original)?;
-            return clipboard_image::to_webp(&bytes, *id);
+            return clipboard_image::to_webp(&self.native_data(*id, name)?, *id);
         }
-        self.native_data(format)
+        self.native_data(format.local, &format.wire.name)
     }
-    fn native_data(&self, format: &Format) -> Result<Vec<u8>> {
-        if self.bitmap_dib && format.local == 8 {
-            let object = self.object.as_ref().expect("bitmap from an OLE source");
+    fn native_data(&self, id: u32, name: &str) -> Result<Vec<u8>> {
+        let object = self.object.as_ref().context(t().features.clipboard_source_no_text)?;
+        if self.bitmap_dib && id == 8 {
             let medium = get_medium(object, 2, -1, TYMED_GDI.0 as u32)?;
             return bitmap_dib_bytes(unsafe { medium.0.u.hBitmap });
         }
-        let kind = if matches!(format.local, 14 | 0x8e) {
-            TYMED_ENHMF
-        } else {
-            TYMED_HGLOBAL
-        };
-        let medium = get_medium(
-            self.object
-                .as_ref()
-                .ok_or_else(|| anyhow!("{}", t().features.clipboard_source_no_text))?,
-            format.local,
-            -1,
-            if formats::image(format.local, &format.wire.name) || formats::rich_text(&format.wire.name) {
-                (TYMED_HGLOBAL.0 | TYMED_ISTREAM.0) as u32
-            } else {
-                kind.0 as u32
-            },
-        )?;
+        let medium = get_medium(object, id, -1, clipboard_media(id, name))?;
         if medium.0.tymed == TYMED_ISTREAM.0 as u32 {
             let stream = unsafe { medium.0.u.pstm.as_ref() }
                 .ok_or_else(|| anyhow!("{}", t().features.clipboard_no_file_stream))?;
             return rich_stream_bytes(stream);
         }
-        Ok(if kind == TYMED_ENHMF {
+        Ok(if medium.0.tymed == TYMED_ENHMF.0 as u32 {
             unsafe {
                 let h = medium.0.u.hEnhMetaFile;
                 let n = GetEnhMetaFileBits(h, None);
@@ -1291,7 +1276,7 @@ fn serve(s: &Arc<Inner>, epoch: u64, id: u32, body: Body) -> Result<()> {
                 source.data(format)
             })();
             match result {
-                Ok(data) if !data.is_empty() => s.respond_data(epoch, id, fetch.stream, data),
+                Ok(data) if !data.is_empty() => s.respond_data(epoch, id, fetch.stream, data, false),
                 Ok(_) => {
                     s.refuse(id, error_code::NOT_FOUND, super::wire::reason::EMPTY);
                     Ok(())
@@ -1362,7 +1347,7 @@ fn serve(s: &Arc<Inner>, epoch: u64, id: u32, body: Body) -> Result<()> {
                 Err(anyhow!("{}", t().features.clipboard_files_off))
             };
             match result {
-                Ok(data) => s.respond_data(epoch, id, read.stream, data),
+                Ok(data) => s.respond_data(epoch, id, read.stream, data, read.independent),
                 Err(error) => {
                     tracing::debug!(%error, "clipboard file read rejected");
                     tracing::debug!(error = %format!("{error:#}"), "clipboard request refused");
@@ -1992,6 +1977,7 @@ impl ISequentialStream_Impl for RemoteStream_Impl {
                         self.offer.epoch,
                         self.offer.offer,
                         self.index,
+                        self.size,
                         offset,
                         length,
                     )?;

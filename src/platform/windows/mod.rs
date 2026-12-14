@@ -55,3 +55,41 @@ fn lock<T>(value: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(crate) mod graphics;
 pub(crate) mod swapchain;
 pub(crate) mod video_shader;
+
+#[cfg(test)]
+pub(crate) mod test {
+    use windows::{
+        Win32::{Foundation::HWND, UI::WindowsAndMessaging::*},
+        core::w,
+    };
+
+    pub(crate) struct Window(pub HWND);
+
+    impl Window {
+        pub(crate) fn new() -> windows::core::Result<Self> {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    32,
+                    32,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?
+            };
+            Ok(Self(hwnd))
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+}

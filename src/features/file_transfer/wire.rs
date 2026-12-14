@@ -608,20 +608,6 @@ pub(crate) fn classify(bytes: &[u8]) -> Result<Option<Frame<'_>>> {
     })
 }
 
-/// Whether `bytes` belongs to file transfer, without decoding chunk data.
-pub(crate) fn claims(bytes: &[u8]) -> bool {
-    match farwing_protocol::peer::decode(bytes) {
-        Ok((header, _)) => match header.frame_type() {
-            Some(FrameType::File) => true,
-            Some(FrameType::Transfer | FrameType::Flow) => {
-                transfer::kind_of(bytes) == Some(transfer::kind::FILE)
-            }
-            _ => false,
-        },
-        Err(_) => false,
-    }
-}
-
 /// A complete `FILE` message.
 #[derive(Debug)]
 pub(crate) struct Received {
@@ -808,6 +794,10 @@ mod tests {
 
     #[test]
     fn data_frames_are_classified_by_kind() {
+        use crate::protocol::peer::{channel, decode};
+        let owner = |label, data: &[u8]| {
+            transfer::owner(label, &decode(data).unwrap().0, &bytes::Bytes::copy_from_slice(data))
+        };
         let data = chunk(&Chunk {
             sequence: 0,
             stream: 4,
@@ -817,7 +807,7 @@ mod tests {
             last: true,
             entry: 2,
         });
-        assert!(claims(&data));
+        assert_eq!(owner(channel::BULK, &data), Some(FrameType::File));
         assert!(matches!(classify(&data).unwrap(), Some(Frame::Chunk(c)) if c.entry == 2 && c.last));
         let other = crate::protocol::peer::message(
             FrameType::Transfer,
@@ -826,12 +816,14 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(!claims(&other));
+        assert_eq!(owner(channel::BULK, &other), Some(FrameType::Clipboard));
         assert!(classify(&other).unwrap().is_none());
         let credit = flow(4, 9 * 1024 * 1024);
-        assert!(claims(&credit));
+        assert_eq!(owner(channel::BULK, &credit), Some(FrameType::File));
+        assert_eq!(owner(channel::TUNNEL, &credit), Some(FrameType::Port));
         assert!(matches!(classify(&credit).unwrap(), Some(Frame::Flow(f)) if f.stream == 4 && f.credit == 9 * 1024 * 1024));
-        assert!(!claims(&crate::protocol::peer::hello_request(crate::protocol::peer::Role::Controller)));
-        assert!(!claims(b"not a frame"));
+        let hello = crate::protocol::peer::hello_request(crate::protocol::peer::Role::Controller);
+        assert!(classify(&hello).unwrap().is_none());
+        assert!(classify(b"not a frame").unwrap().is_none());
     }
 }

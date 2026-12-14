@@ -636,7 +636,7 @@ v1 的 `MOUSE_POLICY`、`AUDIO_QUALITY`、`FILE_BLOCK`、`DRAG_DATA`（0x0502）
 |------|--------|------|
 | 显示 | `display.config`、`display.virtual` | 浏览器不声明 |
 | 光标 | `cursor.participants` | |
-| 数据 | `clipboard`、`clipboard.files`、`files` | |
+| 数据 | `clipboard`、`clipboard.files`、`clipboard.file-lanes`、`files`、`files.dual-lane`、`files.independent-lanes` | 文件专线见 [v2-design §8](v2-design.md) |
 | 丢包恢复 | `video.recovery`（§6.6） | 浏览器不声明 |
 | 输入 | `touch`、`pen` | 被控只在运行时具备合成指针（Windows 10 1809 起）时声明，主控只向声明了的被控发送 TOUCH / PEN，否则用鼠标模拟 |
 | 批注 | `annotation` | 被控声明；主控只向声明了的被控发 ANNOTATION 请求 |
@@ -659,6 +659,7 @@ v1 的 `MOUSE_POLICY`、`AUDIO_QUALITY`、`FILE_BLOCK`、`DRAG_DATA`（0x0502）
 - **信用**：按流累计（所有条目合计，只计数据字节）。接收方初始授予 4 MiB；数据真正交付（写入磁盘、交给剪贴板）后才归还，空出四分之一窗口时发送 `FLOW{credit: 累计允许的字节总数}`。一个窗口的数据在 500 ms 内交付完时窗口倍增，上限 64 MiB。发送方不得超出信用；数据不连续或超出信用是协议错误，接收方终止该流。
 - **FLOW 的通道**：`channel = BULK(1)` 时带 `kind`；`channel = TUNNEL(2)` 用于端口转发（每个 TCP 流初始 4 MiB，写入本地套接字后归还）。
 - `kind`：`FILE = 1`、`CLIPBOARD = 2`、`DRAG = 3`、`DIAGNOSTICS = 4`。
+- **独立文件连接**：原生客户端以 `files.independent-lanes` 协商 UDP 直连和 TURN 两条数据通道。支持 `clipboard.file-lanes` 时，粘贴超过 10 MiB 的文件也可共用这两条通道。剪贴板 `ReadFile.independent` 表示接收方能重排该次读取的分块；`Chunk.sequence` 每流从 1 起，0 表示原有顺序。重排后再按偏移交付。文件和剪贴板各自的权限与控制面不变。
 
 ### 5.8 各帧的交互规则
 
@@ -797,12 +798,12 @@ abs-send-time、toffset、playout-delay（播放缓冲由主控本地决定）�
 
 - 服务端以 `[[turn.stun]]` 配置额外的 STUN 端点（内置 TURN 模式），应答 RFC 5780 行为探测（`OTHER-ADDRESS`、`CHANGE-REQUEST`），并经 `GET /server` 的 `features.nat_discovery` 告知客户端。
 - 客户端用一个绑定默认路由 IPv4 地址的 UDP 套接字：先向主端点绑定，再做过滤测试（改 IP 与端口 / 只改端口），最后向其他端点做映射测试。映射与过滤各分 `eim`、`adm`、`apdm`，无法判定为 `unknown`（两类无法区分时取较严格的一类）。
-- `port_delta`：映射与目的地相关时，取新映射端口的步长；至少两个步长一致、外部 IP 相同且 |步长| ≤ 64 时给出，否则为 0。
+- `port_delta`：映射与目的地相关时，按公网 IPv4 分组、按创建顺序去重。同组至少三个端口、相邻步长相等且绝对值在 1–64 之间才采用。多个出口时不发送全局步长。
 - 结果按网络指纹（默认路由的本地地址 + 网关）缓存 10 分钟（失败 1 分钟），网络变化（2 秒去抖）与到期时重新探测；会话最多等 300 ms，否则不带结果继续。
 
 ### 7.2 `a=x-farwing-nat`
 
-offer 与 answer 都在会话级加入：
+桌面 offer 与 answer 都在会话级加入：
 
 ```
 a=x-farwing-nat:mapping=<eim|adm|apdm|unknown>;filtering=<eim|adm|apdm|unknown>;delta=<i32>
@@ -812,7 +813,9 @@ a=x-farwing-nat:mapping=<eim|adm|apdm|unknown>;filtering=<eim|adm|apdm|unknown>;
 
 ### 7.3 端口预测
 
-对端映射为 `adm`/`apdm` 且 `delta ≠ 0`，且本端不是“`eim` 映射 + `eim`/`adm` 过滤”时，对端每个 UDP/IPv4 srflx 候选（含远端 SDP 内的）加入之后，再经 `add_ice_candidate` 加入 `port + delta·k`（k = 1..8，端口 ≥ 1024）的预测候选：沿用原候选的 foundation、ufrag 等字段，优先级为 `priority − k·256`。EIM/EIM 永不预测。
+对端映射为 `adm` / `apdm` 且有稳定步长时，对 UDP/IPv4 srflx 候选追加 `port + step·k`（k = 1..8，端口 1024–65535），保留 foundation、ufrag 等字段，优先级为 `priority − k·256`。步长默认取会话级 `delta`，候选扩展 `fw-step <有符号整数>` 优先；0 或超出 ±64 时不按该值预测。仅给已公布的地址附带对应步长。若对端为 `eim`，或本端为 `eim` 映射且过滤是 `eim` / `adm`，则不预测。
+
+文件直连只在双方允许激进打洞时交换 §7.2 属性；旧版没有属性、任一方关闭时不做额外检查。未测得步长时，可由同一文件套接字、同一出口的至少三个不同等距 srflx 端口从两端推算。每份 SDP 去重后最多增加 8 个候选，经该连接自己的 ICE 验证。TURN 专线不参与。
 
 ### 7.4 网关端口映射
 
@@ -820,9 +823,9 @@ ICE 代理在默认路由上发布私网 UDP/IPv4 主机候选后，为该端口
 
 ### 7.5 探测打洞
 
-两端都开启“激进打洞”（对端属性无 `punch=off`）时，ICE 代理在收集开始 5 秒后若仍未选中直连路径，按双方的映射规划探测：
+桌面两端都开启“激进打洞”（收到对端属性且无 `punch=off`）时，ICE 代理在收集开始 5 秒后若仍未选中直连路径，按双方的映射规划探测：
 
-- 映射：`eim` 为锥形；`adm`/`apdm` 且 `delta ≠ 0` 为线性（步长 `delta`）；`adm`/`apdm` 且 `delta = 0` 为随机；`unknown` 时按该端的 srflx 候选推断（同一本地端口在至少两个 STUN 服务器上映射相同为锥形，多个映射端口等差为线性，否则为随机，只有一个 STUN 服务器时不推断）。
+- 映射：`eim` 为锥形；`adm`/`apdm` 且 `delta ≠ 0` 为线性（步长 `delta`）；`adm`/`apdm` 且 `delta = 0` 为随机；`unknown` 时按该端的 srflx 候选推断（同一本地端口在至少两个 STUN 服务器上映射相同为锥形，同出口至少三个不同端口等距且步长不超过 64 时推断为线性，不跨公网 IP 推断步长）。
 - 规划按双方类型选择：向对端最近的映射端口及其线性后继发送、从多个临时本地端口发送，或（对端为随机时）向随机端口发送。每轮 20 秒，之后暂停 5 秒（两端都是随机时 120 秒），最多 6 轮；选中直连后停止；ICE 重启后重新规划。
 - 探测报文为 12 字节 UDP：请求 `06 46 57 71`（`\x06FWq`）、应答 `06 46 57 72`（`\x06FWr`），后接 8 字节标记。标记为 `SHA-256("farwing punch probe\n" ‖ A ‖ "\n" ‖ B)` 的第 0–7 字节（请求）与第 8–15 字节（应答），A、B 为双方的 `ufrag:pwd`，按字节序较小者在前，因此两端算出相同的报文；ICE 重启后随凭据变化。首字节不在 RFC 7983 的任何分流范围内。
 - 收到本会话的探测请求的端口回复应答；收到请求或应答的临时端口成为本端的一个主机候选，与发出方地址组成候选对，之后按普通 ICE 连通性检查（带消息完整性）建立。标记不符的报文按普通非 STUN 流量处理（丢弃）。

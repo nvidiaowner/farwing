@@ -3,16 +3,17 @@
 //!
 //! Contents are rendered on demand: an `Offer` lists formats, and the peer
 //! fetches a format or reads files only when a local application pastes.
-//! Contents above [`wire::INLINE`] stream as `TRANSFER` chunks on the bulk
-//! channel, paced by the requester's `FLOW` credits (§8).
+//! Contents above [`wire::INLINE`] stream as `TRANSFER` chunks, paced by the
+//! requester's `FLOW` credits (§8). Large file reads can use the file peers.
 mod formats;
 pub(crate) mod memory;
 mod native;
 pub(crate) mod system;
 pub(crate) mod wire;
+use crate::features::file_transfer::{self, multipath::ReceiveWindow};
 use crate::protocol::peer::{self, FrameType};
 use crate::i18n::t;
-use crate::transport::transfer::{self, Chunk, Credit, Flow, Window};
+use crate::transport::transfer::{self, Chunk, Credit, Flow};
 use anyhow::{Result, anyhow, bail, ensure};
 use bytes::Bytes;
 pub(crate) use native::{FileOffer, FileSummary};
@@ -146,7 +147,7 @@ enum Outbound {
     /// so the peer never waits for an answer that will not come.
     Cleanup(Vec<u8>),
     /// Contents of a stream the peer requested, paced by its credit.
-    Stream(u64, u32, Bytes),
+    Stream { epoch: u64, stream: u32, data: Bytes, independent: bool },
 }
 /// Epoch passed to the transport for [`Outbound::Cleanup`] frames.
 const CLEANUP: u64 = 0;
@@ -157,7 +158,7 @@ enum Value {
 }
 /// A remote clipboard request without any progress for this long is given
 /// up, so a synchronous paste in a local application never hangs forever.
-const REQUEST_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const REQUEST_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Waiter {
     value: Mutex<Option<Result<Value, String>>>,
@@ -190,7 +191,7 @@ enum Expect {
         maximum: usize,
         size: Option<u64>,
         buffer: Vec<u8>,
-        window: Window,
+        window: ReceiveWindow,
         last: bool,
     },
     Files,
@@ -407,27 +408,36 @@ impl Clipboard {
             }
         }
     }
-    /// Controller transport: `CLIPBOARD` frames on the session channel,
-    /// `TRANSFER`/`FLOW` on the bulk channel through its shared writer gate.
+    /// The controller negotiates both directions, before requesting a large
+    /// block from the host or sending its first chunk to the host.
     pub(crate) async fn run_sender(
         &self,
         session: Arc<RTCDataChannel>,
         bulk: Arc<RTCDataChannel>,
+        files: Arc<file_transfer::Transport>,
     ) {
         let owner = self.clone();
         self.sender(move |epoch, data| {
             let session = session.clone();
             let bulk = bulk.clone();
+            let files = files.clone();
             let owner = owner.clone();
             async move {
-                if is_bulk(&data) {
-                    crate::transport::outbox::send_while(&bulk, Bytes::from(data), || {
-                        owner.delivery_allowed(epoch)
-                    })
-                    .await
-                } else {
-                    crate::transport::outbox::send(&session, Bytes::from(data)).await
+                let frame = Bytes::from(data);
+                let current = || owner.delivery_allowed(epoch);
+                if let Some(sequence) = transfer::clipboard_sequence(&frame) {
+                    if sequence == 1 {
+                        files.prepare_paste(&owner).await;
+                    }
+                    return files.paste_peers().send_clipboard(sequence, &bulk, frame, current).await;
                 }
+                if is_bulk(&frame) {
+                    return crate::transport::outbox::send_while(&bulk, frame, current).await;
+                }
+                if wire::independent_read(&frame) {
+                    files.prepare_paste(&owner).await;
+                }
+                crate::transport::outbox::send_while(&session, frame, current).await
             }
         })
         .await;
@@ -556,6 +566,7 @@ struct SendStream {
     epoch: u64,
     stream: u32,
     data: Bytes,
+    independent: bool,
     offset: usize,
     _budget: SendBudget,
 }
@@ -619,7 +630,7 @@ impl Inner {
         let size = match &item {
             Outbound::Frames(_, frames) => frames.iter().map(Vec::len).sum(),
             Outbound::Cleanup(frame) => frame.len(),
-            Outbound::Stream(_, _, data) => data.len(),
+            Outbound::Stream { data, .. } => data.len(),
         };
         SEND_BYTES
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -651,27 +662,27 @@ impl Inner {
         Ok(offer)
     }
     /// Answer `request` with `data`: inline, or as a stream.
-    fn respond_data(&self, epoch: u64, request: u32, stream: u32, data: Vec<u8>) -> Result<()> {
+    fn respond_data(
+        &self,
+        epoch: u64,
+        request: u32,
+        stream: u32,
+        data: Vec<u8>,
+        independent: bool,
+    ) -> Result<()> {
         let size = data.len() as u64;
         if data.len() <= wire::INLINE {
-            return self.emit(
-                epoch,
-                wire::response(request, Body::Data(wire::Data { size, inline: data })),
-            );
+            return self.emit(epoch, wire::response(request, Body::Data(wire::Data { size, inline: data })));
         }
         ensure!(stream != 0, "{}", t().features.clipboard_no_stream);
         lock(&self.credit).insert(stream, Credit::new(transfer::INITIAL_WINDOW));
-        self.emit(
+        self.emit(epoch, wire::response(request, Body::Data(wire::Data { size, inline: Vec::new() })))?;
+        self.enqueue(Outbound::Stream {
             epoch,
-            wire::response(
-                request,
-                Body::Data(wire::Data {
-                    size,
-                    inline: Vec::new(),
-                }),
-            ),
-        )?;
-        self.enqueue(Outbound::Stream(epoch, stream, Bytes::from(data)))
+            stream,
+            data: Bytes::from(data),
+            independent: independent && self.kind == transfer::kind::CLIPBOARD,
+        })
     }
     fn respond(&self, epoch: u64, request: u32, body: Body) -> Result<()> {
         self.emit(epoch, wire::response(request, body))
@@ -701,12 +712,13 @@ impl Inner {
                 }
             }
             Outbound::Cleanup(frame) => send(CLEANUP, frame).await?,
-            Outbound::Stream(epoch, stream, data) => {
+            Outbound::Stream { epoch, stream, data, independent } => {
                 if self.valid(epoch) {
                     streams.push_back(SendStream {
                         epoch,
                         stream,
                         data,
+                        independent,
                         offset: 0,
                         _budget: budget,
                     });
@@ -749,7 +761,7 @@ impl Inner {
             while sent < BURST && self.can_send(&stream) {
                 let end = (stream.offset + transfer::CHUNK).min(stream.data.len());
                 let chunk = Chunk {
-                    sequence: 0,
+                    sequence: if stream.independent { (stream.offset / transfer::CHUNK + 1) as u64 } else { 0 },
                     stream: stream.stream,
                     kind: self.kind,
                     offset: stream.offset as u64,
@@ -934,17 +946,31 @@ impl Inner {
             unreachable!()
         };
         let accepted = (|| -> Result<Option<u64>> {
-            ensure!(!*last && chunk.entry == 0, "{}", t().features.clipboard_stream_ended);
-            window.receive(chunk.offset, chunk.data.len())?;
-            ensure!(
-                buffer.len() + chunk.data.len() <= *maximum
-                    && size.is_none_or(|size| (buffer.len() + chunk.data.len()) as u64 <= size),
-                "{}",
-                t().features.clipboard_data_too_long
-            );
-            buffer.extend_from_slice(&chunk.data);
-            *last = chunk.last;
-            Ok(window.deliver(chunk.data.len()))
+            if chunk.sequence != 0 {
+                ensure!(
+                    self.kind == transfer::kind::CLIPBOARD
+                        && *maximum <= FILE_BLOCK
+                        && chunk.offset < *maximum as u64
+                        && chunk.sequence == chunk.offset / transfer::CHUNK as u64 + 1,
+                    "{}",
+                    t().session.transfer_not_contiguous
+                );
+            }
+            let before = buffer.len();
+            window.receive(chunk, |chunk| {
+                ensure!(!*last && chunk.entry == 0, "{}", t().features.clipboard_stream_ended);
+                ensure!(chunk.offset == buffer.len() as u64, "{}", t().session.transfer_not_contiguous);
+                let end = buffer.len() + chunk.data.len();
+                ensure!(
+                    end <= *maximum && size.is_none_or(|size| end as u64 <= size),
+                    "{}",
+                    t().features.clipboard_data_too_long
+                );
+                buffer.extend_from_slice(&chunk.data);
+                *last = chunk.last;
+                Ok(())
+            })?;
+            Ok(window.deliver(buffer.len() - before))
         })();
         let step = match accepted {
             Err(error) => Step::Failed(id, *stream, error.to_string()),
@@ -1049,7 +1075,7 @@ impl Inner {
                 maximum,
                 size: None,
                 buffer: Vec::new(),
-                window: Window::new(),
+                window: ReceiveWindow::default(),
                 last: false,
             },
         )
@@ -1089,6 +1115,7 @@ impl Inner {
         epoch: u64,
         offer: u32,
         index: u32,
+        size: u64,
         offset: u64,
         length: usize,
     ) -> Result<Vec<u8>> {
@@ -1104,6 +1131,9 @@ impl Inner {
                 offset,
                 length: length as u32,
                 stream,
+                independent: self.kind == transfer::kind::CLIPBOARD
+                    && file_transfer::multipath::large(size)
+                    && length > wire::INLINE,
             }),
         )?;
         match self.wait(epoch, id, w)? {

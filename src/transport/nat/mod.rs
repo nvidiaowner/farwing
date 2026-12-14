@@ -14,9 +14,14 @@ pub(crate) mod route;
 pub(crate) mod settings;
 mod stun;
 
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use webrtc::ice::agent::NatMapping;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::peer_connection::RTCPeerConnection;
 
 pub(crate) use settings::Settings;
 
@@ -24,8 +29,17 @@ pub(crate) use settings::Settings;
 pub(crate) const ATTRIBUTE: &str = "x-farwing-nat";
 /// The longest a new session waits for a discovery result.
 pub(crate) const LOCAL_INFO_BUDGET: Duration = Duration::from_millis(300);
-/// Predicted remote ports per remote srflx candidate (k = 1..=8).
+/// Limit both a trickled candidate and a complete file SDP to eight extra checks.
 const PREDICTED_PORTS: u16 = 8;
+
+fn parse_delta(value: &str) -> i32 {
+    value
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|step| (-NatMapping::MAX_STEP..=NatMapping::MAX_STEP).contains(step))
+        .unwrap_or(0)
+}
 
 /// RFC 4787 / RFC 5780 behaviour class, used for both mapping and filtering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -72,16 +86,75 @@ pub(crate) struct NatInfo {
     /// Step between consecutive new mappings of a dependent mapping; 0 when
     /// unknown, inconsistent or not applicable.
     pub port_delta: i32,
+    punching_disabled: bool,
+}
+
+/// Only annotate addresses the ICE agent actually publishes. Discovery may
+/// have observed other public IPs that do not belong in this session's SDP.
+#[derive(Clone, Default)]
+pub(crate) struct LocalNat {
+    info: NatInfo,
+    steps: BTreeMap<Ipv4Addr, i32>,
+}
+
+impl LocalNat {
+    fn annotate(&self, candidate: &mut String) {
+        if self.steps.is_empty() {
+            return;
+        }
+        if let Some(ip) = candidates::srflx_ip(candidate) {
+            let step = self.steps.get(&ip).copied().unwrap_or(0);
+            if step != self.info.port_delta {
+                candidate.push_str(&format!(" fw-step {step}"));
+            }
+        }
+    }
+
+    pub(crate) fn advertise(&self, sdp: &mut String, enabled: bool) {
+        let mut info = self.info;
+        if !enabled {
+            info.port_delta = 0;
+            info.punching_disabled = true;
+        } else if !self.steps.is_empty() && sdp.contains("a=candidate:") {
+            let mut wire = String::with_capacity(sdp.len());
+            for line in sdp.split_inclusive('\n') {
+                let candidate = line.trim_end();
+                if candidate.starts_with("a=candidate:") {
+                    let mut annotated = candidate.to_owned();
+                    self.annotate(&mut annotated);
+                    wire.push_str(&annotated);
+                    wire.push_str(&line[candidate.len()..]);
+                } else {
+                    wire.push_str(line);
+                }
+            }
+            *sdp = wire;
+        }
+        insert_attribute(sdp, &format!("a={ATTRIBUTE}:{}", info.encode()));
+    }
+
+    /// No attribute means a legacy file peer. Only the direct lane can opt in.
+    pub(crate) fn file_predictions(&self, sdp: &str) -> Option<Vec<RTCIceCandidateInit>> {
+        let remote = NatInfo::decode(attribute_value(sdp)?);
+        if remote.punching_disabled {
+            return None;
+        }
+        if remote.mapping == Behavior::EndpointIndependent || self.info.admits_new_peer_ports() {
+            return Some(Vec::new());
+        }
+        Some(candidates::sdp_predictions(sdp, remote, true))
+    }
 }
 
 impl NatInfo {
     /// The attribute value: `mapping=<..>;filtering=<..>;delta=<i32>`.
     pub(crate) fn encode(&self) -> String {
         format!(
-            "mapping={};filtering={};delta={}",
+            "mapping={};filtering={};delta={}{}",
             self.mapping.token(),
             self.filtering.token(),
-            self.port_delta
+            self.port_delta,
+            if self.punching_disabled { ";punch=off" } else { "" }
         )
     }
 
@@ -94,25 +167,25 @@ impl NatInfo {
             match key.trim() {
                 "mapping" => info.mapping = Behavior::parse(value),
                 "filtering" => info.filtering = Behavior::parse(value),
-                "delta" => info.port_delta = value.trim().parse().unwrap_or(0),
+                "delta" => info.port_delta = parse_delta(value),
+                key if key.eq_ignore_ascii_case("punch") && value.trim().eq_ignore_ascii_case("off") => {
+                    info.punching_disabled = true;
+                }
                 _ => {}
             }
         }
-        if !info.mapping.dependent() {
+        if info.punching_disabled || !info.mapping.dependent() {
             info.port_delta = 0;
         }
         info
     }
 
     /// The mapping as the ICE agent's probe punching plans with it.
-    fn punch_mapping(&self) -> webrtc::ice::agent::NatMapping {
-        use webrtc::ice::agent::NatMapping;
+    fn punch_mapping(&self) -> NatMapping {
         match self.mapping {
             Behavior::Unknown => NatMapping::Unknown,
             Behavior::EndpointIndependent => NatMapping::Cone,
-            _ if self.port_delta != 0 => {
-                NatMapping::Linear(self.port_delta.clamp(-64, 64) as i16)
-            }
+            _ if self.port_delta != 0 => NatMapping::Linear(self.port_delta as i16),
             _ => NatMapping::Random,
         }
     }
@@ -121,32 +194,28 @@ impl NatInfo {
     /// learns the peer's port as a peer-reflexive candidate.
     fn admits_new_peer_ports(&self) -> bool {
         self.mapping == Behavior::EndpointIndependent
-            && matches!(
-                self.filtering,
-                Behavior::EndpointIndependent | Behavior::AddressDependent
-            )
+            && matches!(self.filtering, Behavior::EndpointIndependent | Behavior::AddressDependent)
     }
 }
 
 fn attribute_value(sdp: &str) -> Option<&str> {
     let prefix = format!("a={ATTRIBUTE}:");
     sdp.lines()
+        .take_while(|line| !line.starts_with("m="))
         .find_map(|line| line.trim_end().strip_prefix(prefix.as_str()))
 }
 
-/// Whether the attribute's sender takes probe punching (`punch=off` when it
-/// turned aggressive punching off).
-fn takes_probes(value: &str) -> bool {
-    !value
-        .split(';')
-        .any(|field| field.trim().eq_ignore_ascii_case("punch=off"))
-}
-
-/// Whether predicting the remote's ports can help: the remote's mapping is
-/// dependent with a consistent step, and this side would not already admit
-/// its new ports. Never true for EIM/EIM.
-pub(crate) fn should_predict(local: &NatInfo, remote: &NatInfo) -> bool {
-    remote.mapping.dependent() && remote.port_delta != 0 && !local.admits_new_peer_ports()
+/// Predictions are optional. The original remote description is installed
+/// first; ICE checks these on its own UDP sockets with the same credentials.
+pub(crate) async fn add_predictions(connection: &RTCPeerConnection, predicted: Vec<RTCIceCandidateInit>) {
+    if !predicted.is_empty() {
+        tracing::debug!(count = predicted.len(), "adding predicted remote srflx candidates");
+    }
+    for candidate in predicted {
+        if let Err(error) = connection.add_ice_candidate(candidate).await {
+            tracing::debug!(%error, "discarded predicted remote ICE candidate");
+        }
+    }
 }
 
 /// Insert a session-level attribute line before the first media section,
@@ -178,33 +247,32 @@ pub(crate) type Emit = Arc<dyn Fn(RTCIceCandidateInit) + Send + Sync>;
 /// NAT traversal state of one peer connection, shared by both roles.
 pub(crate) struct Traversal {
     settings: Settings,
-    local: Mutex<Option<NatInfo>>,
+    local: Mutex<LocalNat>,
     remote: Mutex<Option<NatInfo>>,
-    /// The peer takes probe punching (its attribute has no `punch=off`).
-    remote_probes: std::sync::atomic::AtomicBool,
     mappings: portmap::Session,
-    summarized: std::sync::atomic::AtomicBool,
+    predicted: AtomicBool,
+    summarized: AtomicBool,
 }
 
 impl Traversal {
     /// Snapshot settings and this network's NAT behaviour; waits at most
     /// [`LOCAL_INFO_BUDGET`] for a discovery that is still running.
     pub(crate) async fn new() -> Arc<Self> {
-        let settings = settings::load();
-        let local = discovery::current(LOCAL_INFO_BUDGET).await;
-        tracing::debug!(?settings, ?local, "NAT traversal state for new peer");
+        let settings = settings::current();
+        let local = discovery::current(LOCAL_INFO_BUDGET).await.unwrap_or_default();
+        tracing::debug!(?settings, local = %local.info.encode(), "NAT traversal state for new peer");
         Arc::new(Self {
             settings,
             local: Mutex::new(local),
             remote: Mutex::new(None),
-            remote_probes: std::sync::atomic::AtomicBool::new(true),
             mappings: portmap::Session::new(settings.port_mapping),
-            summarized: std::sync::atomic::AtomicBool::new(false),
+            predicted: AtomicBool::new(false),
+            summarized: AtomicBool::new(false),
         })
     }
 
-    fn local(&self) -> Option<NatInfo> {
-        *self.local.lock().unwrap_or_else(|e| e.into_inner())
+    fn local(&self) -> NatInfo {
+        self.local.lock().unwrap_or_else(|e| e.into_inner()).info
     }
 
     fn remote(&self) -> Option<NatInfo> {
@@ -215,92 +283,68 @@ impl Traversal {
     /// (e.g. after a network change before an ICE restart) replaces the
     /// snapshot. With aggressive punching off, `delta=0;punch=off` asks the
     /// peer neither to predict this side's ports nor to probe them.
-    pub(crate) fn attribute(&self) -> String {
-        let mut info = {
-            let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(fresh) = discovery::cached() {
-                *local = Some(fresh);
-            }
-            local.unwrap_or_default()
-        };
-        if !self.settings.aggressive_punching {
-            info.port_delta = 0;
-            return format!("a={ATTRIBUTE}:{};punch=off", info.encode());
+    pub(crate) fn advertise(&self, sdp: &mut String) {
+        let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(fresh) = discovery::cached() {
+            *local = fresh;
         }
-        format!("a={ATTRIBUTE}:{}", info.encode())
+        local.advertise(sdp, self.settings.aggressive_punching);
     }
 
-    /// Record the peer's attribute from its offer or answer.
+    /// Replace the previous generation's hints, even when the new SDP has none.
     pub(crate) fn remote_description(&self, sdp: &str) {
-        let Some(value) = attribute_value(sdp) else {
-            return;
-        };
-        let info = NatInfo::decode(value);
-        let probes = takes_probes(value);
-        let local = self.local().unwrap_or_default();
-        tracing::info!(
-            local = %local.encode(),
-            remote = %info.encode(),
-            predict = self.settings.aggressive_punching && should_predict(&local, &info),
-            peer_takes_probes = probes,
-            "peer NAT behaviour"
-        );
-        *self.remote.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
-        self.remote_probes
-            .store(probes, std::sync::atomic::Ordering::Release);
+        self.predicted.store(false, Ordering::Relaxed);
+        let remote = attribute_value(sdp).map(NatInfo::decode);
+        *self.remote.lock().unwrap_or_else(|e| e.into_inner()) = remote;
+        if let Some(info) = remote {
+            tracing::info!(local = %self.local().encode(), remote = %info.encode(), "peer NAT behaviour");
+        }
     }
 
     /// Both sides' mappings for the ICE agent's probe punching, and whether
     /// the peer takes probes. The agent only probes with aggressive
     /// punching on (`rtc::core`).
-    pub(crate) fn punch_plan(
-        &self,
-    ) -> (
-        webrtc::ice::agent::NatMapping,
-        webrtc::ice::agent::NatMapping,
-        bool,
-    ) {
+    pub(crate) fn punch_plan(&self) -> (NatMapping, NatMapping, bool) {
+        let remote = self.remote();
         (
-            self.local().unwrap_or_default().punch_mapping(),
-            self.remote().unwrap_or_default().punch_mapping(),
-            self.remote_probes.load(std::sync::atomic::Ordering::Acquire),
+            self.local().punch_mapping(),
+            remote.unwrap_or_default().punch_mapping(),
+            self.settings.aggressive_punching && remote.is_some_and(|info| !info.punching_disabled),
         )
     }
 
-    /// Predicted candidates to add after a real remote candidate. Empty
-    /// unless aggressive punching is on and both sides' info says it helps.
-    pub(crate) fn predictions(&self, candidate: &RTCIceCandidateInit) -> Vec<RTCIceCandidateInit> {
-        if !self.settings.aggressive_punching {
+    fn predict(&self, build: impl FnOnce(NatInfo) -> Vec<RTCIceCandidateInit>) -> Vec<RTCIceCandidateInit> {
+        let Some(remote) = self.remote() else { return Vec::new() };
+        if !self.settings.aggressive_punching
+            || remote.punching_disabled
+            || !remote.mapping.dependent()
+            || self.local().admits_new_peer_ports()
+        {
             return Vec::new();
         }
-        let Some(remote) = self.remote() else {
-            return Vec::new();
-        };
-        if !should_predict(&self.local().unwrap_or_default(), &remote) {
-            return Vec::new();
+        let checks = build(remote);
+        if !checks.is_empty() {
+            self.predicted.store(true, Ordering::Relaxed);
         }
-        candidates::predicted(candidate, remote.port_delta, PREDICTED_PORTS)
+        checks
     }
 
-    /// Predictions for the `a=candidate` lines embedded in a remote SDP.
+    pub(crate) fn predictions(&self, candidate: &RTCIceCandidateInit) -> Vec<RTCIceCandidateInit> {
+        self.predict(|remote| candidates::predicted(candidate, remote.port_delta, PREDICTED_PORTS))
+    }
+
     pub(crate) fn sdp_predictions(&self, sdp: &str) -> Vec<RTCIceCandidateInit> {
-        sdp.lines()
-            .filter_map(|line| line.trim_end().strip_prefix("a="))
-            .filter(|line| line.starts_with("candidate:"))
-            .flat_map(|line| {
-                self.predictions(&RTCIceCandidateInit {
-                    candidate: line.to_owned(),
-                    ..Default::default()
-                })
-            })
-            .collect()
+        self.predict(|remote| candidates::sdp_predictions(sdp, remote, false))
     }
 
     /// Observe a local candidate the role is about to publish: a host UDP
     /// candidate on the default route gets a gateway mapping, published as
     /// an extra srflx candidate through `emit`.
-    pub(crate) fn local_candidate(&self, candidate: &RTCIceCandidateInit, emit: &Emit) {
+    pub(crate) fn local_candidate(&self, candidate: &mut RTCIceCandidateInit, emit: &Emit) {
         self.mappings.observe(candidate, emit);
+        if self.settings.aggressive_punching {
+            self.local.lock().unwrap_or_else(|e| e.into_inner()).annotate(&mut candidate.candidate);
+        }
     }
 
     /// Log once how this connection went: both sides' NAT behaviour,
@@ -308,10 +352,10 @@ impl Traversal {
     /// connection ended on (`route`: `LAN`, `P2P`, `relay`…; empty when
     /// unknown). Diagnostic bundles carry it with the logs.
     pub(crate) fn summarize(&self, route: &str, pair: &str) {
-        if self.summarized.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        if self.summarized.swap(true, Ordering::AcqRel) {
             return;
         }
-        let local = self.local().unwrap_or_default();
+        let local = self.local();
         let remote = self.remote();
         tracing::info!(
             route = if route.is_empty() { "-" } else { route },
@@ -319,10 +363,8 @@ impl Traversal {
             local_nat = %local.encode(),
             remote_nat = %remote.map_or_else(|| "-".to_owned(), |r| r.encode()),
             aggressive_punching = self.settings.aggressive_punching,
-            predicted = self.settings.aggressive_punching
-                && remote.is_some_and(|r| should_predict(&local, &r)),
-            probing = self.settings.aggressive_punching
-                && self.remote_probes.load(std::sync::atomic::Ordering::Acquire),
+            predicted = self.predicted.load(Ordering::Relaxed),
+            probing = self.settings.aggressive_punching && remote.is_some_and(|r| !r.punching_disabled),
             gateway_mapping = %self.mappings.outcome(),
             "connection path summary"
         );
@@ -362,6 +404,7 @@ mod tests {
             mapping,
             filtering,
             port_delta,
+            punching_disabled: false,
         }
     }
 
@@ -402,16 +445,16 @@ mod tests {
 
     #[test]
     fn punch_opt_out_and_mappings() {
-        use webrtc::ice::agent::NatMapping;
         let sdp = "v=0\r\na=x-farwing-nat:mapping=apdm;filtering=apdm;delta=0;punch=off\r\n";
         let value = attribute_value(sdp).unwrap();
-        assert!(!takes_probes(value));
-        // The opt-out does not disturb the behaviour fields.
-        assert_eq!(
-            NatInfo::decode(value),
-            info(AddressAndPortDependent, AddressAndPortDependent, 0)
-        );
-        assert!(takes_probes("mapping=eim;filtering=eim;delta=0"));
+        let disabled = NatInfo::decode(value);
+        assert!(disabled.punching_disabled);
+        assert_eq!(disabled.mapping, AddressAndPortDependent);
+        assert_eq!(disabled.filtering, AddressAndPortDependent);
+        assert_eq!(disabled.encode(), value);
+        assert_eq!(NatInfo::decode("mapping=adm;delta=-2147483648").port_delta, 0);
+        assert_eq!(NatInfo::decode("mapping=adm;delta=65").port_delta, 0);
+        assert_eq!(NatInfo::decode("mapping=adm;delta=2;PUNCH=OFF").port_delta, 0);
         assert_eq!(NatInfo::default().punch_mapping(), NatMapping::Unknown);
         assert_eq!(
             info(EndpointIndependent, AddressAndPortDependent, 0).punch_mapping(),
@@ -428,7 +471,73 @@ mod tests {
     }
 
     #[test]
+    fn file_ice_only_predicts_advertised_egresses_with_consent() {
+        let local = LocalNat::default();
+        let peer = LocalNat {
+            info: info(AddressAndPortDependent, AddressAndPortDependent, 0),
+            steps: [
+                (Ipv4Addr::new(203, 0, 113, 7), 2),
+                (Ipv4Addr::new(203, 0, 113, 8), -3),
+                (Ipv4Addr::new(203, 0, 113, 9), 1),
+            ]
+            .into(),
+        };
+        let mut wire = concat!(
+            "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n",
+            "a=candidate:1 1 udp 65536 203.0.113.7 40000 typ srflx\r\n",
+            "a=candidate:1 1 udp 65536 203.0.113.7 40002 typ srflx\r\n",
+            "a=candidate:2 1 udp 65536 203.0.113.8 50000 typ srflx\r\n",
+            "a=candidate:2 1 udp 65536 203.0.113.8 50000 typ srflx\r\n",
+            "a=candidate:3 1 udp 65536 203.0.113.10 60000 typ srflx\r\n",
+        )
+        .to_owned();
+        assert!(local.file_predictions(&wire).is_none());
+        peer.advertise(&mut wire, true);
+        assert!(!wire.contains("203.0.113.9"));
+        let checks = local.file_predictions(&wire).unwrap();
+        let addresses: Vec<_> = checks.iter().map(|c| candidates::udp_v4(c, "srflx").unwrap()).collect();
+        assert_eq!(addresses.len(), 8);
+        assert_eq!(addresses[0].to_string(), "203.0.113.7:40004");
+        assert_eq!(addresses[1].to_string(), "203.0.113.8:49997");
+        assert_eq!(addresses[7].to_string(), "203.0.113.8:49988");
+        assert!(local.file_predictions(&wire.replace("delta=0", "delta=0;punch=off")).is_none());
+        assert!(local.file_predictions(&wire.replace("mapping=apdm", "mapping=eim")).unwrap().is_empty());
+        assert!(local.file_predictions(&wire.replace("fw-step ", "fw-step 999")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unordered_stun_samples_require_one_socket_and_one_egress() {
+        let local = LocalNat::default();
+        let mut wire = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n".to_owned();
+        local.advertise(&mut wire, true);
+        for port in [42004, 42000, 42002] {
+            wire.push_str(&format!(
+                "a=candidate:1 1 udp 65536 203.0.113.7 {port} typ srflx raddr 10.1.1.2 rport 32768\r\n"
+            ));
+        }
+        let checks = local.file_predictions(&wire).unwrap();
+        assert_eq!(checks.len(), 8);
+        // The server may advertise more regular STUN endpoints than RFC 5780 ones.
+        assert_eq!(local.file_predictions(&wire.replace("mapping=unknown", "mapping=apdm")).unwrap(), checks);
+        assert_eq!(candidates::udp_v4(&checks[0], "srflx").unwrap().port(), 42006);
+        assert_eq!(candidates::udp_v4(&checks[1], "srflx").unwrap().port(), 41998);
+        for broken in [
+            wire.replacen("32768", "32769", 1),
+            wire.replacen("203.0.113.7", "203.0.113.8", 1),
+            wire.replace("42004", "42005"),
+            wire.replace("raddr 10.1.1.2 rport 32768", "raddr 0.0.0.0 rport 0"),
+        ] {
+            assert!(local.file_predictions(&broken).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn prediction_rule() {
+        let should_predict = |local: &NatInfo, remote: &NatInfo| {
+            let nat = LocalNat { info: *local, ..Default::default() };
+            let sdp = format!("a={ATTRIBUTE}:{}\r\na=candidate:1 1 udp 65536 203.0.113.7 41000 typ srflx\r\n", remote.encode());
+            nat.file_predictions(&sdp).is_some_and(|checks| !checks.is_empty())
+        };
         let open = info(EndpointIndependent, EndpointIndependent, 0);
         let cone_restricted = info(EndpointIndependent, AddressAndPortDependent, 0);
         let symmetric = info(AddressAndPortDependent, AddressAndPortDependent, 1);

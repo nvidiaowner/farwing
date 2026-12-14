@@ -73,8 +73,9 @@ impl DataChannels {
             .clone();
         let clipboard = clipboard_of(&stream_control);
         let clipboard_channel = text_channel.clone();
+        let files = stream_control.file_transfer().clone();
         workers.spawn(async move {
-            clipboard.run_sender(clipboard_channel, bulk_channel).await;
+            clipboard.run_sender(clipboard_channel, bulk_channel, files).await;
         });
         workers.spawn(send_remote_input(
             control_channel.clone(),
@@ -178,30 +179,17 @@ impl DataChannels {
         }));
 
         let channel_label = channel.label().to_owned();
-        let message_stream_control = stream_control;
         let drag_channel = Arc::downgrade(channel);
         channel.on_message(Box::new(move |message| {
-            let drag_channel = drag_channel.clone();
-            let mapping = Arc::clone(&port_mapping);
-            let label = channel_label.clone();
-            let stream_control = message_stream_control.clone();
-            Box::pin(async move {
-                route_message(
-                    &label,
-                    &message.data,
-                    &stream_control,
-                    &mapping,
-                    drag_channel.upgrade(),
-                )
-                .await;
-            })
+            route_message(&channel_label, &message.data, &stream_control, &port_mapping, drag_channel.upgrade());
+            Box::pin(async {})
         }));
     }
 }
 
 /// Route one received frame by its type. Channels only select delivery
 /// quality; the frame header decides the owner.
-async fn route_message(
+fn route_message(
     label: &str,
     data: &Bytes,
     stream_control: &StreamControlHandle,
@@ -215,11 +203,11 @@ async fn route_message(
             return;
         }
     };
-    let result = match header.frame_type() {
+    let result = match crate::transport::transfer::owner(label, &header, data) {
         Some(FrameType::Drag) => match channel {
             Some(channel) => stream_control
                 .drag_drop()
-                .receive(&channel, data, false)
+                .receive(&channel, data, header.frame_type() != Some(FrameType::Drag))
                 .map_err(|error| ("native drag", error)),
             None => Ok(()),
         },
@@ -227,39 +215,10 @@ async fn route_message(
             .receive(data)
             .map(drop)
             .map_err(|error| ("port mapping", error)),
-        Some(FrameType::Flow) if label == label::TUNNEL => mapping
+        Some(FrameType::File) => stream_control
+            .file_transfer()
             .receive(data)
-            .map(drop)
-            .map_err(|error| ("port mapping", error)),
-        // Bulk streams belong to the feature named by their kind.
-        Some(FrameType::File | FrameType::Transfer | FrameType::Flow) => {
-            use crate::transport::transfer::kind;
-            match crate::transport::transfer::kind_of(data) {
-                Some(kind::FILE) | None => stream_control
-                    .file_transfer()
-                    .receive(data)
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| ("file transfer", error)),
-                Some(kind::CLIPBOARD) => receive_clipboard(stream_control, data),
-                Some(kind::DRAG) => match channel {
-                    Some(channel) => stream_control
-                        .drag_drop()
-                        .receive(&channel, data, true)
-                        .map_err(|error| ("native drag", error)),
-                    None => Ok(()),
-                },
-                Some(kind::DIAGNOSTICS) => stream_control
-                    .diagnostics()
-                    .receive(data)
-                    .map(drop)
-                    .map_err(|error| ("diagnostics", error)),
-                Some(other) => {
-                    tracing::debug!(kind = other, "ignored bulk stream without a controller owner");
-                    Ok(())
-                }
-            }
-        }
+            .map_err(|error| ("file transfer", error)),
         Some(FrameType::Diagnostics) => stream_control
             .diagnostics()
             .receive(data)

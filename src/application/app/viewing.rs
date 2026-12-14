@@ -1,4 +1,27 @@
 //! Local connection identity before and after an assistance target is resolved.
+use crate::media::ConnectionMediaOptions;
+
+pub(super) enum Target {
+    Device(String),
+    Assistance(crate::account::assist::AssistRequest),
+    Direct(crate::session::controller::DirectRequest),
+}
+
+impl Target {
+    pub fn key(&self, camera: bool) -> Key {
+        match self {
+            Self::Device(id) if camera => Key::Camera(id.clone()),
+            Self::Device(id) => Key::Device(id.clone()),
+            Self::Assistance(request) => request
+                .expected_publisher_id
+                .clone()
+                .map(Key::Device)
+                .unwrap_or_else(|| Key::Assistance(request.target.clone())),
+            Self::Direct(request) => Key::Direct(request.label()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Key {
     Device(String),
@@ -30,25 +53,33 @@ impl Registry {
     pub fn has_viewers(&self) -> bool {
         !self.active.is_empty() || !self.opening.is_empty()
     }
-    pub fn begin(&mut self, key: Key, generation: u64) -> bool {
-        if self.opening.contains_key(&key)
-            || self.active.iter().any(|s| {
-                s.key == key
-                    || (!s.key.is_camera()
-                        && key
-                            .device()
-                            .is_some_and(|id| s.device_id.as_deref() == Some(id)))
-            })
-        {
+    /// A camera window must never absorb a desktop or assistance request.
+    pub fn reuse(&self, key: &Key, device: Option<&str>, options: ConnectionMediaOptions) -> bool {
+        let Some(session) = self.active.iter().find(|s| {
+            &s.key == key
+                || (!key.is_camera()
+                    && !s.key.is_camera()
+                    && device.is_some_and(|id| s.device_id.as_deref() == Some(id)))
+        }) else {
+            return false;
+        };
+        if !session.closing {
+            session
+                .handle
+                .request_control_mode(!options.view_only && !options.audio_only && !options.camera_only);
+            if !matches!(key, Key::Direct(_)) {
+                session.handle.request_audio_only(options.audio_only);
+            }
+            session.handle.focus();
+        }
+        true
+    }
+
+    pub fn begin(&mut self, key: Key, generation: u64, options: ConnectionMediaOptions) -> bool {
+        if self.reuse(&key, key.device(), options) || self.opening.contains_key(&key) {
             return false;
         }
-        self.opening.insert(
-            key,
-            Pending {
-                generation,
-                cancelled: false,
-            },
-        );
+        self.opening.insert(key, Pending { generation, cancelled: false });
         true
     }
     pub fn completed_open(&mut self, key: &Key, generation: u64) -> bool {
@@ -78,7 +109,7 @@ impl Registry {
     }
     pub fn stop_device(&mut self, id: &str) {
         for (key, pending) in &mut self.opening {
-            if key.device() == Some(id) || key.camera_device() == Some(id) {
+            if key.device() == Some(id) {
                 pending.cancelled = true;
             }
         }
@@ -122,34 +153,13 @@ impl Registry {
     }
 }
 impl Key {
-    pub fn new(
-        device: Option<&str>,
-        assist: Option<&crate::account::assist::AssistRequest>,
-    ) -> Option<Self> {
-        device
-            .map(|id| Self::Device(id.to_owned()))
-            .or_else(|| assist.map(|a| Self::Assistance(a.target.clone())))
-    }
     pub fn device(&self) -> Option<&str> {
         match self {
-            Self::Device(id) => Some(id),
-            Self::Assistance(_) | Self::Direct(_) | Self::Camera(_) => None,
-        }
-    }
-    /// The same device's cameras-only window.
-    pub fn camera(self) -> Self {
-        match self {
-            Self::Device(id) => Self::Camera(id),
-            other => other,
+            Self::Device(id) | Self::Camera(id) => Some(id),
+            Self::Assistance(_) | Self::Direct(_) => None,
         }
     }
     pub fn is_camera(&self) -> bool {
         matches!(self, Self::Camera(_))
-    }
-    fn camera_device(&self) -> Option<&str> {
-        match self {
-            Self::Camera(id) => Some(id),
-            _ => None,
-        }
     }
 }

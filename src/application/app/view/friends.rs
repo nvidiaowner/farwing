@@ -77,12 +77,6 @@ fn person_card(
     ui.add_space(6.0);
 }
 
-/// What was asked for one of a friend's devices.
-pub(super) enum DeviceAction {
-    Connect { view_only: bool },
-    Details,
-}
-
 /// The capabilities a friend starts with on a device set apart.
 fn friend_default() -> Vec<String> {
     farwing_protocol::caps::normalize(farwing_protocol::caps::DEFAULT_FRIEND)
@@ -354,7 +348,7 @@ impl DeviceCenterApp {
                         ui.add_space(4.0);
                         for device in &theirs {
                             let on_lan = nearby.contains(&device.device_id);
-                            if let Some(action) = self.shared_row(ui, device, on_lan, true) {
+                            if let Some(action) = self.account_row(ui, device, on_lan, true) {
                                 picked = Some((device.device_id.clone(), action));
                             }
                         }
@@ -397,13 +391,8 @@ impl DeviceCenterApp {
         if shown == 0 {
             detail(ui, text.no_matching_friends);
         }
-        match picked {
-            Some((id, DeviceAction::Connect { view_only })) => {
-                self.selected_device_id = Some(id);
-                self.start_viewer_mode(view_only, false);
-            }
-            Some((id, DeviceAction::Details)) => self.open_details(id),
-            None => {}
+        if let Some((id, action)) = picked {
+            self.device_action(id, action);
         }
     }
 

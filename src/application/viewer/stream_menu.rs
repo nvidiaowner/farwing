@@ -999,13 +999,9 @@ pub(super) fn show_stream_control_window(
                                 } else {
                                     volume_response.on_disabled_hover_text(missing(farwing_protocol::caps::AUDIO))
                                 };
-                                if choose_output {
-                                    state.page = Page::Audio;
-                                    let _ = audio.refresh_output_devices();
-                                }
-                                if audio_status.error.is_some()
-                                    && menu_row(ui, t().viewer.audio_output_problem, "", None, true, true).clicked()
-                                {
+                                let show_error = audio_status.error.is_some()
+                                    && menu_row(ui, t().viewer.audio_output_problem, "", None, true, true).clicked();
+                                if choose_output || show_error {
                                     state.page = Page::Audio;
                                     let _ = audio.refresh_output_devices();
                                 }
@@ -1047,7 +1043,7 @@ pub(super) fn show_stream_control_window(
                         }
                     }
                     Page::Audio => {
-                        crate::ui::controls::remote_audio_quality(ui,handle);
+                        crate::ui::controls::remote_audio_quality(ui, handle);
                         section_separator(ui);
                         let audio = handle.audio();
                         let selected = audio.selected_output();

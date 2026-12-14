@@ -165,7 +165,7 @@ pub(super) fn show(
                         1,
                         Some(s.actual_fps),
                         None,
-                        super::hud::frame_rate_color(s),
+                        health_color(s.health.level(Metric::PresentationStall)),
                         now,
                     );
                     ui.label(egui::RichText::new(super::hud::baidu_rtt_line(s)).color(theme::muted_color()));

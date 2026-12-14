@@ -1,64 +1,39 @@
 //! Shared visual language for every native UI surface.
 //! Layout is page-specific; palette, typography and control density live here.
 use egui::{Color32, FontId, Stroke};
+use std::sync::{LazyLock, atomic::{AtomicBool, Ordering}};
 
-pub fn bg_color() -> Color32 {
-    if light_mode() { Color32::from_rgb(245, 247, 250) } else { Color32::from_rgb(22, 26, 33) }
+macro_rules! palette {
+    ($($name:ident: $light:expr, $dark:expr;)*) => {
+        $(pub fn $name() -> Color32 {
+            let [r, g, b] = if light_mode() { $light } else { $dark };
+            Color32::from_rgb(r, g, b)
+        })*
+    };
 }
-pub fn sidebar_color() -> Color32 {
-    if light_mode() { Color32::from_rgb(233, 237, 243) } else { Color32::from_rgb(16, 20, 26) }
+
+palette! {
+    bg_color: [245, 247, 250], [22, 26, 33];
+    sidebar_color: [233, 237, 243], [16, 20, 26];
+    surface_color: [255, 255, 255], [31, 37, 47];
+    line_color: [196, 205, 218], [45, 53, 66];
+    text_color: [26, 35, 49], [231, 235, 242];
+    muted_color: [78, 91, 111], [156, 167, 184];
+    accent_color: [35, 96, 183], [75, 136, 235];
+    green_color: [20, 111, 75], [102, 207, 156];
+    amber_color: [140, 86, 10], [238, 190, 111];
+    red_color: [172, 52, 65], [241, 125, 132];
+    hover_color: [222, 231, 245], [44, 54, 69];
+    window_border_color: [140, 155, 177], [78, 101, 139];
+    border_focus_color: [82, 121, 180], [81, 107, 142];
+    selected_color: [212, 226, 248], [33, 51, 77];
+    selection_color: [191, 216, 250], [40, 70, 112];
+    active_color: [196, 218, 246], [36, 60, 92];
+    disabled_color: [130, 136, 145], [90, 90, 90];
 }
-pub fn surface_color() -> Color32 {
-    if light_mode() { Color32::from_rgb(255, 255, 255) } else { Color32::from_rgb(31, 37, 47) }
-}
-pub fn line_color() -> Color32 {
-    if light_mode() { Color32::from_rgb(196, 205, 218) } else { Color32::from_rgb(45, 53, 66) }
-}
-pub fn text_color() -> Color32 {
-    if light_mode() { Color32::from_rgb(26, 35, 49) } else { Color32::from_rgb(231, 235, 242) }
-}
-pub fn muted_color() -> Color32 {
-    if light_mode() { Color32::from_rgb(78, 91, 111) } else { Color32::from_rgb(156, 167, 184) }
-}
-pub fn accent_color() -> Color32 {
-    if light_mode() { Color32::from_rgb(35, 96, 183) } else { Color32::from_rgb(75, 136, 235) }
-}
-pub fn green_color() -> Color32 {
-    if light_mode() { Color32::from_rgb(20, 111, 75) } else { Color32::from_rgb(102, 207, 156) }
-}
-pub fn amber_color() -> Color32 {
-    if light_mode() { Color32::from_rgb(140, 86, 10) } else { Color32::from_rgb(238, 190, 111) }
-}
-pub fn red_color() -> Color32 {
-    if light_mode() { Color32::from_rgb(172, 52, 65) } else { Color32::from_rgb(241, 125, 132) }
-}
+
 pub const DANGER_FILL: Color32 = Color32::from_rgb(161, 56, 67);
-pub const CONTROLLED_TITLE_BG: Color32 = Color32::from_rgb(85, 34, 43);
-pub const CONTROLLED_TITLE_LINE: Color32 = Color32::from_rgb(140, 59, 72);
-pub const CONTROLLED_TITLE_TEXT: Color32 = Color32::from_rgb(255, 235, 238);
-pub const CONTROLLED_TITLE_BRAND_MAX: f32 = 210.0;
-pub const CONTROLLED_TITLE_GAP: f32 = 12.0;
-pub fn hover_color() -> Color32 {
-    if light_mode() { Color32::from_rgb(222, 231, 245) } else { Color32::from_rgb(44, 54, 69) }
-}
-pub fn window_border_color() -> Color32 {
-    if light_mode() { Color32::from_rgb(140, 155, 177) } else { Color32::from_rgb(78, 101, 139) }
-}
-pub fn border_focus_color() -> Color32 {
-    if light_mode() { Color32::from_rgb(82, 121, 180) } else { Color32::from_rgb(81, 107, 142) }
-}
-pub fn selected_color() -> Color32 {
-    if light_mode() { Color32::from_rgb(212, 226, 248) } else { Color32::from_rgb(33, 51, 77) }
-}
-pub fn selection_color() -> Color32 {
-    if light_mode() { Color32::from_rgb(191, 216, 250) } else { Color32::from_rgb(40, 70, 112) }
-}
-pub fn active_color() -> Color32 {
-    if light_mode() { Color32::from_rgb(196, 218, 246) } else { Color32::from_rgb(36, 60, 92) }
-}
-pub fn disabled_color() -> Color32 {
-    if light_mode() { Color32::from_rgb(130, 136, 145) } else { Color32::from_gray(90) }
-}
+pub const CONTROLLED_BG: Color32 = Color32::from_rgb(30, 91, 180);
 pub fn viewer_scrim_color() -> Color32 {
     if light_mode() { Color32::from_rgb(244, 247, 251) } else { Color32::from_rgba_premultiplied(8, 10, 14, 232) }
 }
@@ -117,20 +92,18 @@ pub const INPUT_COMPACT_MARGIN: egui::Margin = egui::Margin::symmetric(8, 4);
 pub const MAPPING_WINDOW_SIZE: [f32; 2] = [920.0, 520.0];
 pub const FILES_WINDOW_SIZE: [f32; 2] = [1280.0, 820.0];
 pub const FILES_WINDOW_MIN: [f32; 2] = [940.0, 640.0];
-pub const FILES_MARGIN: i8 = 12;
-pub const FILES_TASK_HEIGHT: f32 = 210.0;
+pub const FILES_MARGIN: i8 = 16;
+pub const FILES_TASK_HEIGHT: f32 = 224.0;
 pub const FILES_ROW_HEIGHT: f32 = 30.0;
 pub const FILES_DIALOG_WIDTH: f32 = 480.0;
 pub const FILES_PANE_MIN: f32 = 420.0;
 pub const FILES_PANE_MIN_HEIGHT: f32 = 300.0;
-pub const FILES_SPLITTER: f32 = 8.0;
+pub const FILES_SPLITTER: f32 = 16.0;
 pub const FILES_QUEUE_ROW: f32 = 50.0;
-pub const FILES_DATE_WIDTH: f32 = 118.0;
+pub const FILES_DATE_WIDTH: f32 = 124.0;
 pub const FILES_SIZE_WIDTH: f32 = 78.0;
 pub const FILES_NAV_HEIGHT: f32 = 30.0;
-pub const FILES_NAV_GAP: f32 = 4.0;
-pub const FILES_PATH_INSET: f32 = 4.0;
-pub const FILES_BROWSER_HEADER: f32 = 144.0;
+pub const FILES_BROWSER_HEADER: f32 = 138.0;
 pub const MAPPING_WINDOW_MIN: [f32; 2] = [880.0, 480.0];
 pub const MAPPING_MARGIN: i8 = 20;
 pub const MAPPING_ROW_HEIGHT: f32 = 72.0;
@@ -207,16 +180,12 @@ pub fn typography(style: &mut egui::Style, height: f32) {
         .insert(egui::TextStyle::Heading, FontId::proportional(TITLE));
 }
 
-static LIGHT: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
-
-fn preference() -> &'static std::sync::atomic::AtomicBool {
-    LIGHT.get_or_init(|| std::sync::atomic::AtomicBool::new(
-        crate::product::local_data_dir().is_ok_and(|p| p.join("light-theme").is_file())
-    ))
-}
+static LIGHT: LazyLock<AtomicBool> = LazyLock::new(|| {
+    AtomicBool::new(crate::product::local_data_dir().is_ok_and(|p| p.join("light-theme").is_file()))
+});
 
 pub fn light_mode() -> bool {
-    preference().load(std::sync::atomic::Ordering::Relaxed)
+    LIGHT.load(Ordering::Relaxed)
 }
 
 pub fn set_light_mode(light: bool) -> anyhow::Result<()> {
@@ -225,7 +194,7 @@ pub fn set_light_mode(light: bool) -> anyhow::Result<()> {
     let file = dir.join("light-theme");
     if light { std::fs::write(file, b"")?; }
     else if file.exists() { std::fs::remove_file(file)?; }
-    preference().store(light, std::sync::atomic::Ordering::Relaxed);
+    LIGHT.store(light, Ordering::Relaxed);
     Ok(())
 }
 
@@ -237,7 +206,7 @@ pub fn configure(ctx: &egui::Context) {
     let theme = if light_mode() { egui::Theme::Light } else { egui::Theme::Dark };
     ctx.set_theme(theme);
     let mut style = (*ctx.style_of(theme)).clone();
-    style.visuals = if light_mode() { egui::Visuals::light() } else { egui::Visuals::dark() };
+    style.visuals = theme.default_visuals();
     style.visuals.panel_fill = bg_color();
     style.visuals.window_fill = bg_color();
     style.visuals.extreme_bg_color = sidebar_color();

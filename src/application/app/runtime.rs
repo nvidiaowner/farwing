@@ -1,7 +1,7 @@
 //! Device-center asynchronous worker and cancellation ownership.
 mod guest;
 use super::assist::AssistResult;
-use super::messages::{DeviceMutation, GuiCommand, GuiEvent, MutationOutcome};
+use super::messages::{DeviceMutation, DeviceTool, GuiCommand, GuiEvent, MutationOutcome};
 use super::login_form::LoginMethod;
 use super::{StartupStage, WORKER_TICK, assist, device_sync, power};
 use crate::account::client::AuthenticatedClient;
@@ -252,13 +252,13 @@ pub(super) async fn gui_worker_loop(
                     generation,
                     key,
                     alias,
-                    device_id,
-                    assist,
-                    direct,
+                    target,
                     options,
                     background,
                 } => {
-                    let result = if let Some(direct) = direct {
+                    use super::viewing::Target;
+                    let device_id = key.device().map(str::to_owned);
+                    let result = if let Target::Direct(direct) = target {
                         // No account needed: the host's direct endpoint authorises.
                         Ok(crate::session::controller::windows::start_direct(
                             alias.clone(),
@@ -266,6 +266,10 @@ pub(super) async fn gui_worker_loop(
                             options,
                         ))
                     } else if generation == catalog_generation && logout_task.is_none() {
+                        let assist = match target {
+                            Target::Assistance(request) => Some(request),
+                            _ => None,
+                        };
                         // Without an account, a host reached through the
                         // server admits this device as a guest (trusted
                         // device or visitor).
@@ -295,7 +299,8 @@ pub(super) async fn gui_worker_loop(
                     let _ =
                         events.send(GuiEvent::Viewer(generation, key, alias, device_id, result));
                 }
-                GuiCommand::Ports {
+                GuiCommand::OpenTool {
+                    tool,
                     generation,
                     device,
                     options,
@@ -304,29 +309,11 @@ pub(super) async fn gui_worker_loop(
                         && logout_task.is_none()
                         && let Some(client) = &client
                     {
-                        if let Err(error) = crate::features::port_mapping::ui::open(
-                            Arc::clone(client),
-                            device,
-                            options,
-                        ) {
-                            let _ = events.send(GuiEvent::Error(error.to_string()));
-                        }
-                    }
-                }
-                GuiCommand::Files {
-                    generation,
-                    device,
-                    options,
-                } => {
-                    if generation == catalog_generation
-                        && logout_task.is_none()
-                        && let Some(client) = &client
-                    {
-                        if let Err(error) = crate::features::file_transfer::ui::open(
-                            Arc::clone(client),
-                            device,
-                            options,
-                        ) {
+                        let open = match tool {
+                            DeviceTool::Files => crate::features::file_transfer::ui::open,
+                            DeviceTool::Ports => crate::features::port_mapping::ui::open,
+                        };
+                        if let Err(error) = open(Arc::clone(client), device, options) {
                             let _ = events.send(GuiEvent::Error(error.to_string()));
                         }
                     }

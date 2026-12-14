@@ -51,6 +51,7 @@ pub mod feature {
     pub const CURSOR_PARTICIPANTS: &str = "cursor.participants";
     pub const CLIPBOARD: &str = "clipboard";
     pub const CLIPBOARD_FILES: &str = "clipboard.files";
+    pub const CLIPBOARD_FILE_LANES: &str = "clipboard.file-lanes";
     pub const FILES: &str = "files";
     pub const FILES_DUAL_LANE: &str = "files.dual-lane";
     pub const FILES_INDEPENDENT_LANES: &str = "files.independent-lanes";

@@ -421,7 +421,7 @@ ItemDone { transfer, entry, error }                            // 上传：条�
 
 #### 原生客户端大文件双路传输
 
-双方声明 `files.independent-lanes` 时，若有未跳过的文件严格超过 10 MiB，主控并行建立两条文件专用 WebRTC 连接：一条只接受 UDP 直连候选（本机或 STUN 发现的地址），另一条只走 TURN。文件连接不复用桌面的 ICE、SCTP 或 bulk；桌面仍按原有策略选路。FILE 控制请求及两条连接的指纹交换留在已认证的会话中，沿用 `RelayOffer { sdp, direct? }` / `RelayAnswer { sdp, direct? }`。TURN 沿用会话已有的服务器和凭据。
+双方声明 `files.independent-lanes` 时，若有未跳过的文件严格超过 10 MiB，主控并行建立两条文件专用 WebRTC 连接：一条只接受 UDP 直连候选（本机、STUN 映射与 §11.1 的预测候选），另一条只走 TURN。文件连接不复用桌面的 ICE、SCTP 或 bulk；桌面仍按原有策略选路。FILE 控制请求及两条连接的指纹交换留在已认证的会话中，沿用 `RelayOffer { sdp, direct? }` / `RelayAnswer { sdp, direct? }`。TURN 沿用会话已有的服务器和凭据。
 
 `UploadStart`（字段 3）和 `DownloadStart`（字段 4）的 `file_paths` 指定当前任务的数据连接：0 为原 bulk，1 为 UDP 直连，2 为 TURN，3 为两路并发。两个独立连接都可用就同时发送；只有一路建立成功就用这一路，两路都不可用则报告文件连接失败。新版之间的独立传输不会把文件块或 FLOW 回退到桌面 bulk。
 
@@ -439,13 +439,16 @@ Abort { stream }                                 // 请求方放弃 stream，发
 // 请求 → 响应
 Fetch { offer, format, stream }       → Data { size, inline }      // 某个格式的内容
 ListFiles { offer }                   → Files { items: [FileItem{ path, attributes, mtime, size }] }
-ReadFile { offer, index, offset, length(≤1 MiB), stream } → Data { size, inline }
+ReadFile { offer, index, offset, length(≤1 MiB), stream, independent? } → Data { size, inline }
 Pull {}                               → Offer { offer, formats }   // 主控 → 被控：立即提供被控当前剪贴板
 ```
 
 - **格式：** `id` 为 Windows 剪贴板格式号，`name` 为注册格式的名称（接收方按名称在本机注册）；文件以 `FileGroupDescriptorW` + `FileContents` 表示。`FileItem.path` 为 `\` 分隔的相对路径（含顶层名称），`attributes` 为 Windows 文件属性（0x10 目录），`mtime` 为 FILETIME（100 ns，1601 起）。接收方校验名称安全（拒绝 `..`、设备名、非法字符）。
-- **内容：** `Data.size` ≤ 32 KiB 时内容在 `inline` 中；更大时 `inline` 为空，内容以 `TRANSFER{kind: CLIPBOARD, stream: 请求中的 stream, entry: 0}` 在 bulk 通道发送（最后一块置 `last`），按请求方的 `FLOW{channel: BULK, kind: CLIPBOARD}` 信用发送（初始 4 MiB）。单个格式最大 128 MiB。请求 30 s 无任何进展即放弃并发送 `Abort`。
+- **内容：** `Data.size` ≤ 32 KiB 时内容在 `inline` 中；更大时 `inline` 为空，内容以 `TRANSFER{kind: CLIPBOARD, stream: 请求中的 stream, entry: 0}` 默认在 bulk 通道发送（最后一块置 `last`），按请求方的 `FLOW{channel: BULK, kind: CLIPBOARD}` 信用发送（初始 4 MiB）。单个格式最大 128 MiB。请求 30 s 无任何进展即放弃并发送 `Abort`。
 - **文件：** 首个 `ListFiles` 时发送方固定该 offer 的文件清单，之后 `ReadFile` 按清单下标读取（每次最多 1 MiB，由接收方 IStream 读取驱动）；接收方结束粘贴或拖放后发送 `Release`。
+- **大文件粘贴：** 个人版 0.1.13 起支持 `clipboard.file-lanes`。按清单中的单个文件大小（> 10 MiB）决定是否使用独立连接，不按每次最多 1 MiB 的 OLE 读取长度判断。读取量超过 32 KiB 时，接收方在 `ReadFile` 字段 6 置 `independent=true`，表示可按 `sequence` 重排该流；旧端不识别此字段时仍按原顺序发送。拖放与普通格式不置此位。
+  - 只有主控协商文件连接。对端支持 `files.independent-lanes` 和 `clipboard.file-lanes` 且有文件权限时，主控在请求第一块或向被控发送首个分块前建立或复用 §8.1 的文件连接。各次读取沿用这两路；最后一次读写后空闲 30 秒且无其他文件任务时释放。
+  - 文件块仍为 `kind=CLIPBOARD`，每个 `ReadFile` 单独从 1 编号，接收方按序校验偏移、长度和结束标记。只有一路可用就走该路。旧版或独立连接均不可用时保留原剪贴板 bulk；文件管理器的 `file_paths` 及两路都失败时的处理不变。
 - **失败码：** `not_found`（offer 已被替换、格式未提供、内容为空）、`forbidden`（文件剪贴板关闭、来源标记为不同步、主控收到 `Pull`）、`unavailable`（同步暂停或未登录桌面）、`bad_request`、`internal`。
 - **自动同步与手动获取：**
   - 自动同步：本机复制时向对端发 `Offer`，并应用对端的 `Offer`。被控只对“自动同步”参与者这样做：单人会话中拥有 `clipboard` 的参与者；多人会话中同时拥有 `clipboard` 与 `control` 的参与者（§4.2）。主控只在控制模式（非“仅观看”）且开启“剪贴板同步”时自动同步。
@@ -533,12 +536,12 @@ HostEvent { kind: UPDATING|RESTARTING|SLEEPING|SHUTTING_DOWN|SESSION_SWITCH|DISP
   - 服务端以 `[[turn.stun]]` 配置多个 STUN 端点（内置模式），在这些地址上应答 RFC 5780 行为探测（OTHER-ADDRESS、CHANGE-REQUEST），并经 `GET /api/v2/server` 的 `features.nat_discovery`（`stun:ip:port`）告知客户端。
   - 客户端用一个本地 UDP 套接字（绑定默认路由的 IPv4 地址）探测：先向主端点做绑定，再做过滤测试（CHANGE-REQUEST 改 IP 与端口 / 只改端口），最后向其他端点做映射测试（RFC 5780 顺序：另一 IP 同端口、另一 IP 另一端口、同 IP 另一端口）。过滤测试必须在映射测试之前，否则映射测试会先为其他服务端地址打开过滤。
   - 映射与过滤各分三类：`eim`（与端点无关）、`adm`（与地址相关）、`apdm`（与地址和端口相关），无法判定为 `unknown`。服务端只有一个 IP 时：同 IP 两端口能判出 `apdm`，否则映射为 `unknown`；改 IP 不可用（420）时，过滤只能区分 `adm` 与 `apdm`。两类无法区分时报告较严格的一类（预测对两者处理相同）。
-  - `port_delta`：映射与目的地相关时，按创建顺序取各个新映射端口的步长；至少两个步长一致、外部 IP 相同且 |步长| ≤ 64 时才给出，否则为 0。服务端只有两个 IP 时，`adm` 只有两个映射，不给步长。
+  - 按公网 IPv4 分别保留新映射的创建顺序。同一出口至少三个不同端口、相邻步长相等且绝对值在 1–64 之间，才采用该有符号步长。只有一个出口时填入 `delta`；多出口见 §11.1。
   - 结果按网络指纹（默认路由的本地地址 + 网关）缓存 10 分钟（失败缓存 1 分钟）。实时连接建立时（被控上线即发生）启动后台任务，在网络变化（接口、地址、路由通知，2 s 去抖）与缓存到期时重新探测。会话只读缓存：有正在进行的探测时最多等 300 ms，否则不带结果继续。
 - **NAT 信息交换（SDP 属性）：** offer 与 answer 都在会话级加入 `a=x-farwing-nat:mapping=<eim|adm|apdm|unknown>;filtering=<eim|adm|apdm|unknown>;delta=<i32>`。SDP 对服务端不透明，服务端无需改动；身份签名只覆盖 DTLS 指纹，不受该属性影响。无结果时发送 `unknown/unknown/0`；关闭激进打洞时发送 `delta=0;punch=off`，对端因此既不预测本端端口，也不向本端探测。ICE 重启时属性随新 offer/answer 更新。
-- **端口预测（激进打洞）：** 对端映射为 `adm`/`apdm` 且 `delta≠0`，且本端不是“`eim` 映射 + `eim`/`adm` 过滤”（这种情况下对端的新端口会作为 prflx 候选被接受，无需预测）时，对端每个 UDP/IPv4 srflx 候选在加入之后，再经正常的 `add_ice_candidate` 加入 `port + delta·k`（k = 1..8，端口 ≥ 1024）的预测候选：沿用原候选的 foundation、ufrag 等字段，优先级每步降低一个本地偏好单位（`priority − k·256`）。远端 SDP 内已带的 srflx 候选同样处理。EIM/EIM 永不预测。
+- **端口预测（激进打洞）：** 仅对 UDP/IPv4 的 srflx 候选预测。对端映射为 `adm` / `apdm` 且有稳定步长时，在真实候选后通过 `add_ice_candidate` 加入 `port + step·k`（k = 1..8，端口 1024–65535）。沿用原候选的 foundation、ufrag 等字段，优先级每步降低 256。若本端为 `eim` 映射且过滤是 `eim` / `adm`，ICE 能直接学到对端的新端口，跳过预测。
 - **端口映射（`src/transport/nat/portmap.rs`）：** ICE 代理每个网络一个 UDP 套接字、端口随机；不固定本地端口，而是在代理发布默认路由上的私网 UDP/IPv4 主机候选后，为该端口向网关申请映射（每会话最多 2 个）。依次尝试 PCP（MAP，5351）、NAT-PMP（无应答则跳过）、UPnP-IGD（SSDP 搜索 IGD:1/2，`WANIPConnection:2/1` 或 `WANPPPConnection:1` 的 `AddPortMapping`，冲突 718 时换随机高端口，不接受永久租约）。外部地址为公网地址时，以 srflx 候选（类型偏好 100，沿用主机候选的本地偏好，`raddr/rport` 为主机地址）经本端正常候选通道发给对端；与代理已发布的 srflx 地址相同则不重复发布；外部地址为私网/共享地址（多层 NAT）时不发布。租约 2 小时，半程续期；会话关闭时删除（最多等 2 s，超时则随租约过期）。网关支持的协议按网关缓存 10 分钟。
-- **设置：** 每个用户配置文件的 `network.json`：`aggressive_punching`（“激进打洞（对称型 NAT）”）与 `port_mapping`（“允许 UPnP / NAT-PMP / PCP 端口映射”），默认均开启，位于“设置 → 网络与直连”；主控与被控均适用，会话开始时读取。
+- **设置：** 每个用户配置文件的 `network.json`：`aggressive_punching`（“激进打洞（对称型 NAT）”）与 `port_mapping`（“允许 UPnP / NAT-PMP / PCP 端口映射”），默认均开启，位于“设置 → 网络”；主控与被控均适用，会话开始时读取。
 - **IPv6 优先**：内置 ICE 的候选优先级为 `类型偏好<<24 | (网络偏好<<8 | IP 优先级)<<8 | 255`。网络按适配器类型、再按 IP 优先级（RFC 6724：全局 IPv6 40 > IPv4 30；ULA 50；6to4、Teredo 低于 IPv4）排名，同一适配器上 IPv6 网络的网络偏好更高，因此 IPv6 主机候选优先于 IPv4 主机与 srflx 候选。UDP6/TCP6 默认启用（未设置 `set_network_types` 即四种都收集），无需改动。
 - **未经验证（需双机测试）：** 真实网关上的 PCP / NAT-PMP / UPnP 映射、续期与删除；真实 NAT 上的行为分类与步长；预测候选对对称型 NAT 的实际打通率；IPv6 直连优先的实际选路。以上目前只有报文编解码、分类逻辑（模拟响应）与本地回环探测的单元测试。
 - **直连与中继的自动切换（已实现，`vendor/webrtc-ice/src/candidate/path_quality.rs`、`agent_selector.rs` `choose_path`）：** 国内运营商常对 P2P 的 UDP 流做 QoS：直连表现为持续丢包（像 Wi‑Fi 不稳），但中继不受影响。只看连通检查发现不了（检查包小而少，常能通过），所以按实际媒体丢包判断，并在丢包造成的卡顿与中继绕路的延迟之间权衡。
@@ -554,7 +557,7 @@ HostEvent { kind: UPDATING|RESTARTING|SLEEPING|SHUTTING_DOWN|SESSION_SWITCH|DISP
   - 选择中继后，常规的候选对排序不再把会话拉回直连，只由上面的规则决定；路径完全不通时仍按原有的可写 / 接收规则处理。
   - 日志：每次切换一行 `path switch: cost …`（注明两条路径的类别），每次压测一行 `path load test of …`（目标 `webrtc_ice::agent::path`，默认记录），注明 `(retry)`、`(trial failed)` 与冷却时间；`webrtc_ice::agent::path=debug` 时每秒记录双方的测量值。
   - 只在 Farwing 主控（控制方）生效；网页主控的 ICE 由浏览器决定（被控照常响应 Farwing 主控的压测请求）。被控端 `FARWING_DEV_DIRECT_LOSS=<百分比>[,<Unix 时间（秒）>]` 在直连上丢掉这么多媒体包与压测包（检查包不丢；给出时间时只丢到那一刻），主控端 `FARWING_DEV_PATH_LOSS=<类别>:<百分比>[,…][,until:<Unix 时间>]`（类别 `direct`、`udp-relay`、`stream-relay`）按主控所判的路径类别丢掉收到的媒体与压测包（检查包不丢），用于本机验证三类路径之间的选择（被控端的开关按被控自己对路径的判断，本机上中转地址是局域网地址时会把中转误判为直连）。
-- **探测打洞（`vendor/webrtc-ice/src/agent/punch*`，协议见 farwing-protocol §7.5）：** 5 s 后仍无直连时，两端按 `a=x-farwing-nat` 中双方测得的映射（未测得时按 srflx 候选推断）规划线性 / 临时端口 / 随机探测，作为端口预测之外的补充；探测报文带由双方 ICE 凭据派生的标记，只有本会话的对端能让端口应答或提升临时端口；最多 6 轮（约 2–14 分钟）后停止。任一端关闭“激进打洞”时两端都不探测。原先由被控按丢包 / 延迟阈值要求主控切中继的机制（`NetworkPolicy`、`session.setting` `network_switch`）已删除，由上面的“中继切换”取代；原探测协调器中对两个公共 DNS 的 TCP 可达性检查也已删除。
+- **桌面探测打洞（`vendor/webrtc-ice/src/agent/punch*`，协议见 farwing-protocol §7.5）：** 5 s 后仍无直连时，两端按 `a=x-farwing-nat` 中双方测得的映射（未测得时按 srflx 候选推断）规划线性 / 临时端口 / 随机探测，作为端口预测之外的补充；探测报文带由双方 ICE 凭据派生的标记，只有本会话的对端能让端口应答或提升临时端口；最多 6 轮（约 2–14 分钟）后停止。任一端关闭“激进打洞”时两端都不探测。原先由被控按丢包 / 延迟阈值要求主控切中继的机制（`NetworkPolicy`、`session.setting` `network_switch`）已删除，由上面的“中继切换”取代；原探测协调器中对两个公共 DNS 的 TCP 可达性检查也已删除。
 - **三级恢复：**
   1. 会话内 ICE 重启：`Disconnected` 持续 2 s 以上、或收到本机网络变化 / 唤醒事件时触发。
   2. 重建会话：指数退避；`device_offline` 与本机网络错误视为“等待设备”。
@@ -566,6 +569,17 @@ HostEvent { kind: UPDATING|RESTARTING|SLEEPING|SHUTTING_DOWN|SESSION_SWITCH|DISP
     - 其他可恢复错误（实时连接中断、对端失败、`network` / `busy` / `internal`）按 1、2、4、8、15 s 退避重建。
     - 被踢出、权限撤销等不恢复。首次连接失败不等待，直接报告。
   - 第 3 级：会话丢失后，观看窗口在进度页背后保留最后一帧画面（渲染线程在下一次呈现前复制后台缓冲区，缩到不超过 1280 像素宽；HDR 输出按 sRGB 近似；无法截取时退回设备壁纸），显示等待原因与剩余时间，并提供“立即重试”：结束当前退避或“等待设备上线”的轮询，立即重建会话。直连会话同样适用。
+
+### 11.1 文件直连与 TURN 并行建连
+
+个人版 0.1.13 借鉴 [FastP2P 的分出口采样](https://github.com/windows0041/fastp2p/blob/ef3be9acd1a5a14d41333ccd42bc065efd225988/src/client.c#L18886-L18906)，仍由 Farwing 的 [ICE](https://www.rfc-editor.org/rfc/rfc8445.html#section-5.1.1.2) 套接字完成检查和传输。[FastP2P 的公开接口](https://github.com/windows0041/fastp2p/blob/ef3be9acd1a5a14d41333ccd42bc065efd225988/include/fastp2p.h#L72-L156)没有把打通的套接字交给 WebRTC 的接口，本实现不引入其网关、SDK 或中继协议。
+
+- **按出口使用步长。** [行为探测](../../src/transport/nat/discovery.rs)使用现有服务器下发的端点。多出口时全局 `delta=0`，只给实际公布且匹配的 srflx 候选追加 `fw-step <有符号步长>`；单出口步长不适用于其他地址时，以 `fw-step 0` 覆盖。桌面增量候选和文件 SDP 使用相同规则，不额外公布探测中看到的其他地址。
+- **双方同意后才预测。** [文件直连](../../src/features/file_transfer/multipath.rs)在允许激进打洞时发送带 `a=x-farwing-nat` 的 offer。被控也允许且收到有效属性才在 answer 中返回它。没有属性或带 `punch=off` 时沿用普通 ICE。文件直连保留 IPv6；TURN 专线不发送 NAT 属性，不做预测。
+- **以当前套接字补足样本。** 没有有序步长时，在同一份文件 SDP 内按本地基址（`raddr/rport`）和映射 IPv4 分组。至少三个不同端口等距才使用；STUN 并行返回，不能把返回顺序当作分配顺序，因此从两端向外各试。对端为 `eim` 时不预测。先试各组最近的一步，再增加距离，排除已有和重复地址，每份 SDP 最多增加 8 个候选。
+- **限时收集。** 若同一套接字已收齐每个 STUN 端点的不同映射，直接交换 SDP；否则等收集完成，最多 2 秒。每路仍限 10 秒，超时未开的被控端连接也会回收。文件连接不启动桌面的多轮随机探测，不另申请网关映射。两路能否共同传输由任务开始时的协商结果决定，不随桌面切换。
+
+本机可以用受控 STUN 映射验证预测、退回 TURN 与数据完整性。公网穿透率还取决于两端实际网关和运营商网络。
 
 ## 12. 局域网与直连（P7）
 
@@ -626,7 +640,7 @@ HostEvent { kind: UPDATING|RESTARTING|SLEEPING|SHUTTING_DOWN|SESSION_SWITCH|DISP
 
 - **记录（被控）：** `trusted_devices.json`：`{device_id, public_key, name, grants, trusted_at, last_seen}`，`device_id` 须由 `public_key` 推导（不符的记录读取时丢弃）。`grants` 总含 `view`。
 - **加入：**
-  - 被控“本机”页“正在连接”中对访客点“信任”；
+  - 被控在控制中心顶部或“本机”页的“当前连接”中对访客点“信任”；
   - 回答连接请求（经服务端或直连）时选“允许并信任”（`assist::Action::Answer{trust: true}`）；
   - 命令行 `Farwing trusted add <设备ID> --key <公钥>`（对方用 `Farwing id` 查看），校验 ID 由公钥推导。
   - 能力默认取访客默认权限，可在“本机 → 受信任设备”或 `trusted grant` 修改。

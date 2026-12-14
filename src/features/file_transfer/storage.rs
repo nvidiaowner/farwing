@@ -19,6 +19,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 pub(super) const MAX_FILES: usize = 100_000;
+pub(super) const MAX_RECORDS: usize = 256;
 /// Bytes before a resume point whose SHA-256 both sides compare (§8).
 pub(super) const TAIL: u64 = 1024 * 1024;
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
@@ -659,6 +660,11 @@ pub(super) fn cleanup(root: &Path, key: &str, items: &[PartialFile]) -> Result<(
 #[derive(Clone)]
 pub(crate) struct Store(PathBuf);
 impl Store {
+    #[cfg(test)]
+    pub(super) fn test_file(path: PathBuf) -> Self {
+        Self(path)
+    }
+
     pub(crate) fn new(account: &str, device: &str) -> Result<Self> {
         crate::account::api::validate_device_id(device)?;
         ensure!(!account.is_empty(), "{}", t().features.transfer_account_unknown);
@@ -680,7 +686,7 @@ impl Store {
         f.take(64 * 1024 * 1024 + 1).read_to_end(&mut b)?;
         ensure!(b.len() <= 64 * 1024 * 1024, "{}", t().features.transfer_history_too_large);
         let records: Vec<Record> = serde_json::from_slice(&b)?;
-        ensure!(records.len() <= 256, "{}", t().features.transfer_history_too_long);
+        ensure!(records.len() <= MAX_RECORDS, "{}", t().features.transfer_history_too_long);
         for r in &records {
             ensure!(uuid::Uuid::parse_str(&r.key).is_ok(), "{}", t().features.transfer_record_id_invalid);
             validate_manifest(&r.files)?;
@@ -690,9 +696,10 @@ impl Store {
         }
         Ok(records)
     }
-    pub(super) fn save(&self, r: &[Record]) -> Result<()> {
-        ensure!(r.len() <= 256, "{}", t().features.transfer_records_full);
-        let b = serde_json::to_vec(r)?;
+    pub(super) fn save(&self, records: &[std::sync::Arc<Record>]) -> Result<()> {
+        use serde::Serializer;
+        let mut b = Vec::new();
+        serde_json::Serializer::new(&mut b).collect_seq(records.iter().map(|r| r.as_ref()))?;
         ensure!(b.len() <= 64 * 1024 * 1024, "{}", t().features.transfer_records_too_large);
         crate::storage::write_bytes(&self.0, &b)
     }

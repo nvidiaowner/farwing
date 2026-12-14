@@ -99,21 +99,7 @@ pub(super) fn section_heading(
     });
 }
 
-/// A small rounded label.
-pub(super) fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(
-        text.into(),
-        FontId::proportional(theme::TINY),
-        color,
-    );
-    let (rect, response) =
-        ui.allocate_exact_size(galley.size() + vec2(14.0, 6.0), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, rect.height() / 2.0, color.gamma_multiply(0.16));
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, color);
-    response
-}
+pub(super) use crate::ui::controls::chip;
 
 /// A round avatar with the first letter of `name`; `seed` picks the color.
 pub(super) fn avatar(ui: &mut egui::Ui, seed: &str, name: &str, size: f32) {

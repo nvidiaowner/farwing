@@ -1,6 +1,6 @@
 //! The bar along the bottom of the device centre: where this device stands
-//! with its server on the left, whether it is being controlled and the
-//! version on the right. The one place that shows the server's state; pages
+//! with its server on the left and the version on the right.
+//! The one place that shows the server's state; pages
 //! do not repeat it.
 use super::access::Access;
 use super::*;
@@ -76,15 +76,6 @@ impl DeviceCenterApp {
                             Sense::hover(),
                         );
                         self.draw_version(ui, rect);
-                        if self.host.as_ref().is_some_and(|h| h.status().connected) {
-                            ui.label(
-                                RichText::new(t().center.being_controlled)
-                                    .size(theme::TINY)
-                                    .color(green_color()),
-                            );
-                            let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 3.0, green_color());
-                        }
                     });
                 });
             });

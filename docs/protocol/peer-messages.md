@@ -380,6 +380,7 @@ ReadFile {
   offset: uint64 = 3
   length: uint32 = 4               // ≤ 1 MiB
   stream: uint32 = 5
+  independent: bool = 6            // 仅大文件剪贴板：接收方能按 sequence 重排文件通道的数据
 }
 Release { offer: uint32 = 1 }      // 接收方不再读取该 offer 的文件
 Abort { stream: uint32 = 1 }       // 请求方放弃该流，发送方停止
@@ -405,6 +406,7 @@ FileMessage { oneof body {
   Download download = 8            // → Manifest
   DownloadStart download_start = 9 // → Accepted
   Cancel cancel = 10               // → Done
+  RelayDescription relay_offer = 11 // → RelayAnswer，单帧
   // 响应（H→C）
   Listing listing = 20
   Done done = 21
@@ -412,6 +414,7 @@ FileMessage { oneof body {
   Plan plan = 23
   Manifest manifest = 24
   Accepted accepted = 25
+  RelayDescription relay_answer = 27
   // 推送（H→C）
   ItemDone item_done = 30
 }}
@@ -459,9 +462,11 @@ ItemPlan {
   skip: bool = 3                          // 已保存或按 SKIP 策略跳过
 }
 Plan { transfer: uint32 = 1, items: repeated ItemPlan = 2 }
+RelayDescription { sdp: string = 1, direct: bool = 2 }  // true：仅 UDP 直连；false：仅 TURN
 UploadStart {
   transfer: uint32 = 1
   offsets: repeated uint64 = 2            // 主控核对 tail 后的起点（计划值或 0）
+  file_paths: int32 = 3                   // 0 桌面 bulk，1 独立直连，2 独立 TURN，3 两路
 }
 Download {
   transfer: uint32 = 1
@@ -469,7 +474,12 @@ Download {
   key: string = 3
 }
 Manifest { transfer: uint32 = 1, folder: string = 2, items: repeated Item = 3 }
-DownloadStart { transfer: uint32 = 1, items: repeated ItemPlan = 2 }
+DownloadStart {
+  transfer: uint32 = 1
+  items: repeated ItemPlan = 2
+  dual_lane: bool = 3                     // 旧版桌面 + TURN
+  file_paths: int32 = 4                   // 同 UploadStart
+}
 Accepted { offsets: repeated uint64 = 1 } // 被控核对 tail 后的最终起点
 Cancel {
   transfer: uint32 = 1                    // 要停止的传输；没有时为 0
@@ -497,6 +507,7 @@ Chunk {                     // TRANSFER 帧体
   data: bytes = 4           // ≤ 64 KiB − 64
   last: bool = 5            // 当前条目结束
   entry: uint32 = 6         // 条目在清单中的下标
+  sequence: uint64 = 7      // 跨文件通道重排；每个 FILE 任务或 CLIPBOARD 读请求从 1 开始，0 为原有顺序
 }
 Flow {                      // FLOW 帧体
   channel: int32 = 1        // 1 BULK，2 TUNNEL

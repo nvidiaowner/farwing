@@ -151,9 +151,8 @@ impl Local {
             t().features.transfer_agent_request_invalid
         );
         if (!request.enabled || request.close || request.revision != self.revision)
-            && self.engine.is_some()
+            && let Some(engine) = self.engine.take()
         {
-            let engine = self.engine.take().unwrap();
             let denied = if request.close {
                 Vec::new()
             } else {
@@ -184,11 +183,13 @@ impl Local {
             }));
             self.engine = Some(Engine::new(&self.scope, output, self.journal.clone())?);
         }
+        // Dispatch is synchronous; requests spawn disk work on this runtime.
+        let _runtime = self.runtime.enter();
         let mut packets = Vec::new();
         for packet in request.packets {
             ensure!(packet.len() <= MAX_FRAME, "{}", t().features.transfer_agent_message_too_large);
             let rejected = if let Some(engine) = &mut self.engine {
-                match self.runtime.block_on(engine.receive(&packet)) {
+                match engine.receive(&packet) {
                     Ok(()) => None,
                     Err(error) => {
                         tracing::warn!(error = %format!("{error:#}"), "host file request rejected");

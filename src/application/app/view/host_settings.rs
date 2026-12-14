@@ -505,29 +505,17 @@ impl DeviceCenterApp {
         } else {
             message.to_owned()
         };
-        // Listed participants each have their own disconnect button below.
-        let listed = !status.connections.is_empty();
-        let action = if status.session_active {
-            (!listed).then_some(t().common.disconnect)
-        } else if allowed && !status.ready && status.error.is_some() {
-            Some(t().common.retry)
-        } else {
-            None
-        };
+        let retry = allowed && !status.session_active && !status.ready && status.error.is_some();
         if crate::ui::controls::status_row(
             ui,
             &message,
             if status.connected { green_color() } else { muted_color() },
-            action,
+            retry.then_some(t().common.retry),
         ) && let Some(host) = host.as_ref()
         {
-            if status.session_active {
-                host.disconnect();
-            } else {
-                host.retry();
-            }
+            host.retry();
         }
-        if listed {
+        if !status.participants().is_empty() {
             let participants = super::super::controlled_caption::participants(
                 &status,
                 self.devices.as_ref(),

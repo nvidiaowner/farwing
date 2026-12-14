@@ -87,10 +87,7 @@ pub(super) async fn directory(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    entries.sort_by(|a, b| {
-        (a.entry_type >= entry::FILE, a.name.to_lowercase())
-            .cmp(&(b.entry_type >= entry::FILE, b.name.to_lowercase()))
-    });
+    entries.sort_by_cached_key(|e| (e.entry_type >= entry::FILE, e.name.to_lowercase()));
     Ok(entries)
 }
 

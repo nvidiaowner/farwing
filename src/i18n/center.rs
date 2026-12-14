@@ -690,7 +690,7 @@ pub(crate) const ZH_CN: Center = Center {
         format!("{os}   |   设备 ID：{id}   |   客户端版本：{version}")
     },
     file_transfer: "文件传输",
-    port_forwarding: "端口转发",
+    port_forwarding: "端口映射",
     offline_or_not_allowed: "设备离线或不允许连接",
     audio_only: "仅音频",
     hardware_info: "硬件信息",

@@ -1,80 +1,130 @@
 //! Visible remote-access indicator, driven by the actual host session.
-use super::DeviceCenterApp;
 use crate::features::host::Status;
 use crate::i18n::t;
-use crate::ui::{chrome::TitleBarAlert, controls, theme};
+use crate::ui::{controls, theme};
+use egui::{Align, Color32, Layout, RichText, vec2};
 
-impl DeviceCenterApp {
-    pub(super) fn controlled_caption(&self) -> Option<TitleBarAlert> {
-        caption(
-            &self.host.as_ref()?.status(),
-            self.devices.as_ref(),
-            self.catalog.as_ref(),
-        )
-    }
+struct Caption {
+    title: &'static str,
+    source: String,
+    duration: String,
 }
 
-pub(super) fn caption(
+fn caption(
     status: &Status,
     devices: Option<&crate::account::api::DeviceList>,
     catalog: Option<&super::catalog::Catalog>,
-) -> Option<TitleBarAlert> {
+) -> Option<Caption> {
     let text = &t().app;
-    if status.session_active && status.connected && status.connections.len() > 1 {
-        let seconds = status
-            .connections
-            .iter()
-            .filter_map(|c| c.elapsed_seconds)
-            .max()?;
-        let names: Vec<_> = status
-            .connections
-            .iter()
-            .map(|c| name(&c.device_id, &c.nickname, devices, catalog))
-            .collect();
-        return Some(TitleBarAlert {
-            source: (text.several_accessing)(names.len(), &names),
-            duration: (text.connected_for)(&duration(seconds)),
-        });
-    }
-    let Some(connection) = &status.connection else {
-        return status.connected.then(|| TitleBarAlert {
-            source: if status.assistance {
-                text.visitor_accessing
-            } else {
-                text.being_accessed
-            }
-            .into(),
-            duration: text.connected.into(),
-        });
-    };
-    let seconds = connection.elapsed_seconds?;
-    if !status.session_active && !connection.observation_lost {
-        return None;
-    }
-    let name = name(&connection.device_id, &connection.nickname, devices, catalog);
-    let kind = if connection.observation_lost {
+    let connections = status.participants();
+    let controller = connections.iter().find(|c| Some(c.participant) == status.controller);
+    let connection = controller.or_else(|| connections.first())?;
+    let seconds = connections.iter().filter_map(|c| c.elapsed_seconds).max();
+    let title = if connection.observation_lost {
         text.confirming_host
-    } else if !status.connected {
+    } else if status.connected {
+        if controller.is_some() { text.being_controlled } else { text.being_accessed }
+    } else if status.session_active && seconds.is_some() {
         text.connection_lost
-    } else if status.assistance || connection.relation == "assist" {
-        text.kind_visitor
-    } else if connection.relation == "friend" {
-        text.kind_friend_device
-    } else if connection.relation == "trusted" {
-        text.kind_trusted_device
-    } else if connection.relation == "share" {
-        text.kind_share
     } else {
-        text.kind_own_device
+        return None;
     };
-    Some(TitleBarAlert {
-        source: format!("{kind} · {name}"),
-        duration: if connection.observation_lost {
-            (text.previously_connected_for)(&duration(seconds))
-        } else {
-            (text.connected_for)(&duration(seconds))
-        },
-    })
+    let device = clean_name(&connection.device_name);
+    let who = name(&connection.device_id, &connection.nickname, devices, catalog);
+    let mut parts = Vec::new();
+    if connections.len() > 1 {
+        parts.push((text.several_accessing)(connections.len()));
+    }
+    if let Some(relation) = Relation::of(&connection.relation, connection.assistance) {
+        parts.push(relation.label().into());
+    }
+    if !device.is_empty() && device != who {
+        parts.push(device);
+    }
+    parts.push(who);
+    let duration = match seconds {
+        Some(s) if connection.observation_lost => (text.previously_connected_for)(&duration(s)),
+        Some(s) => format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60),
+        None => text.connected.into(),
+    };
+    Some(Caption { title, source: parts.join(" · "), duration })
+}
+
+pub(super) fn banner(
+    ui: &mut egui::Ui,
+    status: &Status,
+    devices: Option<&crate::account::api::DeviceList>,
+    catalog: Option<&super::catalog::Catalog>,
+) -> Option<ParticipantAction> {
+    let info = caption(status, devices, catalog)?;
+    let text = &t().app;
+    let color = if status.connected { theme::CONTROLLED_BG } else { theme::DANGER_FILL };
+    let mut action = None;
+    egui::Panel::top("host-session")
+        .resizable(false)
+        .exact_size(80.0)
+        .frame(egui::Frame::new().fill(color).inner_margin(egui::Margin::symmetric(24, 12)))
+        .show(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let connections = status.participants();
+                if status.session_active && connections.iter().any(|c| c.disconnectable()) {
+                    let label =
+                        if connections.len() > 1 { text.disconnect_all } else { text.disconnect_remote };
+                    let stop = egui::Button::new(RichText::new(label).strong().color(color))
+                        .fill(Color32::WHITE)
+                        .min_size(vec2(112.0, 36.0));
+                    if ui.add(stop).clicked() {
+                        let sessions = connections
+                            .iter()
+                            .filter(|c| c.disconnectable())
+                            .map(|c| c.session_id.clone())
+                            .collect();
+                        action = Some(ParticipantAction::Disconnect(sessions));
+                    }
+                    let list = ui.add(
+                        egui::Button::new(
+                            RichText::new(t().center.current_connections).color(Color32::WHITE),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(egui::Stroke::new(1.0, Color32::from_white_alpha(150)))
+                        .min_size(vec2(96.0, 36.0)),
+                    );
+                    egui::Popup::from_toggle_button_response(&list)
+                        .gap(24.0)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            ui.set_width(800.0);
+                            let rows = participants(status, devices, catalog);
+                            let selected = egui::ScrollArea::vertical()
+                                .max_height(380.0)
+                                .show(ui, |ui| participants_list(ui, &rows))
+                                .inner;
+                            if let Some(selected) = selected {
+                                action = Some(selected);
+                                ui.close();
+                            }
+                        });
+                }
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(info.title)
+                                .size(theme::DIALOG_TITLE)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(info.duration).size(theme::DIALOG_HEADING).color(Color32::WHITE),
+                        );
+                    });
+                    ui.add(egui::Label::new(RichText::new(&info.source).color(Color32::WHITE)).truncate())
+                        .on_hover_text(info.source);
+                });
+            });
+        });
+    action
 }
 
 /// A remote participant's name.
@@ -86,20 +136,13 @@ fn name(
 ) -> String {
     // Prefer the server participant matching this session's controller,
     // never the first participant or another device with the same alias.
-    let participant = devices.and_then(|l| {
-        l.current_device
-            .participants_info
-            .iter()
-            .find(|p| p.device_id == device_id)
-    });
+    let participant =
+        devices.and_then(|l| l.current_device.participants_info.iter().find(|p| p.device_id == device_id));
     [
         participant.map(|p| p.nickname.as_str()),
         Some(nickname),
         catalog.and_then(|c| {
-            c.groups
-                .entries()
-                .find(|(_, d)| d.device_id == device_id)
-                .map(|(_, d)| d.alias.as_str())
+            c.groups.entries().find(|(_, d)| d.device_id == device_id).map(|(_, d)| d.alias.as_str())
         }),
     ]
     .into_iter()
@@ -110,16 +153,8 @@ fn name(
         if device_id.is_empty() {
             t().app.remote_device.into()
         } else {
-            (t().app.device_short)(
-                &device_id
-                    .chars()
-                    .rev()
-                    .take(6)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect::<String>(),
-            )
+            let start = device_id.char_indices().rev().nth(5).map_or(0, |(i, _)| i);
+            (t().app.device_short)(&device_id[start..])
         }
     })
 }
@@ -182,6 +217,7 @@ pub(super) struct Participant {
     pub disconnectable: bool,
     /// The host owner withdrew keyboard and mouse control.
     pub control_blocked: bool,
+    pub controlling: bool,
     /// A visitor this host could trust from now on: its device ID and key.
     pub trust: Option<(String, String)>,
 }
@@ -189,7 +225,7 @@ pub(super) struct Participant {
 /// What the host owner chose for one participant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ParticipantAction {
-    Disconnect(String),
+    Disconnect(Vec<String>),
     /// Withdraw (`true`) or restore (`false`) keyboard and mouse control.
     BlockControl(String, bool),
     /// Trust a visitor's device from now on: its device ID, key and name.
@@ -200,35 +236,23 @@ pub(super) enum ParticipantAction {
     },
 }
 
-impl ParticipantAction {
-    /// Apply what this host does by itself; trusting goes through the
-    /// device center (the background service may hold the records).
-    pub(super) fn apply(self, host: &crate::features::host::Handle) {
-        match self {
-            Self::Disconnect(session) => {
-                host.disconnect_session(&session);
-            }
-            Self::BlockControl(session, blocked) => {
-                host.block_control(&session, blocked);
-            }
-            Self::Trust { .. } => {}
-        }
-    }
-}
-
 pub(super) fn participants(
     status: &Status,
     devices: Option<&crate::account::api::DeviceList>,
     catalog: Option<&super::catalog::Catalog>,
 ) -> Vec<Participant> {
     status
-        .connections
+        .participants()
         .iter()
         .map(|c| Participant {
             session_id: c.session_id.clone(),
             name: name(&c.device_id, &c.nickname, devices, catalog),
             device_name: clean_name(&c.device_name),
-            device_id: crate::account::api::key_id_text(&c.public_key),
+            device_id: if c.device_id.is_empty() {
+                crate::account::api::key_id_text(&c.public_key)
+            } else {
+                crate::account::api::device_id_text(&c.device_id)
+            },
             relation: Relation::of(&c.relation, c.assistance),
             duration: if c.observation_lost {
                 t().app.confirming_status.into()
@@ -237,14 +261,15 @@ pub(super) fn participants(
                     .map(|s| (t().app.connected_for)(&duration(s)))
                     .unwrap_or_else(|| t().app.connecting.into())
             },
-            disconnectable: status.session_active
-                && !c.observation_lost
-                && !c.session_id.is_empty(),
+            disconnectable: status.session_active && c.disconnectable(),
             control_blocked: c.control_blocked,
-            trust: (c.relation == "assist" || (c.assistance && c.relation.is_empty()))
-                .then(|| crate::transport::direct::store::device_id_of(&c.public_key))
-                .flatten()
-                .map(|id| (id, c.public_key.clone())),
+            controlling: status.controller == Some(c.participant),
+            trust: (status.session_active
+                && c.disconnectable()
+                && (c.relation == "assist" || (c.assistance && c.relation.is_empty())))
+            .then(|| crate::transport::direct::store::device_id_of(&c.public_key))
+            .flatten()
+            .map(|id| (id, c.public_key.clone())),
         })
         .collect()
 }
@@ -259,7 +284,7 @@ pub(super) fn participants_list(
     for participant in participants {
         ui.push_id(("participant", &participant.session_id), |ui| {
             let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), theme::MENU_HEIGHT),
+                egui::vec2(ui.available_width(), theme::CONTROL_HEIGHT),
                 egui::Sense::hover(),
             );
             let mut row = ui.new_child(
@@ -271,17 +296,10 @@ pub(super) fn participants_list(
                 .add_enabled(participant.disconnectable, controls::secondary(t().common.disconnect))
                 .clicked()
             {
-                ended = Some(ParticipantAction::Disconnect(participant.session_id.clone()));
+                ended = Some(ParticipantAction::Disconnect(vec![participant.session_id.clone()]));
             }
-            let label = if participant.control_blocked {
-                text.allow_control
-            } else {
-                text.block_control
-            };
-            if row
-                .add_enabled(participant.disconnectable, controls::secondary(label))
-                .clicked()
-            {
+            let label = if participant.control_blocked { text.allow_control } else { text.block_control };
+            if row.add_enabled(participant.disconnectable, controls::secondary(label)).clicked() {
                 ended = Some(ParticipantAction::BlockControl(
                     participant.session_id.clone(),
                     !participant.control_blocked,
@@ -301,24 +319,14 @@ pub(super) fn participants_list(
                 });
             }
             row.label(
-                egui::RichText::new(&participant.duration)
-                    .size(theme::SMALL)
-                    .color(theme::muted_color()),
+                egui::RichText::new(&participant.duration).size(theme::SMALL).color(theme::muted_color()),
             );
             row.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 if let Some(relation) = participant.relation {
-                    let color = relation.color();
-                    egui::Frame::new()
-                        .fill(color.gamma_multiply(0.15))
-                        .corner_radius(theme::CONTROL_RADIUS)
-                        .inner_margin(egui::Margin::symmetric(6, 1))
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(relation.label())
-                                    .size(theme::TINY)
-                                    .color(color),
-                            );
-                        });
+                    controls::chip(ui, relation.label(), relation.color());
+                }
+                if participant.controlling {
+                    controls::chip(ui, t().viewer.status_in_control, theme::green_color());
                 }
                 ui.add(
                     egui::Label::new(egui::RichText::new(&participant.name).color(theme::text_color()))
@@ -331,9 +339,7 @@ pub(super) fn participants_list(
                 };
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(device)
-                            .size(theme::SMALL)
-                            .color(theme::muted_color()),
+                        egui::RichText::new(device).size(theme::SMALL).color(theme::muted_color()),
                     )
                     .truncate(),
                 );
@@ -356,12 +362,7 @@ fn clean_name(name: &str) -> String {
 
 pub(super) fn duration(seconds: u64) -> String {
     if seconds >= 3600 {
-        format!(
-            "{}:{:02}:{:02}",
-            seconds / 3600,
-            seconds / 60 % 60,
-            seconds % 60
-        )
+        format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
     } else {
         format!("{:02}:{:02}", seconds / 60, seconds % 60)
     }
@@ -422,15 +423,31 @@ mod tests {
     fn captions_cover_one_or_several_participants() {
         let single = status(&[("s1", "Alice", "friend", Some(5))]);
         let alert = caption(&single, None, None).unwrap();
-        assert_eq!(alert.source, "好友设备 · Alice");
-        assert_eq!(alert.duration, "已连接 00:05");
-        let several = status(&[
+        assert_eq!(alert.title, t().app.being_accessed);
+        assert_eq!(alert.source, "好友 · 办公室电脑 · Alice");
+        assert_eq!(alert.duration, "00:00:05");
+        let mut several = status(&[
             ("s1", "Alice", "own", Some(5)),
             ("s2", "Bob", "friend", Some(90)),
             ("s3", "Carol", "assist", Some(1)),
         ]);
+        several.connections[2].participant = 3;
+        several.controller = Some(3);
         let alert = caption(&several, None, None).unwrap();
-        assert_eq!(alert.source, "3 人正在访问 · Alice、Bob 等");
-        assert_eq!(alert.duration, "已连接 01:30");
+        assert_eq!(alert.title, t().app.being_controlled);
+        assert_eq!(alert.source, "3 台设备已连接 · 访客 · 办公室电脑 · Carol");
+        assert_eq!(alert.duration, "00:01:30");
+    }
+
+    #[test]
+    fn losing_the_resident_does_not_claim_the_session_ended() {
+        let mut lost = status(&[("s1", "Alice", "friend", Some(5))]);
+        lost.connection.as_mut().unwrap().observation_lost = true;
+        lost.connections.clear();
+        lost.connected = false;
+        lost.session_active = false;
+        assert_eq!(caption(&lost, None, None).unwrap().title, t().app.confirming_host);
+        assert!(!participants(&lost, None, None)[0].disconnectable);
+        assert!(caption(&Status::default(), None, None).is_none());
     }
 }

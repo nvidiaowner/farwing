@@ -5,7 +5,6 @@ use super::wire::{SessionBody, encode_pb_echo_response};
 use super::{HelloStatus, StreamControlHandle, lock, negotiated};
 use crate::i18n::t;
 use crate::protocol::peer::{self, FrameType};
-use crate::protocol::peer::feature;
 use crate::media::VideoCodec;
 use anyhow::{Result, anyhow};
 use std::sync::Arc;
@@ -344,11 +343,7 @@ impl StreamControlHandle {
         };
         let hello = &received.hello;
         let features = received.features();
-        self.files.capabilities(
-            features.has(feature::FILES),
-            features.has(feature::FILES_DUAL_LANE),
-            features.has(feature::FILES_INDEPENDENT_LANES),
-        );
+        self.files.capabilities(&features);
         let mut state = lock(&self.shared);
         state.peer = features;
         let mut response = None;

@@ -137,14 +137,6 @@ fn decode(bytes: &[u8]) -> Result<Option<Received>> {
     }))
 }
 
-/// Whether `bytes` is diagnostics traffic: a `DIAGNOSTICS` frame or a
-/// `TRANSFER`/`FLOW` frame of a diagnostics stream.
-pub(crate) fn claims(bytes: &[u8]) -> bool {
-    peer::is_type(bytes, &[FrameType::Diagnostics])
-        || crate::transport::transfer::kind_of(bytes)
-            == Some(crate::transport::transfer::kind::DIAGNOSTICS)
-}
-
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -178,7 +170,7 @@ mod tests {
             decode(&status).unwrap(),
             Some(Received::Push(Body::Status(Status { allowed: true })))
         );
-        assert!(claims(&status));
+        assert!(peer::is_type(&status, &[FrameType::Diagnostics]));
         assert_eq!(decode(&peer::frame(FrameType::File, &[])).unwrap(), None);
     }
 }

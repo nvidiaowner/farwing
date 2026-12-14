@@ -47,7 +47,7 @@ pub(super) fn serve(inner: &Arc<Inner>, store: &Store, epoch: u64, id: u32, body
                 .iter()
                 .find(|(f, _)| f.id == format.id && f.name == format.name)
             {
-                Some((_, data)) => inner.respond_data(epoch, id, fetch.stream, data.clone()),
+                Some((_, data)) => inner.respond_data(epoch, id, fetch.stream, data.clone(), false),
                 None => Err(anyhow!("{}", t().features.clipboard_format_not_offered)),
             },
             _ => Err(anyhow!("{}", t().features.clipboard_offer_expired)),
@@ -68,7 +68,7 @@ pub(super) fn serve(inner: &Arc<Inner>, store: &Store, epoch: u64, id: u32, body
             Some((item, data)) if item.attributes & 0x10 == 0 && read.length as usize <= FILE_BLOCK => {
                 let start = (read.offset as usize).min(data.len());
                 let end = (start + read.length as usize).min(data.len());
-                inner.respond_data(epoch, id, read.stream, data[start..end].to_vec())
+                inner.respond_data(epoch, id, read.stream, data[start..end].to_vec(), read.independent)
             }
             _ => Err(anyhow!("无效的文件读取")),
         },
@@ -157,7 +157,7 @@ impl Clipboard {
             let length = (size - data.len() as u64).min(FILE_BLOCK as u64) as usize;
             let block = self
                 .0
-                .read_file(self.epoch(), offer, index, data.len() as u64, length)?;
+                .read_file(self.epoch(), offer, index, size, data.len() as u64, length)?;
             ensure!(!block.is_empty(), "远端文件提前结束");
             data.extend_from_slice(&block);
         }
@@ -172,7 +172,6 @@ impl Clipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::Digest;
 
     /// Two exchanges wired back to back: every frame one sends is received
     /// by the other, as the session and bulk channels would deliver it.
@@ -258,9 +257,9 @@ mod tests {
                         path: "folder\\big.bin".into(),
                         attributes: 0x20,
                         mtime: 4,
-                        size: 9 * 1024 * 1024 + 3,
+                        size: 10 * 1024 * 1024 + 3,
                     },
-                    blob(9 * 1024 * 1024 + 3, 3),
+                    blob(10 * 1024 * 1024 + 3, 3),
                 ),
             ];
             let offer = a.memory_offer(Vec::new(), files.clone()).unwrap();
@@ -274,15 +273,50 @@ mod tests {
                     continue;
                 }
                 let got = b.memory_read(offer, index as u32, item.size).unwrap();
-                assert_eq!(
-                    sha2::Sha256::digest(&got),
-                    sha2::Sha256::digest(data),
-                    "{}",
-                    item.path
-                );
+                assert!(got == *data, "{}", item.path);
             }
             b.memory_release(offer);
         }
+    }
+
+    #[tokio::test]
+    async fn paste_routes_by_file_size_and_waits_for_the_missing_lane() {
+        let paste = Clipboard::memory(transfer::kind::CLIPBOARD);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sender = tokio::spawn(paste.sender(move |_, frame| {
+            let sent = tx.send(frame);
+            async move { Ok(sent?) }
+        }));
+        let reader = paste.clone();
+        let length = transfer::CHUNK + 17;
+        let read = tokio::task::spawn_blocking(move || {
+            reader.0.read_file(reader.epoch(), 1, 0, 10 * 1024 * 1024 + 1, 0, length)
+        });
+        let request = rx.recv().await.unwrap();
+        assert!(wire::independent_read(&request));
+        let (header, body) = peer::decode(&request).unwrap();
+        let Received::Request(id, Body::ReadFile(block)) = wire::decode(&header, body).unwrap() else {
+            panic!("expected ReadFile")
+        };
+        let data = Bytes::from(blob(length, 21));
+        for index in [1, 0] {
+            let start = transfer::CHUNK * index;
+            let chunk = Chunk {
+                kind: transfer::kind::CLIPBOARD,
+                stream: block.stream,
+                entry: 0,
+                offset: start as u64,
+                sequence: index as u64 + 1,
+                last: index == 1,
+                data: data.slice(start..length.min(start + transfer::CHUNK)),
+            };
+            assert!(paste.receive(&peer::message(FrameType::Transfer, &chunk)).unwrap());
+        }
+        // The session response can arrive after both data channels.
+        let response = Body::Data(wire::Data { size: length as u64, inline: Vec::new() });
+        paste.receive(&wire::response(id, response)[0]).unwrap();
+        assert!(read.await.unwrap().unwrap() == data);
+        sender.abort();
     }
 
     #[test]

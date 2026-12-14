@@ -74,13 +74,13 @@ impl Outbox {
             .await;
     }
 
-    fn fits(&self, queued: usize, len: usize) -> bool {
-        queued == 0 || queued + len <= self.queue
-    }
-
-    /// Wait for room for `len` bytes (a frame larger than the queue goes
-    /// once the queue is empty), then enqueue. The caller holds the writer.
-    async fn enqueue(&self, channel: &RTCDataChannel, frame: &Bytes, alive: &impl Fn() -> bool) -> Result<()> {
+    /// The caller holds the writer through the actual send.
+    async fn wait_for_room(
+        &self,
+        channel: &RTCDataChannel,
+        len: usize,
+        alive: &impl Fn() -> bool,
+    ) -> Result<()> {
         loop {
             let wake = self.drained.notified();
             tokio::pin!(wake);
@@ -91,23 +91,29 @@ impl Outbox {
                 crate::i18n::t().session.data_channel_closed
             );
             let queued = channel.buffered_amount().await;
-            if self.fits(queued, frame.len()) {
-                break;
+            if queued == 0 || queued + len <= self.queue {
+                return Ok(());
             }
             // Above the low-water mark the callback wakes us; below it (a
             // large frame waiting for an empty queue) nothing crosses it.
-            let fallback = if queued > self.queue / 2 {
-                Duration::from_millis(100)
-            } else {
-                Duration::from_millis(5)
-            };
+            let fallback =
+                if queued > self.queue / 2 { Duration::from_millis(100) } else { Duration::from_millis(5) };
             tokio::select! {
                 _ = wake => {}
                 _ = tokio::time::sleep(fallback) => {}
             }
         }
-        channel.send(frame).await?;
-        Ok(())
+    }
+
+    async fn reserve(
+        &self,
+        channel: &RTCDataChannel,
+        len: usize,
+        alive: &impl Fn() -> bool,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let writer = self.writer.lock().await;
+        self.wait_for_room(channel, len, alive).await?;
+        Ok(writer)
     }
 }
 
@@ -135,33 +141,19 @@ pub(crate) async fn send_either(
 ) -> Result<()> {
     let first_out = outbox(first);
     let second_out = outbox(second);
-    let paths = [(&first_out, first), (&second_out, second)];
     tokio::join!(first_out.install(first), second_out.install(second));
     tokio::time::timeout(SEND_TIMEOUT, async {
-        loop {
-            let wake_first = first_out.drained.notified();
-            let wake_second = second_out.drained.notified();
-            tokio::pin!(wake_first, wake_second);
-            wake_first.as_mut().enable();
-            wake_second.as_mut().enable();
-            ensure!(
-                alive() && paths.iter().all(|(_, ch)| ch.ready_state() == RTCDataChannelState::Open),
-                "{}", crate::i18n::t().session.data_channel_closed,
-            );
-            for (out, ch) in paths {
-                let Ok(_writer) = out.writer.try_lock() else { continue };
-                if out.fits(ch.buffered_amount().await, frame.len()) {
-                    ensure!(alive(), "{}", crate::i18n::t().session.data_channel_closed);
-                    ch.send(&frame).await?;
-                    return Ok(());
-                }
-            }
-            tokio::select! {
-                _ = wake_first => {}
-                _ = wake_second => {}
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-            }
-        }
+        // Race reservations, never sends. Releasing a busy writer wakes the
+        // next sender even when no buffered-amount threshold was crossed.
+        let open = |ch: &RTCDataChannel| ch.ready_state() == RTCDataChannelState::Open;
+        let (channel, _writer) = tokio::select! {
+            biased;
+            ready = first_out.reserve(first, frame.len(), &alive) => (first, ready?),
+            ready = second_out.reserve(second, frame.len(), &alive) => (second, ready?),
+        };
+        ensure!(open(first) && open(second) && alive(), "{}", crate::i18n::t().session.data_channel_closed);
+        channel.send(&frame).await?;
+        Ok::<_, anyhow::Error>(())
     })
     .await
     .context(crate::i18n::t().session.data_channel_send_timeout)?
@@ -179,7 +171,8 @@ pub(crate) async fn send_all(
     tokio::time::timeout(SEND_TIMEOUT, async {
         let _writer = outbox.writer.lock().await;
         for frame in frames {
-            outbox.enqueue(channel, &frame, &alive).await?;
+            outbox.wait_for_room(channel, frame.len(), &alive).await?;
+            channel.send(&frame).await?;
         }
         Ok::<_, anyhow::Error>(())
     })

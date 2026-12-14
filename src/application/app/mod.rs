@@ -12,7 +12,7 @@ use crate::media::{
 use crate::session::presence::PresenceState;
 use anyhow::{Context, Result};
 use assist::{AssistOperation, AssistUi};
-use messages::{DeviceMutation, GuiCommand, GuiEvent, MutationOutcome};
+use messages::{DeviceMutation, DeviceTool, GuiCommand, GuiEvent, MutationOutcome};
 use login_form::{LoginForm, LoginStep};
 use runtime::GuiWorker;
 use std::sync::Arc;
@@ -819,22 +819,12 @@ impl DeviceCenterApp {
         }
     }
 
-    fn selected_device(&self) -> Option<&DeviceInfo> {
-        let selected = self.selected_device_id.as_deref()?;
+    fn device_by_id(&self, id: &str) -> Option<&DeviceInfo> {
         self.devices
             .as_ref()
-            .and_then(|devices| {
-                all_devices(devices).find(|(_, device)| device.device_id == selected)
-            })
+            .and_then(|list| all_devices(list).find(|(_, d)| d.device_id == id))
+            .or_else(|| self.catalog.as_ref()?.groups.entries().find(|(_, d)| d.device_id == id))
             .map(|(_, device)| device)
-            .or_else(|| {
-                self.catalog
-                    .as_ref()?
-                    .groups
-                    .entries()
-                    .find(|(_, d)| d.device_id == selected)
-                    .map(|(_, d)| d)
-            })
     }
 
     /// Seconds until the next attempt to reach the server; `None` while one
@@ -948,7 +938,6 @@ impl DeviceCenterApp {
         {
             self.mutation_pending = false;
             self.status = StatusMessage::error(t().app.device_operation_send_failed);
-            self.pending_power = None;
         } else {
             self.status = StatusMessage::info(t().app.processing_device_operation);
         }
@@ -961,65 +950,6 @@ impl DeviceCenterApp {
         } else {
             self.status = StatusMessage::error(t().app.refresh_failed);
         }
-    }
-
-    fn start_viewer(&mut self) {
-        self.start_viewer_mode(false, false);
-    }
-    /// A window for the selected device's cameras only.
-    fn start_camera_viewer(&mut self) {
-        if self.logout_pending || self.mutation_pending {
-            return;
-        }
-        let Some(device) = self.selected_device().cloned() else {
-            self.status = StatusMessage::warning(t().app.no_device_selected);
-            return;
-        };
-        if let Err(message) = self.connection_issue(&device) {
-            self.status = StatusMessage::warning(message);
-            return;
-        }
-        self.spawn_viewer_with(
-            display_alias(&device).to_owned(),
-            Some(device.device_id.clone()),
-            None,
-            ConnectionMediaOptions {
-                camera_only: true,
-                ..self.media
-            },
-        );
-    }
-    fn start_viewer_mode(&mut self, view_only: bool, audio_only: bool) {
-        if self.logout_pending || self.mutation_pending {
-            return;
-        }
-        let Some(device) = self.selected_device().cloned() else {
-            self.status = StatusMessage::warning(t().app.no_device_selected);
-            return;
-        };
-        if !self.is_viewing_target(&device.device_id) {
-            self.status = StatusMessage::warning(t().app.device_not_viewable);
-            return;
-        }
-        if let Err(message) = self.connection_issue(&device) {
-            self.status = StatusMessage::warning(message);
-            return;
-        }
-        if let Some(session) = self.viewer_for_device(&device.device_id) {
-            if !session.closing {
-                session.handle.request_control_mode(!view_only && !audio_only);
-                session.handle.request_audio_only(audio_only);
-                session.handle.focus();
-            }
-            return;
-        }
-
-        self.spawn_viewer_with(
-            display_alias(&device).to_owned(),
-            Some(device.device_id.clone()),
-            None,
-            ConnectionMediaOptions { audio_only, view_only, ..self.media },
-        );
     }
 
     fn viewer_action_issue(&self, device: &DeviceInfo) -> Option<String> {
@@ -1059,117 +989,36 @@ impl DeviceCenterApp {
         connectability_error(device)
     }
 
-    fn spawn_viewer(
-        &mut self,
-        alias: String,
-        device_id: Option<String>,
-        assist_request: Option<crate::account::assist::AssistRequest>,
-        audio_only: bool,
-    ) {
-        self.spawn_viewer_with(
-            alias,
-            device_id,
-            assist_request,
-            ConnectionMediaOptions {
-                audio_only,
-                ..self.media
-            },
-        );
-    }
-    fn spawn_viewer_with(
-        &mut self,
-        alias: String,
-        device_id: Option<String>,
-        assist_request: Option<crate::account::assist::AssistRequest>,
-        options: ConnectionMediaOptions,
-    ) {
-        let audio_only = options.audio_only;
-        let camera = options.camera_only;
-        let Some(key) = viewing::Key::new(device_id.as_deref(), assist_request.as_ref())
-            .map(|key| if camera { key.camera() } else { key })
-        else {
-            return;
-        };
-        if let Some(session) = self.viewers.active.iter().find(|s| {
-            s.key == key
-                || (!camera
-                    && !s.key.is_camera()
-                    && device_id
-                        .as_ref()
-                        .is_some_and(|id| s.device_id.as_ref() == Some(id)))
-        }) {
-            if !session.closing {
-                session.handle.request_control_mode(!options.view_only && !audio_only && !camera);
-                session.handle.request_audio_only(audio_only);
-                session.handle.focus();
-            }
+    fn spawn_viewer(&mut self, alias: String, target: viewing::Target, options: ConnectionMediaOptions) {
+        let key = target.key(options.camera_only);
+        if !self.viewers.begin(key.clone(), self.login_generation, options) {
             return;
         }
-        if !self.viewers.begin(key.clone(), self.login_generation) {
-            return;
+        if !matches!(target, viewing::Target::Direct(_)) {
+            self.diagnostics.cancel_probe();
         }
-        self.diagnostics.cancel_probe();
-        let background = device_id.as_ref().and_then(|id| {
-            self.devices.as_ref().and_then(|list| {
-                list.devices
-                    .iter()
-                    .find(|d| &d.device_id == id)
-                    .map(|d| {
-                        crate::application::wallpaper::Source::new(&d.device_id, &d.wallpaper_url)
-                    })
-            })
+        let background = key.device().and_then(|id| {
+            self.devices
+                .as_ref()?
+                .devices
+                .iter()
+                .find(|d| d.device_id == id)
+                .map(|d| crate::application::wallpaper::Source::new(id, &d.wallpaper_url))
         });
-        if self
-            .worker
-            .commands
-            .send(GuiCommand::View {
-                generation: self.login_generation,
-                key: key.clone(),
-                alias,
-                device_id,
-                assist: assist_request,
-                direct: None,
-                options,
-                background,
-            })
-            .is_err()
-        {
+        let command = GuiCommand::View {
+            generation: self.login_generation,
+            key: key.clone(),
+            alias,
+            target,
+            options,
+            background,
+        };
+        if self.worker.commands.send(command).is_err() {
             self.viewers.opening.remove(&key);
             self.status = StatusMessage::error(t().app.cant_open_viewer);
         }
     }
-    /// Open a viewer for a host reached directly (§12), logged in or not.
-    fn spawn_direct_viewer(&mut self, request: crate::session::controller::DirectRequest, view_only: bool) {
-        let key = viewing::Key::Direct(request.label());
-        if let Some(session) = self.viewers.active.iter().find(|s| s.key == key) {
-            if !session.closing {
-                session.handle.request_control_mode(!view_only);
-                session.handle.focus();
-            }
-            return;
-        }
-        if !self.viewers.begin(key.clone(), self.login_generation) {
-            return;
-        }
-        if self
-            .worker
-            .commands
-            .send(GuiCommand::View {
-                generation: self.login_generation,
-                key: key.clone(),
-                alias: request.title(),
-                device_id: None,
-                assist: None,
-                direct: Some(request),
-                options: ConnectionMediaOptions { view_only, ..self.media },
-                background: None,
-            })
-            .is_err()
-        {
-            self.viewers.opening.remove(&key);
-            self.status = StatusMessage::error(t().app.cant_open_viewer);
-        }
-    }
+
     fn prepare_exit(&mut self) {
         if !self.exit_requested
             || self.exit_pending
@@ -1204,9 +1053,6 @@ impl DeviceCenterApp {
 }
 
 impl crate::ui::App for DeviceCenterApp {
-    fn title_bar_alert(&self) -> Option<crate::ui::chrome::TitleBarAlert> {
-        self.controlled_caption()
-    }
     fn exit_ready(&self) -> bool {
         self.exit_ready
     }

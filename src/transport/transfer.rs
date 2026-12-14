@@ -5,6 +5,7 @@
 //! error at the receiver.
 
 use anyhow::{Result, ensure};
+use farwing_protocol::peer::{self, FrameType, Header};
 use std::time::{Duration, Instant};
 
 /// Largest data payload of one `TRANSFER` frame.
@@ -42,8 +43,8 @@ pub(crate) struct Chunk {
     /// sent one after another.
     #[prost(uint32, tag = "6")]
     pub entry: u32,
-    /// FILE sequence across the two lanes, one-based. Zero keeps the original
-    /// single-lane order. Other transfer kinds leave it unset.
+    /// One-based sequence across the two file lanes, per FILE transfer
+    /// or CLIPBOARD ReadFile block. Zero keeps the original ordered path.
     #[prost(uint64, tag = "7")]
     pub sequence: u64,
 }
@@ -69,16 +70,47 @@ pub(crate) mod channel {
     pub const TUNNEL: i32 = 2;
 }
 
-/// The stream kind of a `TRANSFER` or `FLOW` frame; `None` for other frames.
-pub(crate) fn kind_of(bytes: &[u8]) -> Option<i32> {
-    use crate::protocol::peer::{self, FrameType};
-    use prost::Message as _;
-    if let Some(body) = peer::body_of(FrameType::Transfer, bytes) {
-        // `kind` is field 2; decoding the whole chunk is cheap next to the copy.
-        return Chunk::decode(body).ok().map(|chunk| chunk.kind);
+/// Identify the consumer of a validated peer frame. Bulk frames share an
+/// envelope; route by stream kind without copying the chunk payload.
+pub(crate) fn owner(label: &str, header: &Header, frame: &bytes::Bytes) -> Option<FrameType> {
+    match header.frame_type()? {
+        FrameType::Flow if label == peer::channel::TUNNEL => Some(FrameType::Port),
+        ty @ (FrameType::Transfer | FrameType::Flow) => {
+            match stream_kind(ty, frame.slice(peer::HEADER_LEN..))? {
+                kind::FILE => Some(FrameType::File),
+                kind::CLIPBOARD => Some(FrameType::Clipboard),
+                kind::DRAG => Some(FrameType::Drag),
+                kind::DIAGNOSTICS => Some(FrameType::Diagnostics),
+                _ => None,
+            }
+        }
+        ty => Some(ty),
     }
-    let body = peer::body_of(FrameType::Flow, bytes)?;
-    Flow::decode(body).ok().map(|flow| flow.kind)
+}
+
+/// A sequenced clipboard file chunk. Decode the payload from Bytes to share
+/// storage with the frame rather than copying file data just for routing.
+pub(crate) fn clipboard_sequence(frame: &bytes::Bytes) -> Option<u64> {
+    use prost::Message as _;
+    if peer::decode(frame).ok()?.0.frame_type()? != FrameType::Transfer {
+        return None;
+    }
+    let chunk = Chunk::decode(frame.slice(peer::HEADER_LEN..)).ok()?;
+    (chunk.kind == kind::CLIPBOARD && chunk.sequence != 0).then_some(chunk.sequence)
+}
+
+pub(crate) fn kind_of(bytes: &[u8]) -> Option<i32> {
+    let (header, body) = peer::decode(bytes).ok()?;
+    stream_kind(header.frame_type()?, body)
+}
+
+fn stream_kind(ty: FrameType, body: impl bytes::Buf) -> Option<i32> {
+    use prost::Message as _;
+    match ty {
+        FrameType::Transfer => Some(Chunk::decode(body).ok()?.kind),
+        FrameType::Flow => Some(Flow::decode(body).ok()?.kind),
+        _ => None,
+    }
 }
 
 /// Sending side of one stream: how much may still be sent.

@@ -1,4 +1,5 @@
 use super::*;
+use super::devices::DeviceAction;
 
 #[derive(Clone, Copy)]
 enum Glyph {
@@ -225,6 +226,56 @@ fn diagnostics_button(
     start
 }
 
+impl DeviceTool {
+    /// Identical availability and activity cues in the device list and details.
+    pub(super) fn button(
+        self,
+        ui: &mut egui::Ui,
+        device: &DeviceInfo,
+        controller: &str,
+        logout: bool,
+        width: Option<f32>,
+    ) -> bool {
+        let text = &t().center;
+        let id = &device.device_id;
+        let online = device.is_connected() && device.controllable && device.controlled_support;
+        let (label, glyph, available, active) = match self {
+            Self::Files => (
+                text.file_transfer,
+                Glyph::Files,
+                online,
+                crate::features::file_transfer::service::is_transferring(controller, id),
+            ),
+            Self::Ports => {
+                let service = crate::features::port_mapping::service::status(controller, id);
+                (
+                    text.port_forwarding,
+                    Glyph::PortMapping,
+                    online || service.is_some(),
+                    service.is_some_and(|s| s.enabled),
+                )
+            }
+        };
+        let width = width.unwrap_or_else(|| {
+            ui.painter()
+                .layout_no_wrap(label.into(), FontId::proportional(theme::BODY), text_color())
+                .size()
+                .x
+                + 45.0
+        });
+        detail_button(
+            ui,
+            label,
+            glyph,
+            available && !logout,
+            vec2(width, theme::CONTROL_HEIGHT),
+            if active { ButtonTone::Primary } else { ButtonTone::Normal },
+        )
+        .on_disabled_hover_text(text.offline_or_not_allowed)
+        .clicked()
+    }
+}
+
 /// A footer button's width: at least 144, enough for its glyph and label.
 fn footer_width(ui: &egui::Ui, label: &str) -> f32 {
     let label = ui
@@ -252,12 +303,7 @@ fn detail_button(
         ButtonTone::Normal => text_color(),
         ButtonTone::Danger => red_color(),
     };
-    let (slot, _) = ui.allocate_exact_size(size, Sense::hover());
-    let rect = egui::Rect::from_center_size(
-        slot.center(),
-        vec2(size.x, crate::ui::controls::HEIGHT.min(size.y)),
-    );
-    let response = ui.add_enabled_ui(enabled, |ui| ui.put(rect, button)).inner;
+    let response = ui.add_enabled(enabled, button.min_size(size));
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled() && enabled, label)
     });
@@ -441,7 +487,7 @@ impl DeviceCenterApp {
             self.center_ui.close_details();
             return;
         };
-        if self.detail_device(&id).is_none() {
+        if self.device_by_id(&id).is_none() {
             self.extra_details.remove(&id);
             if self.detail_pending.as_deref() == Some(&id) {
                 self.detail_pending = None;
@@ -450,31 +496,12 @@ impl DeviceCenterApp {
         }
     }
 
-    fn detail_device(&self, id: &str) -> Option<&DeviceInfo> {
-        self.devices
-            .as_ref()
-            .and_then(|list| {
-                all_devices(list)
-                    .find(|(_, d)| d.device_id == id)
-                    .map(|(_, d)| d)
-            })
-            .or_else(|| {
-                self.catalog.as_ref().and_then(|catalog| {
-                    catalog
-                        .groups
-                        .entries()
-                        .find(|(_, d)| d.device_id == id)
-                        .map(|(_, d)| d)
-                })
-            })
-    }
-
     pub(super) fn device_details_page(&mut self, ui: &mut egui::Ui) {
         let Some(id) = self.center_ui.detail_id.clone() else {
             self.center_ui.close_details();
             return;
         };
-        let Some(device) = self.detail_device(&id).cloned() else {
+        let Some(device) = self.device_by_id(&id).cloned() else {
             self.center_ui.close_details();
             return;
         };
@@ -491,8 +518,7 @@ impl DeviceCenterApp {
         // Renaming, removing and refreshing go through the server.
         let blocker = self.blocker();
         let reason = blocker.map(|b| b.reason());
-        let mut ports = false;
-        let mut files = false;
+        let mut selected_action = None;
         let mut diagnostics = false;
         let controller_id = self
             .devices
@@ -507,15 +533,14 @@ impl DeviceCenterApp {
                     list.current_device.device_id != id && list.with_capability(&id, cap).is_ok()
                 })
         };
-        let has_files = holds(farwing_protocol::caps::FILES);
-        let has_ports = holds(farwing_protocol::caps::PORTS);
+        let has_files = holds(DeviceTool::Files.capability());
+        let has_ports = holds(DeviceTool::Ports.capability());
         let has_diagnostics = holds(farwing_protocol::caps::DIAGNOSTICS)
             && device.platform == farwing_protocol::Platform::Windows;
         // Its owner lets others see its cameras, and this account may.
         let has_camera = holds(farwing_protocol::caps::CAMERA)
             && device.policy.camera
             && device.platform == farwing_protocol::Platform::Windows;
-        let mut camera = false;
         let (header, _) = ui.allocate_exact_size(vec2(viewport.x, 48.0), Sense::hover());
         let mut header_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -619,8 +644,6 @@ impl DeviceCenterApp {
         } else {
             &device.version_name
         };
-        let mut connect = None;
-        let mut audio_only = false;
         let mut edit = None;
         let mut power = None;
         let mut exit_account = false;
@@ -659,7 +682,9 @@ impl DeviceCenterApp {
             // Own devices keep diagnostics with device management below.
             let row_diagnostics = has_diagnostics && !owned;
             let power_y = card_y + card_h + 16.0;
-            let info_y = if has_power || has_ports || has_files || row_diagnostics || viewing || has_camera {
+            let buttons = 2 * usize::from(has_power)
+                + [has_ports, has_files, row_diagnostics, viewing, has_camera].into_iter().filter(|&v| v).count();
+            let info_y = if buttons != 0 {
                 power_y + theme::CONTROL_HEIGHT + 24.0
             } else {
                 card_y + card_h + 24.0
@@ -769,172 +794,85 @@ impl DeviceCenterApp {
                 let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
                 let issue = self.viewer_action_issue(&device);
                 button_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    connect = super::device_list::connection_buttons(ui, issue.as_deref());
+                    selected_action = super::device_list::connection_buttons(ui, issue.as_deref())
+                        .map(|view_only| DeviceAction::Connect { view_only });
                 });
             }
-            let power_actions = [
-                if device.is_connected() {
-                    crate::account::power::PowerAction::Shutdown
-                } else {
-                    crate::account::power::PowerAction::Wake
-                },
-                crate::account::power::PowerAction::Reboot,
-            ];
-            let power_count = if has_power { power_actions.len() } else { 0 };
-            // Row order: power, ports, files, diagnostics, audio only.
-            let ports_at = power_count;
-            let files_at = ports_at + usize::from(has_ports);
-            let diagnostics_at = files_at + usize::from(has_files);
-            let viewing_at = diagnostics_at + usize::from(row_diagnostics);
-            let camera_at = viewing_at + usize::from(viewing);
-            let action_count = camera_at + usize::from(has_camera);
-            let gap = 16.0;
-            let button_w = (card.width() - action_count.saturating_sub(1) as f32 * gap)
-                / action_count.max(1) as f32;
-            if has_power {
-                for (i, action) in power_actions.into_iter().enumerate() {
-                    let rect = egui::Rect::from_min_size(
-                        at(pad + i as f32 * (button_w + gap), power_y),
-                        vec2(button_w, theme::CONTROL_HEIGHT),
+            if buttons != 0 {
+                let gap = 16.0;
+                let width = (card.width() + gap) / buttons as f32 - gap;
+                let size = vec2(width, theme::CONTROL_HEIGHT);
+                let mut x = pad;
+                let mut next_button = || {
+                    let rect = egui::Rect::from_min_size(at(x, power_y), size);
+                    x += width + gap;
+                    ui.new_child(egui::UiBuilder::new().max_rect(rect))
+                };
+                if has_power {
+                    use crate::account::power::PowerAction::{Reboot, Shutdown, Wake};
+                    let switch = if device.is_connected() { Shutdown } else { Wake };
+                    for (action, glyph) in [(switch, Glyph::Power), (Reboot, Glyph::Restart)] {
+                        let issue = self.power_available(&device, action).err();
+                        let button = detail_button(
+                            &mut next_button(),
+                            action.label(),
+                            glyph,
+                            issue.is_none(),
+                            size,
+                            ButtonTone::Normal,
+                        );
+                        if button.clicked() {
+                            power = Some(action);
+                        }
+                        if let Some(issue) = issue {
+                            button.on_disabled_hover_text(issue.to_string());
+                        }
+                    }
+                }
+                for (tool, visible) in [(DeviceTool::Ports, has_ports), (DeviceTool::Files, has_files)] {
+                    if visible
+                        && tool.button(
+                            &mut next_button(),
+                            &device,
+                            &controller_id,
+                            self.logout_pending,
+                            Some(width),
+                        )
+                    {
+                        selected_action = Some(DeviceAction::Tool(tool));
+                    }
+                }
+                if row_diagnostics {
+                    diagnostics |= diagnostics_button(
+                        &mut next_button(),
+                        size,
+                        &controller_id,
+                        &id,
+                        diagnostic_state.as_ref(),
+                        &device,
                     );
-                    let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                    let issue = self.power_available(&device, action).err();
-                    let button = detail_button(
-                        &mut button_ui,
-                        action.label(),
-                        if action == crate::account::power::PowerAction::Reboot {
-                            Glyph::Restart
-                        } else {
-                            Glyph::Power
-                        },
-                        issue.is_none(),
-                        rect.size(),
-                        ButtonTone::Normal,
-                    );
+                }
+                for (visible, action, label, glyph) in [
+                    (viewing, DeviceAction::Audio, text.audio_only, Glyph::Headphones),
+                    (has_camera, DeviceAction::Camera, t().camera.menu_title, Glyph::Camera),
+                ] {
+                    if !visible {
+                        continue;
+                    }
+                    let issue = if matches!(action, DeviceAction::Camera) {
+                        self.connection_issue(&device).err()
+                    } else {
+                        self.viewer_action_issue(&device)
+                    };
+                    let enabled = !self.mutation_pending && !self.logout_pending && issue.is_none();
+                    let button =
+                        detail_button(&mut next_button(), label, glyph, enabled, size, ButtonTone::Normal);
                     if button.clicked() {
-                        power = Some(action);
+                        selected_action = Some(action);
                     }
                     if let Some(issue) = issue {
-                        button.on_disabled_hover_text(issue.to_string());
+                        button.on_disabled_hover_text(issue);
                     }
-                }
-            }
-            if has_files {
-                let file_rect = egui::Rect::from_min_size(
-                    at(pad + files_at as f32 * (button_w + gap), power_y),
-                    vec2(button_w, theme::CONTROL_HEIGHT),
-                );
-                let transferring = self.devices.as_ref().is_some_and(|list| {
-                    crate::features::file_transfer::service::is_transferring(
-                        &list.current_device.device_id,
-                        &id,
-                    )
-                });
-                let mut file_ui = ui.new_child(egui::UiBuilder::new().max_rect(file_rect));
-                files = detail_button(
-                    &mut file_ui,
-                    text.file_transfer,
-                    Glyph::Files,
-                    !self.logout_pending
-                        && device.is_connected()
-                        && device.controllable
-                        && device.controlled_support,
-                    file_rect.size(),
-                    if transferring {
-                        ButtonTone::Primary
-                    } else {
-                        ButtonTone::Normal
-                    },
-                )
-                .clicked();
-            }
-            if row_diagnostics {
-                let rect = egui::Rect::from_min_size(
-                    at(pad + diagnostics_at as f32 * (button_w + gap), power_y),
-                    vec2(button_w, theme::CONTROL_HEIGHT),
-                );
-                let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                diagnostics |= diagnostics_button(
-                    &mut button_ui,
-                    rect.size(),
-                    &controller_id,
-                    &id,
-                    diagnostic_state.as_ref(),
-                    &device,
-                );
-            }
-            if has_ports {
-                let rect = egui::Rect::from_min_size(
-                    at(pad + ports_at as f32 * (button_w + gap), power_y),
-                    vec2(button_w, theme::CONTROL_HEIGHT),
-                );
-                let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                let service = self.devices.as_ref().and_then(|list| {
-                    crate::features::port_mapping::service::status(
-                        &list.current_device.device_id,
-                        &id,
-                    )
-                });
-                let running = service.as_ref().is_some_and(|s| s.enabled);
-                ui.ctx().request_repaint_after(Duration::from_millis(200));
-                let available = !self.logout_pending
-                    && (service.is_some()
-                        || (device.is_connected()
-                            && device.controllable
-                            && device.controlled_support));
-                ports = detail_button(
-                    &mut button_ui,
-                    text.port_forwarding,
-                    Glyph::PortMapping,
-                    available,
-                    rect.size(),
-                    if running {
-                        ButtonTone::Primary
-                    } else {
-                        ButtonTone::Normal
-                    },
-                )
-                .on_disabled_hover_text(text.offline_or_not_allowed)
-                .clicked();
-            }
-            if viewing {
-                let rect = egui::Rect::from_min_size(
-                    at(pad + viewing_at as f32 * (button_w + gap), power_y),
-                    vec2(button_w, theme::CONTROL_HEIGHT),
-                );
-                let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                let issue = self.viewer_action_issue(&device);
-                let button = detail_button(
-                    &mut button_ui,
-                    text.audio_only,
-                    Glyph::Headphones,
-                    !self.mutation_pending && !self.logout_pending && issue.is_none(),
-                    rect.size(),
-                    ButtonTone::Normal,
-                );
-                audio_only = button.clicked();
-                if let Some(issue) = issue {
-                    button.on_disabled_hover_text(issue);
-                }
-            }
-            if has_camera {
-                let rect = egui::Rect::from_min_size(
-                    at(pad + camera_at as f32 * (button_w + gap), power_y),
-                    vec2(button_w, theme::CONTROL_HEIGHT),
-                );
-                let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                let issue = self.connection_issue(&device).err();
-                let button = detail_button(
-                    &mut button_ui,
-                    t().camera.menu_title,
-                    Glyph::Camera,
-                    !self.mutation_pending && !self.logout_pending && issue.is_none(),
-                    rect.size(),
-                    ButtonTone::Normal,
-                );
-                camera = button.clicked();
-                if let Some(issue) = issue {
-                    button.on_disabled_hover_text(issue);
                 }
             }
             let left = card.left() + 12.0;
@@ -1098,18 +1036,8 @@ impl DeviceCenterApp {
         if diagnostics {
             self.fetch_diagnostics(device.clone());
         }
-        if ports {
-            self.open_port_mapping(id.clone());
-        }
-        if files {
-            self.open_file_transfer(id.clone());
-        }
-        if connect.is_some() || audio_only {
-            self.selected_device_id = Some(id);
-            self.start_viewer_mode(connect.unwrap_or(true), audio_only);
-        } else if camera {
-            self.selected_device_id = Some(id);
-            self.start_camera_viewer();
+        if let Some(action) = selected_action {
+            self.device_action(id, action);
         }
         if let Some(action) = edit {
             self.center_ui.edit = Some(DeviceEdit {

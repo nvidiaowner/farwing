@@ -388,7 +388,6 @@ impl Center {
         // Transfers are not tied to a participant: only end the only one.
         let disconnect = status_snapshot
             .as_ref()
-            .filter(|s| s.connections.len() <= 1)
             .and_then(|s| s.disconnect_target())
             .map(str::to_owned);
         let mut items = Vec::new();

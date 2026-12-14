@@ -209,17 +209,11 @@ impl DeviceCenterApp {
                             .find(|d| d.connect_id == id)
                     })
                     .map(|d| d.publisher_device_id.clone());
-                if let Some(session) = self.viewers.active.iter().find(|s| {
-                    s.key == super::viewing::Key::Assistance(id.clone())
-                        || publisher_id
-                            .as_ref()
-                            .is_some_and(|p| s.device_id.as_ref() == Some(p))
-                }) {
-                    if !session.closing {
-                        session.handle.request_control_mode(!view_only);
-                        session.handle.request_audio_only(false);
-                        session.handle.focus();
-                    }
+                if self.viewers.reuse(
+                    &viewing::Key::Assistance(id.clone()),
+                    publisher_id.as_deref(),
+                    ConnectionMediaOptions { view_only, ..self.media },
+                ) {
                     return;
                 }
                 self.assist.view_only = view_only;
@@ -338,9 +332,8 @@ impl DeviceCenterApp {
         let alias = saved
             .map(|d| d.title().to_owned())
             .unwrap_or_else(|| crate::session::controller::assist_target_label(&pending.id));
-        let publisher_id = pending.publisher_id;
-        request.expected_publisher_id = publisher_id.clone();
-        self.spawn_viewer_with(alias, publisher_id, Some(request), ConnectionMediaOptions {
+        request.expected_publisher_id = pending.publisher_id;
+        self.spawn_viewer(alias, viewing::Target::Assistance(request), ConnectionMediaOptions {
             view_only: pending.view_only,
             ..self.media
         });

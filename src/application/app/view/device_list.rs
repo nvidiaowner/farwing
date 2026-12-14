@@ -100,8 +100,11 @@ fn paint_row(
     background: Color32,
     actions: impl FnOnce(&mut egui::Ui),
 ) -> bool {
+    // Narrow windows and shared devices need a full line for identity and grants.
+    let stacked = ui.available_width() < 860.0 || row.grants.is_some();
+    let height = if stacked { HEIGHT + 40.0 } else { HEIGHT };
     let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click());
+        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
     if ui.is_rect_visible(rect) {
         let fill = if row.selected {
             theme::selected_color()
@@ -126,23 +129,26 @@ fn paint_row(
         let mut buttons = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(egui::Rect::from_min_max(
-                    egui::pos2(tile.right() + 200.0, rect.top()),
+                    egui::pos2(tile.right() + 14.0, if stacked { rect.bottom() - 54.0 } else { rect.top() }),
                     egui::pos2(rect.right() - 14.0, rect.bottom()),
                 ))
                 .layout(egui::Layout::right_to_left(Align::Center)),
         );
         buttons.spacing_mut().item_spacing.x = 8.0;
         actions(&mut buttons);
-        let text_right = buttons.min_rect().left() - 16.0;
+        let text_right = if stacked { rect.right() - 14.0 } else { buttons.min_rect().left() - 16.0 };
         let mut text = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(
-            egui::pos2(tile.right() + 14.0, rect.top() + 14.0),
-            egui::pos2(text_right.max(tile.right() + 120.0), rect.bottom() - 10.0),
+            egui::pos2(tile.right() + 14.0, rect.top() + 8.0),
+            egui::pos2(text_right, rect.top() + HEIGHT - 8.0),
         )));
-        text.spacing_mut().item_spacing.y = 6.0;
+        text.shrink_clip_rect(text.max_rect());
+        text.spacing_mut().item_spacing.y = 2.0;
         text.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.add(egui::Label::new(RichText::new(row.title).strong()).truncate())
-                .on_hover_text(row.title);
+            ui.allocate_ui(vec2(ui.available_width() * 0.55, 22.0), |ui| {
+                ui.add(egui::Label::new(RichText::new(row.title).strong()).truncate())
+                    .on_hover_text(row.title);
+            });
             if let Some((status, color)) = row.status {
                 let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
                 ui.painter().circle_filled(dot.center(), 3.0, color);
@@ -157,7 +163,7 @@ fn paint_row(
         });
         text.add(
             egui::Label::new(RichText::new(row.detail).size(theme::SMALL).color(muted_color())).truncate(),
-        );
+        ).on_hover_text(row.detail);
     }
     response.clicked()
 }

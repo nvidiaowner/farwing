@@ -60,12 +60,6 @@ impl Packet {
     }
 }
 
-/// Whether `bytes` is a file-transfer frame (`FILE`, or `TRANSFER`/`FLOW` of
-/// a file stream).
-pub(crate) fn claims(bytes: &[u8]) -> bool {
-    wire::claims(bytes)
-}
-
 /// Whether an outgoing packet reports a failure; those still reach a
 /// controller whose permission was just revoked.
 pub(crate) fn is_failure(packet: &Packet) -> bool {
@@ -245,7 +239,7 @@ impl Engine {
     }
 
     /// Handle one frame from the controller. Never waits for disk work.
-    pub async fn receive(&mut self, bytes: &[u8]) -> Result<()> {
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<()> {
         self.reap();
         let Some(frame) = wire::classify(bytes)? else {
             return Ok(());
@@ -258,6 +252,7 @@ impl Engine {
                 };
                 let accounted = super::lock(&active.shared.window).receive(chunk, |chunk| {
                     let _ = active.events.send(Event::Chunk(chunk));
+                    Ok(())
                 });
                 if let Err(error) = accounted {
                     *super::lock(&active.shared.fault) = Some((t().features.transfer_controller_exceeded_window)(&error.to_string()));
@@ -506,13 +501,13 @@ mod tests {
     }
 
     impl Controller {
-        async fn send(&mut self, frame: &[u8]) {
-            self.engine.receive(frame).await.unwrap();
+        fn send(&mut self, frame: &[u8]) {
+            self.engine.receive(frame).unwrap();
         }
-        async fn request(&mut self, body: Body) -> u32 {
+        fn request(&mut self, body: Body) -> u32 {
             self.requests += 1;
             for frame in wire::request(self.requests, body) {
-                self.send(&frame).await;
+                self.send(&frame);
             }
             self.requests
         }
@@ -593,28 +588,24 @@ mod tests {
         let (_, folder, items) =
             storage::scan(&source, &CancellationToken::new()).unwrap();
         let key = uuid::Uuid::new_v4().to_string();
-        let id = c
-            .request(Body::Upload(wire::Upload {
-                transfer: 1,
-                dir: destination.to_string_lossy().into_owned(),
-                folder: folder.clone(),
-                items: items.iter().map(wire::Item::from).collect(),
-                conflict: wire::conflict::RENAME,
-                key: key.clone(),
-            }))
-            .await;
+        let id = c.request(Body::Upload(wire::Upload {
+            transfer: 1,
+            dir: destination.to_string_lossy().into_owned(),
+            folder: folder.clone(),
+            items: items.iter().map(wire::Item::from).collect(),
+            conflict: wire::conflict::RENAME,
+            key: key.clone(),
+        }));
         let Body::Plan(plan) = c.answer(id).await else {
             panic!("plan expected")
         };
         assert_eq!(plan.items.len(), items.len());
         assert!(plan.items.iter().all(|p| p.offset == 0 && !p.skip));
-        let id = c
-            .request(Body::UploadStart(wire::UploadStart {
-                paths: 0,
-                transfer: 1,
-                offsets: vec![0; items.len()],
-            }))
-            .await;
+        let id = c.request(Body::UploadStart(wire::UploadStart {
+            paths: 0,
+            transfer: 1,
+            offsets: vec![0; items.len()],
+        }));
         assert!(matches!(c.answer(id).await, Body::Done(_)));
         let mut credit = Credit::new(INITIAL_WINDOW);
         let mut saved = 0;
@@ -651,8 +642,7 @@ mod tests {
                     data: bytes::Bytes::copy_from_slice(&data[position..position + len]),
                     last,
                     entry: entry as u32,
-                }))
-                .await;
+                }));
                 position += len;
                 if last {
                     break;
@@ -691,26 +681,22 @@ mod tests {
         assert_eq!(leftovers, 0);
 
         // ----------------------------------------------------- download
-        let id = c
-            .request(Body::Download(wire::Download {
-                transfer: 2,
-                paths: vec![received.to_string_lossy().into_owned()],
-                key: uuid::Uuid::new_v4().to_string(),
-            }))
-            .await;
+        let id = c.request(Body::Download(wire::Download {
+            transfer: 2,
+            paths: vec![received.to_string_lossy().into_owned()],
+            key: uuid::Uuid::new_v4().to_string(),
+        }));
         let Body::Manifest(manifest) = c.answer(id).await else {
             panic!("manifest expected")
         };
         assert_eq!(manifest.folder, "tree");
         assert_eq!(manifest.items.len(), items.len());
-        let id = c
-            .request(Body::DownloadStart(wire::DownloadStart {
-                paths: 0,
-                dual_lane: false,
-                transfer: 2,
-                items: vec![Default::default(); manifest.items.len()],
-            }))
-            .await;
+        let id = c.request(Body::DownloadStart(wire::DownloadStart {
+            paths: 0,
+            dual_lane: false,
+            transfer: 2,
+            items: vec![Default::default(); manifest.items.len()],
+        }));
         let Body::Accepted(accepted) = c.answer(id).await else {
             panic!("accepted expected")
         };
@@ -729,14 +715,14 @@ mod tests {
                     assert!(withheld && window.received() == INITIAL_WINDOW);
                     withheld = false;
                     let credit = window.deliver(INITIAL_WINDOW as usize).expect("a grant");
-                    c.send(&wire::flow(2, credit)).await;
+                    c.send(&wire::flow(2, credit));
                     continue;
                 }
             };
             let received = window.received();
             window.receive(received, chunk.data.len()).expect("within credit");
             if !withheld && let Some(credit) = window.deliver(chunk.data.len()) {
-                c.send(&wire::flow(2, credit)).await;
+                c.send(&wire::flow(2, credit));
             }
             let entry = chunk.entry as usize;
             assert_eq!(chunk.offset as usize, files[entry].len());
@@ -752,18 +738,14 @@ mod tests {
         assert!(manifest.items[empty].dir && files[empty].is_empty());
 
         // ----------------------------------------- management and errors
-        let id = c
-            .request(Body::MakeDir(wire::MakeDir {
-                parent: received.to_string_lossy().into_owned(),
-                name: "sub".into(),
-            }))
-            .await;
+        let id = c.request(Body::MakeDir(wire::MakeDir {
+            parent: received.to_string_lossy().into_owned(),
+            name: "sub".into(),
+        }));
         assert!(matches!(c.result(id).await, Err(f) if f.code == wire::code::EXISTS));
-        let id = c
-            .request(Body::List(wire::List {
-                path: received.to_string_lossy().into_owned(),
-            }))
-            .await;
+        let id = c.request(Body::List(wire::List {
+            path: received.to_string_lossy().into_owned(),
+        }));
         let Body::Listing(listing) = c.answer(id).await else {
             panic!("listing expected")
         };
@@ -779,10 +761,10 @@ mod tests {
             }),
         )
         .remove(0);
-        let failed = failure(&c.engine.receive(&frame).await.unwrap_err());
+        let failed = failure(&c.engine.receive(&frame).unwrap_err());
         assert_eq!(failed.code, wire::code::CANCELLED);
         assert_eq!(reject(&frame, &failed).len(), 1);
-        assert!(c.engine.receive(b"not a frame").await.is_ok());
+        assert!(c.engine.receive(b"not a frame").is_ok());
         c.engine.close().await;
         let _ = std::fs::remove_dir_all(base);
     }

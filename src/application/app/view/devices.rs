@@ -21,46 +21,47 @@ pub(super) struct ListUi {
     others_open: bool,
 }
 
-struct Entry {
-    device: DeviceInfo,
-    current: bool,
-    viewing: bool,
-    connect_issue: Option<String>,
-    status: crate::application::app::device_status::DeviceStatus,
-}
-
-enum Action {
+pub(super) enum DeviceAction {
     Details,
     Connect { view_only: bool },
     Audio,
+    Camera,
+    Tool(DeviceTool),
 }
 
 impl DeviceCenterApp {
-    fn device_entries(&self) -> Option<Vec<Entry>> {
-        // Friends' devices are listed under each friend.
-        let devices = self
-            .devices
-            .as_ref()?
-            .devices
-            .iter()
-            .filter(|d| self.show_in_watching_list(d));
-        Some(
-            devices
-                .map(|device| {
-                    let id = device.device_id.as_str();
-                    Entry {
-                        device: device.clone(),
-                        current: self
-                            .catalog
-                            .as_ref()
-                            .is_some_and(|c| c.groups.current_device_id == id),
-                        viewing: self.is_viewing_target(id),
-                        connect_issue: self.viewer_action_issue(device),
-                        status: self.device_status(device),
-                    }
-                })
-                .collect(),
-        )
+    pub(super) fn device_action(&mut self, id: String, action: DeviceAction) {
+        let mut options = self.media;
+        match action {
+            DeviceAction::Details => return self.open_details(id),
+            DeviceAction::Tool(tool) => return self.open_tool(&id, tool),
+            DeviceAction::Connect { view_only } => {
+                options.view_only = view_only;
+                options.audio_only = false;
+            }
+            DeviceAction::Audio => {
+                options.view_only = true;
+                options.audio_only = true;
+            }
+            DeviceAction::Camera => options.camera_only = true,
+        }
+        self.selected_device_id = Some(id.clone());
+        if self.logout_pending || self.mutation_pending {
+            return;
+        }
+        let Some(device) = self.device_by_id(&id) else {
+            self.status = StatusMessage::warning(t().app.no_device_selected);
+            return;
+        };
+        if !options.camera_only && !self.is_viewing_target(&id) {
+            self.status = StatusMessage::warning(t().app.device_not_viewable);
+            return;
+        }
+        if let Err(message) = self.connection_issue(device) {
+            self.status = StatusMessage::warning(message);
+            return;
+        }
+        self.spawn_viewer(display_alias(device).to_owned(), viewing::Target::Device(id), options);
     }
 
     /// The account's devices that are not offered for connecting: this
@@ -82,7 +83,6 @@ impl DeviceCenterApp {
 
     /// The "我的设备" tab of the device page: this account's computers.
     pub(super) fn own_devices_tab(&mut self, ui: &mut egui::Ui) {
-        let rows = self.device_entries();
         let text = &t().center;
         self.alert(ui);
         crate::ui::controls::observe_notice(
@@ -92,34 +92,36 @@ impl DeviceCenterApp {
             crate::ui::controls::DialogIcon::Warning,
             self.catalog_error.as_deref(),
         );
-        let Some(mut rows) = rows else {
+        let Some(list) = &self.devices else {
             match self.blocker() {
                 Some(blocker) => self.blocked_state(ui, blocker),
                 None => device_list::empty(ui, text.loading_devices),
             }
             return;
         };
+        let mut rows: Vec<_> = list.devices.iter()
+            .filter(|device| self.show_in_watching_list(device))
+            .collect();
         {
-            let all: Vec<&DeviceInfo> = rows.iter().map(|e| &e.device).collect();
             let state = &mut self.center_ui.device_list.mine;
             device_list::toolbar(ui, &mut state.search, |ui| {
                 Order::combo(ui, "mine-order", &mut state.order);
-                StateFilter::combo(ui, "mine-filter", &mut state.filter, &all);
+                StateFilter::combo(ui, "mine-filter", &mut state.filter, &rows);
             });
         }
         let count = rows.len();
         let state = &self.center_ui.device_list.mine;
         let query = state.search.trim().to_lowercase();
         let (filter, order) = (state.filter, state.order);
-        rows.retain(|e| {
-            let d = &e.device;
+        rows.retain(|d| {
             filter.keeps(d)
                 && device_list::matches(
                     &query,
                     &[display_alias(d), &d.device_id, &d.platform_label(), &d.version_name],
                 )
         });
-        rows.sort_by(|a, b| order.compare(&a.device, &b.device));
+        rows.sort_by(|a, b| order.compare(a, b));
+        let rows: Vec<_> = rows.into_iter().cloned().collect();
         let others = self.other_devices();
         let mut picked = None;
         crate::ui::controls::page_scroll("device-list").show(ui, |ui| {
@@ -133,36 +135,20 @@ impl DeviceCenterApp {
                     },
                 );
             }
-            for entry in &rows {
-                let selected = self.selected_device_id.as_deref() == Some(&entry.device.device_id);
-                if let Some(action) = ui
-                    .push_id(&entry.device.device_id, |ui| {
-                        own_row(ui, entry, selected, &mut self.center_ui.wallpapers)
-                    })
-                    .inner
-                {
-                    picked = Some((entry.device.device_id.clone(), action));
+            for device in &rows {
+                if let Some(action) = self.account_row(ui, device, false, false) {
+                    picked = Some((device.device_id.clone(), action));
                 }
             }
             if !others.is_empty() {
                 ui.add_space(10.0);
                 if let Some(id) = self.other_devices_section(ui, &others) {
-                    picked = Some((id, Action::Details));
+                    picked = Some((id, DeviceAction::Details));
                 }
             }
         });
         if let Some((id, action)) = picked {
-            match action {
-                Action::Details => self.open_details(id),
-                Action::Connect { view_only } => {
-                    self.selected_device_id = Some(id);
-                    self.start_viewer_mode(view_only, false);
-                }
-                Action::Audio => {
-                    self.selected_device_id = Some(id);
-                    self.start_viewer_mode(true, true);
-                }
-            }
+            self.device_action(id, action);
         }
     }
 
@@ -273,64 +259,75 @@ pub(super) fn detail_line(device: &DeviceInfo) -> String {
     )
 }
 
-fn own_row(
-    ui: &mut egui::Ui,
-    entry: &Entry,
-    selected: bool,
-    wallpapers: &mut crate::application::wallpaper::Wallpapers,
-) -> Option<Action> {
-    let device = &entry.device;
-    let texture = wallpapers.texture(ui.ctx(), &device.device_id, &device.wallpaper_url);
-    let text = &t().center;
-    let chips: Vec<(&str, Color32)> = if entry.current {
-        vec![(text.page_this_device, theme::accent_color())]
-    } else {
-        Vec::new()
-    };
-    let detail = detail_line(device);
-    let mut action = None;
-    let clicked = device_list::row(
-        ui,
-        &device_list::Row {
+impl DeviceCenterApp {
+    /// A computer from this account or a friend's grant, including the friend card.
+    pub(super) fn account_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        device: &DeviceInfo,
+        on_lan: bool,
+        inset: bool,
+    ) -> Option<DeviceAction> {
+        let id = &device.device_id;
+        let status = self.device_status(device);
+        let issue = self.viewer_action_issue(device);
+        let texture = self.center_ui.wallpapers.texture(ui.ctx(), id, &device.wallpaper_url);
+        let chips = on_lan.then(|| (t().center.on_lan, green_color()));
+        let row = device_list::Row {
             title: display_alias(device),
-            tile: Tile::Wallpaper {
-                texture: texture.as_ref(),
-                platform: device.platform,
-            },
-            status: Some((entry.status.label(), entry.status.color())),
-            chips: &chips,
-            grants: None,
-            detail: &detail,
-            selected,
-        },
-        |ui| {
-            if entry.viewing {
-                if let Some(view_only) = device_list::connection_buttons(ui, entry.connect_issue.as_deref()) {
-                    action = Some(Action::Connect { view_only });
-                }
+            tile: Tile::of(texture.as_ref(), device.platform),
+            status: Some((status.label(), status.color())),
+            chips: chips.as_slice(),
+            grants: device.is_shared().then_some(&device.granted),
+            detail: &detail_line(device),
+            selected: self.selected_device_id.as_ref() == Some(id),
+        };
+        let mut action = None;
+        let actions = |ui: &mut egui::Ui| {
+            if let Some(view_only) = device_list::connection_buttons(ui, issue.as_deref()) {
+                action = Some(DeviceAction::Connect { view_only });
+            }
+            if !device.is_shared() {
                 let audio = ui
-                    .add_enabled_ui(entry.connect_issue.is_none(), |ui| {
+                    .add_enabled_ui(issue.is_none(), |ui| {
                         crate::ui::controls::audio_output_button(
                             ui,
-                            text.audio_only_connect,
-                            crate::ui::theme::CONTROL_HEIGHT,
+                            t().center.audio_only_connect,
+                            theme::CONTROL_HEIGHT,
                         )
                     })
                     .inner;
-                if let Some(issue) = &entry.connect_issue {
-                    audio.clone().on_disabled_hover_text(issue);
-                }
                 if audio.clicked() {
-                    action = Some(Action::Audio);
+                    action = Some(DeviceAction::Audio);
+                }
+                if let Some(reason) = issue {
+                    audio.on_disabled_hover_text(reason);
                 }
             }
-            if ui
-                .add(crate::ui::controls::secondary(t().common.details))
-                .clicked()
+            if device.platform.is_desktop()
+                && let Some(list) = &self.devices
             {
-                action = Some(Action::Details);
+                for tool in [DeviceTool::Ports, DeviceTool::Files] {
+                    if (!device.is_shared() || device.granted(tool.capability()))
+                        && tool.button(ui, device, &list.current_device.device_id, self.logout_pending, None)
+                    {
+                        action = Some(DeviceAction::Tool(tool));
+                    }
+                }
             }
-        },
-    );
-    action.or_else(|| clicked.then_some(Action::Details))
+            if ui.add(crate::ui::controls::secondary(t().common.details)).clicked() {
+                action = Some(DeviceAction::Details);
+            }
+        };
+        let clicked = ui
+            .push_id(id, |ui| {
+                if inset {
+                    device_list::inset_row(ui, &row, actions)
+                } else {
+                    device_list::row(ui, &row, actions)
+                }
+            })
+            .inner;
+        action.or_else(|| clicked.then_some(DeviceAction::Details))
+    }
 }

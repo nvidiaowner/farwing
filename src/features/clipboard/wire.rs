@@ -103,6 +103,9 @@ pub(crate) struct ReadFile {
     pub length: u32,
     #[prost(uint32, tag = "5")]
     pub stream: u32,
+    /// The requester accepts sequenced chunks on the independent file peers.
+    #[prost(bool, tag = "6")]
+    pub independent: bool,
 }
 
 /// Push: the receiver no longer reads the files of `offer`.
@@ -243,6 +246,16 @@ pub(crate) fn decode(header: &Header, body: &[u8]) -> Result<Received> {
         (id, false) => Received::Request(id, message),
         (id, true) => Received::Response(id, message),
     })
+}
+
+/// A ReadFile request fits one session frame. Only the controller can
+/// negotiate file peers, before it asks the host for the first large block.
+pub(super) fn independent_read(bytes: &[u8]) -> bool {
+    let Ok((header, body)) = peer::decode(bytes) else { return false };
+    header.flags == 0 && header.request_id != 0 && matches!(
+        decode(&header, body),
+        Ok(Received::Request(_, Body::ReadFile(read))) if read.independent
+    )
 }
 
 /// Whether `bytes` is a `CLIPBOARD` frame.

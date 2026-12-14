@@ -1,18 +1,14 @@
-//! File-only relay connection and ordering across the direct and relayed lanes.
+//! File-only peers and ordering across the direct and relayed lanes.
 use super::storage::MAX_FILES;
 use crate::i18n::t;
 use crate::transport::{
-    outbox,
+    nat, outbox,
     rtc::ConnectionCore,
     transfer::{CHUNK, Chunk, MAX_WINDOW, Window},
 };
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use std::{
-    collections::BTreeMap,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::Notify;
 use webrtc::{
     api::APIBuilder,
@@ -21,7 +17,7 @@ use webrtc::{
         data_channel_state::RTCDataChannelState,
     },
     ice::network_type::NetworkType,
-    ice_transport::ice_server::RTCIceServer,
+    ice_transport::{ice_candidate_type::RTCIceCandidateType, ice_server::RTCIceServer},
     peer_connection::{
         RTCPeerConnection, configuration::RTCConfiguration,
         policy::ice_transport_policy::RTCIceTransportPolicy,
@@ -88,34 +84,33 @@ pub(crate) struct ReceiveWindow {
 }
 
 impl ReceiveWindow {
-    pub(crate) fn receive(&mut self, chunk: Chunk, mut deliver: impl FnMut(Chunk)) -> Result<()> {
-        let next = self
-            .next
-            .get_or_insert(if chunk.sequence == 0 { 0 } else { 1 });
-        let ordered = *next == 0;
-        ensure!(
-            (ordered && chunk.sequence == 0)
-                || (!ordered
-                    && chunk.sequence >= *next
-                    && !self.waiting.contains_key(&chunk.sequence)
-                    && (chunk.sequence == *next
-                        || self.waiting.len() < MAX_FILES + MAX_WINDOW as usize / CHUNK)),
-            "{}",
-            t().session.transfer_not_contiguous,
-        );
-        self.window
-            .receive(self.window.received(), chunk.data.len())?;
-        if ordered {
-            deliver(chunk);
-        } else if chunk.sequence == *next {
-            deliver(chunk);
-            *next += 1;
-            while let Some(chunk) = self.waiting.remove(next) {
-                deliver(chunk);
-                *next += 1;
-            }
-        } else {
+    pub(crate) fn receive(&mut self, chunk: Chunk, mut deliver: impl FnMut(Chunk) -> Result<()>) -> Result<()> {
+        // A legacy stream has no sequence numbers. A dual stream starts at
+        // one, even if the first packet we see arrived over the faster lane.
+        let next = self.next.get_or_insert(u64::from(chunk.sequence != 0));
+        let out_of_order = chunk.sequence != *next;
+        if out_of_order {
+            ensure!(
+                *next != 0
+                    && chunk.sequence > *next
+                    && self.waiting.len() < MAX_FILES + MAX_WINDOW as usize / CHUNK
+                    && !self.waiting.contains_key(&chunk.sequence),
+                "{}",
+                t().session.transfer_not_contiguous,
+            );
+        }
+        self.window.receive(self.window.received(), chunk.data.len())?;
+        if out_of_order {
             self.waiting.insert(chunk.sequence, chunk);
+        } else {
+            deliver(chunk)?;
+            if *next != 0 {
+                *next += 1;
+                while let Some(chunk) = self.waiting.remove(next) {
+                    deliver(chunk)?;
+                    *next += 1;
+                }
+            }
         }
         Ok(())
     }
@@ -133,6 +128,17 @@ pub(crate) enum Paths {
     Direct = 1,
     Relay = 2,
     Both = 3,
+}
+
+impl Paths {
+    pub(super) fn available(direct: bool, relay: bool) -> Option<Self> {
+        match (direct, relay) {
+            (true, true) => Some(Self::Both),
+            (true, false) => Some(Self::Direct),
+            (false, true) => Some(Self::Relay),
+            (false, false) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -155,42 +161,60 @@ impl FilePeers {
         }
     }
 
+    /// A peer that never opened cannot notify the host of a close. Retire it
+    /// on the host's existing tick once its setup window has elapsed.
+    pub(crate) fn prune(&mut self) {
+        for slot in [&mut self.direct, &mut self.relay] {
+            slot.take_if(|peer| match peer.channel.ready_state() {
+                RTCDataChannelState::Open => false,
+                RTCDataChannelState::Connecting => tokio::time::Instant::now() >= peer.connect_by,
+                _ => true,
+            });
+        }
+    }
+
+    /// Clipboard file streams can share the peers of a simultaneous FILE
+    /// transfer. Only use the desktop when no independent path was established.
+    pub(crate) async fn send_clipboard(
+        &self,
+        sequence: u64,
+        desktop: &Arc<RTCDataChannel>,
+        frame: Bytes,
+        alive: impl Fn() -> bool,
+    ) -> Result<()> {
+        let Some(paths) = Paths::available(
+            self.direct.as_ref().is_some_and(|peer| peer.is_open()),
+            self.relay.as_ref().is_some_and(|peer| peer.is_open()),
+        ) else {
+            return outbox::send_while(desktop, frame, alive).await;
+        };
+        let lane = if sequence % 2 == 1 { Lane::PreferDirect } else { Lane::PreferRelay };
+        self.send(paths, lane, None, frame, alive).await
+    }
+
+    /// Only legacy transfers use the desktop channel as the primary lane.
     pub(crate) async fn send(
         &self,
         paths: Paths,
-        preference: Lane,
+        lane: Lane,
+        desktop: Option<&Arc<RTCDataChannel>>,
         frame: Bytes,
         alive: impl Fn() -> bool,
     ) -> Result<()> {
         let unavailable = t().features.transfer_data_channel_not_connected;
-        match paths {
-            Paths::Direct => outbox::send_while(
-                &self.direct.as_ref().context(unavailable)?.channel, frame, alive
-            ).await,
-            Paths::Relay => outbox::send_while(
-                &self.relay.as_ref().context(unavailable)?.channel, frame, alive
-            ).await,
-            Paths::Both => send_pair(
-                &self.direct.as_ref().context(unavailable)?.channel,
-                &self.relay.as_ref().context(unavailable)?.channel,
-                preference, frame, alive,
-            ).await,
-            Paths::Desktop => unreachable!("desktop frames are sent by the session transport"),
+        let relay = self.relay.as_ref().map(|peer| &peer.channel);
+        let primary = match paths {
+            Paths::Desktop => desktop,
+            Paths::Direct | Paths::Both => self.direct.as_ref().map(|peer| &peer.channel),
+            Paths::Relay => relay,
         }
-    }
-}
-
-pub(crate) async fn send_pair(
-    direct: &Arc<RTCDataChannel>,
-    relay: &Arc<RTCDataChannel>,
-    preference: Lane,
-    frame: Bytes,
-    alive: impl Fn() -> bool,
-) -> Result<()> {
-    match preference {
-        Lane::DirectOnly => outbox::send_while(direct, frame, alive).await,
-        Lane::PreferDirect => outbox::send_either(direct, relay, frame, alive).await,
-        Lane::PreferRelay => outbox::send_either(relay, direct, frame, alive).await,
+        .context(unavailable)?;
+        if lane == Lane::DirectOnly || matches!(paths, Paths::Direct | Paths::Relay) {
+            return outbox::send_while(primary, frame, alive).await;
+        }
+        let relay = relay.context(unavailable)?;
+        let (first, second) = if lane == Lane::PreferRelay { (relay, primary) } else { (primary, relay) };
+        outbox::send_either(first, second, frame, alive).await
     }
 }
 
@@ -198,14 +222,17 @@ pub(crate) async fn send_pair(
 /// session exchanges DTLS fingerprints, but never forwards independent data.
 pub(crate) struct LanePeer {
     kind: PeerKind,
+    nat: Option<nat::LocalNat>,
     connection: Arc<RTCPeerConnection>,
     pub(crate) channel: Arc<RTCDataChannel>,
     opened: Arc<Notify>,
+    connect_by: tokio::time::Instant,
     runtime: tokio::runtime::Handle,
 }
 
 impl LanePeer {
     pub(crate) async fn new(kind: PeerKind, mut servers: Vec<RTCIceServer>) -> Result<Arc<Self>> {
+        let connect_by = tokio::time::Instant::now() + SETUP_TIMEOUT;
         let direct = kind == PeerKind::Direct;
         let scheme = if direct { "stun:" } else { "turn" };
         for server in &mut servers {
@@ -215,7 +242,11 @@ impl LanePeer {
         ensure!(direct || !servers.is_empty(), "{}", t().features.network_no_relay);
         let mut settings = ConnectionCore::settings();
         settings.set_continual_gathering(false);
+        // This peer has one short setup window. Use its own ICE checks, not
+        // the desktop's multi-minute background probe actor or gateway leases.
         settings.set_probe_punching(false);
+        let nat = (direct && nat::settings::current().aggressive_punching)
+            .then(|| nat::discovery::cached().unwrap_or_default());
         if direct {
             settings.set_network_types(vec![NetworkType::Udp4, NetworkType::Udp6]);
         }
@@ -224,30 +255,23 @@ impl LanePeer {
             .build()
             .new_peer_connection(RTCConfiguration {
                 ice_servers: servers,
-                ice_transport_policy: if direct { RTCIceTransportPolicy::All } else { RTCIceTransportPolicy::Relay },
+                ice_transport_policy: if direct {
+                    RTCIceTransportPolicy::All
+                } else {
+                    RTCIceTransportPolicy::Relay
+                },
                 ..Default::default()
             })
             .await?;
-        let channel = connection
-            .create_data_channel(
-                if direct { "file-direct" } else { "file-relay" },
-                Some(RTCDataChannelInit {
-                    negotiated: Some(0),
-                    ..Default::default()
-                }),
-            )
-            .await?;
-        let opened = Arc::new(Notify::new());
-        let wake = opened.clone();
-        channel.on_open(Box::new(move || {
-            wake.notify_one();
-            Box::pin(async {})
-        }));
+        let label = if direct { "file-direct" } else { "file-relay" };
+        let (channel, opened) = negotiated_channel(&connection, label).await?;
         Ok(Arc::new(Self {
             kind,
+            nat,
             connection: Arc::new(connection),
             channel,
             opened,
+            connect_by,
             runtime: tokio::runtime::Handle::current(),
         }))
     }
@@ -257,10 +281,8 @@ impl LanePeer {
         receive: impl Fn(Bytes) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync + 'static,
     ) {
         self.channel.on_message(Box::new(move |message| {
-            use crate::protocol::peer::{FrameType, decode};
-            if decode(&message.data).is_ok_and(|(header, _)| {
-                matches!(header.frame_type(), Some(FrameType::Transfer | FrameType::Flow))
-            }) {
+            use crate::protocol::peer::{self, FrameType};
+            if peer::is_type(&message.data, &[FrameType::Transfer, FrameType::Flow]) {
                 receive(message.data)
             } else {
                 Box::pin(async {})
@@ -268,28 +290,28 @@ impl LanePeer {
         }));
     }
 
-    pub(crate) fn on_close(&self, mut close: impl FnMut() + Send + Sync + 'static) {
-        self.channel.on_close(Box::new(move || {
-            close();
-            Box::pin(async {})
-        }));
-    }
-
     pub(crate) async fn offer(&self) -> Result<String> {
-        self.description(self.connection.create_offer(None).await?).await
+        self.description(self.connection.create_offer(None).await?, self.nat.as_ref()).await
     }
 
     pub(crate) async fn answer(&self, offer: String) -> Result<String> {
-        self.connection
-            .set_remote_description(RTCSessionDescription::offer(self.remote_sdp(offer))?)
-            .await?;
-        self.description(self.connection.create_answer(None).await?).await
+        let offer = RTCSessionDescription::offer(self.remote_sdp(offer))?;
+        let negotiated = self.install_remote(offer).await?;
+        self.description(self.connection.create_answer(None).await?, negotiated).await
+    }
+
+    async fn install_remote(&self, description: RTCSessionDescription) -> Result<Option<&nat::LocalNat>> {
+        let predictions = self.nat.as_ref().and_then(|local| local.file_predictions(&description.sdp));
+        self.connection.set_remote_description(description).await?;
+        if let Some(predictions) = predictions {
+            nat::add_predictions(&self.connection, predictions).await;
+            return Ok(self.nat.as_ref());
+        }
+        Ok(None)
     }
 
     pub(crate) async fn accept(&self, answer: String) -> Result<()> {
-        self.connection
-            .set_remote_description(RTCSessionDescription::answer(self.remote_sdp(answer))?)
-            .await?;
+        self.install_remote(RTCSessionDescription::answer(self.remote_sdp(answer))?).await?;
         if !self.is_open() {
             self.opened.notified().await;
         }
@@ -303,29 +325,40 @@ impl LanePeer {
     fn remote_sdp(&self, sdp: String) -> String {
         if self.kind == PeerKind::Direct {
             // A direct peer also refuses remote TURN and TCP candidates.
-            sdp.split_inclusive('\n').filter(|line| !line.starts_with("a=candidate:") || direct_candidate(line)).collect()
+            sdp.split_inclusive('\n')
+                .filter(|line| !line.starts_with("a=candidate:") || direct_candidate(line))
+                .collect()
         } else {
             sdp
         }
     }
 
-    async fn description(&self, description: RTCSessionDescription) -> Result<String> {
-        if self.kind == PeerKind::Relay {
-            return relay_description(&self.connection, description).await;
+    async fn description(
+        &self,
+        description: RTCSessionDescription,
+        nat: Option<&nat::LocalNat>,
+    ) -> Result<String> {
+        let mut wire = gather_sdp(&self.connection, description, self.kind).await?;
+        if let Some(nat) = nat {
+            nat.advertise(&mut wire, true);
         }
-        let mut gathered = self.connection.gathering_complete_promise().await;
-        self.connection.set_local_description(description).await?;
-        // Include public mappings as well as host addresses, without waiting
-        // out dead STUN interfaces before the two peers can start checking.
-        let _ = tokio::time::timeout(Duration::from_secs(2), gathered.recv()).await;
-        let description = self.connection.local_description().await
-            .context(t().features.transfer_data_channel_not_connected)?;
-        ensure!(
-            description.sdp.lines().any(direct_candidate),
-            "{}", t().features.transfer_data_channel_not_connected
-        );
-        check_sdp_size(description.sdp)
+        check_sdp_size(wire)
     }
+}
+
+async fn negotiated_channel(
+    connection: &RTCPeerConnection,
+    label: &str,
+) -> Result<(Arc<RTCDataChannel>, Arc<Notify>)> {
+    let init = RTCDataChannelInit { negotiated: Some(0), ..Default::default() };
+    let channel = connection.create_data_channel(label, Some(init)).await?;
+    let opened = Arc::new(Notify::new());
+    let wake = opened.clone();
+    channel.on_open(Box::new(move || {
+        wake.notify_one();
+        Box::pin(async {})
+    }));
+    Ok((channel, opened))
 }
 
 fn direct_candidate(line: &str) -> bool {
@@ -337,34 +370,56 @@ fn direct_candidate(line: &str) -> bool {
         && matches!(fields.nth(4), Some("host" | "srflx" | "prflx"))
 }
 
-async fn relay_description(
+async fn gather_sdp(
     connection: &RTCPeerConnection,
     description: RTCSessionDescription,
+    kind: PeerKind,
 ) -> Result<String> {
     let ready = Arc::new(Notify::new());
     let wake = ready.clone();
+    let mut bindings = BTreeMap::new();
+    let direct = kind == PeerKind::Direct;
+    let stun_count = if direct {
+        connection.get_configuration().await.ice_servers.iter().map(|s| s.urls.len()).sum::<usize>()
+    } else {
+        0
+    };
     connection.on_ice_candidate(Box::new(move |candidate| {
         if candidate.is_none_or(|candidate| {
-            candidate.typ == webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType::Relay
+            if !direct {
+                return candidate.typ == RTCIceCandidateType::Relay;
+            }
+            if candidate.typ != RTCIceCandidateType::Srflx {
+                return false;
+            }
+            // Stop waiting for dead adapters when one socket has a distinct
+            // mapping for every STUN endpoint, not just the first reply.
+            let count = bindings.entry((candidate.related_address, candidate.related_port)).or_insert(0);
+            *count += 1;
+            *count == stun_count
         }) {
             wake.notify_one();
         }
         Box::pin(async {})
     }));
     connection.set_local_description(description).await?;
-    // An alternate interface or TURN transport can still be timing out
-    // while the first usable allocation is ready to exchange.
-    ready.notified().await;
-    let description = connection
-        .local_description()
-        .await
-        .context("file relay SDP unavailable")?;
-    ensure!(
-        description.sdp.lines()
-            .any(|line| line.starts_with("a=candidate:") && line.contains(" typ relay")),
-        "{}", t().features.network_no_relay,
-    );
-    check_sdp_size(description.sdp)
+    if direct {
+        let _ = tokio::time::timeout(Duration::from_secs(2), ready.notified()).await;
+    } else {
+        ready.notified().await;
+    }
+    let wire =
+        connection.local_description().await.context(t().features.transfer_data_channel_not_connected)?.sdp;
+    if direct {
+        ensure!(wire.lines().any(direct_candidate), "{}", t().features.transfer_data_channel_not_connected);
+    } else {
+        ensure!(
+            wire.lines().any(|line| line.starts_with("a=candidate:") && line.contains(" typ relay")),
+            "{}",
+            t().features.network_no_relay,
+        );
+    }
+    Ok(wire)
 }
 
 fn check_sdp_size(sdp: String) -> Result<String> {
@@ -392,7 +447,6 @@ mod tests {
     use crate::transport::transfer::{Credit, INITIAL_WINDOW, kind};
     use tokio::{net::UdpSocket, sync::mpsc};
     use webrtc::{
-        ice_transport::ice_candidate_type::RTCIceCandidateType,
         turn::{
             auth::{LongTermAuthHandler, generate_long_term_credentials},
             relay::relay_static::RelayAddressGeneratorStatic,
@@ -429,19 +483,24 @@ mod tests {
             .receive(b.clone(), |_| panic!("gap has not arrived"))
             .unwrap();
         assert!(window.receive(b, |_| unreachable!()).is_err());
-        window
-            .receive(a, |chunk| output.push(chunk.offset))
-            .unwrap();
-        window
-            .receive(c, |chunk| output.push(chunk.offset))
-            .unwrap();
+        for chunk in [a, c] {
+            window.receive(chunk, |chunk| {
+                output.push(chunk.offset);
+                Ok(())
+            }).unwrap();
+        }
         assert_eq!(output, [0, 2, 4]);
     }
 
     async fn lane_pair(kind: PeerKind, servers: Vec<RTCIceServer>) -> [Arc<LanePeer>; 2] {
         let a = LanePeer::new(kind, servers.clone()).await.unwrap();
         let b = LanePeer::new(kind, servers).await.unwrap();
-        a.accept(b.answer(a.offer().await.unwrap()).await.unwrap()).await.unwrap();
+        let offer = a.offer().await.unwrap();
+        let answer = b.answer(offer.clone()).await.unwrap();
+        for sdp in [&offer, &answer] {
+            assert_eq!(sdp.contains("a=x-farwing-nat:"), kind == PeerKind::Direct && a.nat.is_some());
+        }
+        a.accept(answer).await.unwrap();
         [a, b]
     }
 
@@ -452,19 +511,13 @@ mod tests {
     ) {
         let stream = paths as u32;
         let (tx, mut rx) = mpsc::channel(32);
-        let direct_tx = tx.clone();
-        incoming.direct.as_ref().unwrap().on_frame(move |data| {
-            let tx = direct_tx.clone();
-            Box::pin(async move {
-                tx.send((false, data)).await.unwrap();
-            })
-        });
-        incoming.relay.as_ref().unwrap().on_frame(move |data| {
+        for (relayed, peer) in [(false, &incoming.direct), (true, &incoming.relay)] {
             let tx = tx.clone();
-            Box::pin(async move {
-                tx.send((true, data)).await.unwrap();
-            })
-        });
+            peer.as_ref().unwrap().on_frame(move |data| {
+                let tx = tx.clone();
+                Box::pin(async move { tx.send((relayed, data)).await.unwrap(); })
+            });
+        }
         let (flow_tx, mut flow_rx) = mpsc::unbounded_channel();
         for peer in [&outgoing.direct, &outgoing.relay].into_iter().flatten() {
             let flow_tx = flow_tx.clone();
@@ -507,7 +560,7 @@ mod tests {
                 };
                 let lane = lanes.route(&mut chunk, size as u64);
                 outgoing
-                    .send(paths, lane, wire::chunk(&chunk).into(), || true)
+                    .send(paths, lane, None, wire::chunk(&chunk).into(), || true)
                     .await
                     .unwrap();
                 offset = end;
@@ -531,13 +584,14 @@ mod tests {
                         let end = position + chunk.data.len();
                         assert_eq!(&chunk.data[..], &payload[position..end]);
                         position = end;
+                        Ok(())
                     })
                     .unwrap();
                 if let Some(credit) = window.deliver(position - previous)
                     && position < size
                 {
                     incoming.send(
-                        paths, Lane::PreferDirect, wire::flow(stream, credit).into(), || true,
+                        paths, Lane::PreferDirect, None, wire::flow(stream, credit).into(), || true,
                     ).await.unwrap();
                 }
             }
@@ -575,27 +629,12 @@ mod tests {
         );
         let files = Arc::new(super::super::Transport::default());
         files.bind_desktop(&desktop);
-        files.capabilities(true, true, true);
+        files.capabilities(&crate::protocol::peer::PeerFeatures::new(crate::protocol::peer::host_features()));
         let transfer = files
             .register(tokio_util::sync::CancellationToken::new())
             .unwrap();
-        let channel = desktop
-            .create_data_channel(
-                "desktop",
-                Some(RTCDataChannelInit {
-                    negotiated: Some(0),
-                    ..Default::default()
-                }),
-            )
-            .await
-            .unwrap();
-        let opened = Arc::new(Notify::new());
-        let wake = opened.clone();
-        channel.on_open(Box::new(move || {
-            wake.notify_one();
-            Box::pin(async {})
-        }));
-        let offer = relay_description(&desktop, desktop.create_offer(None).await.unwrap())
+        let (_channel, opened) = negotiated_channel(&desktop, "desktop").await.unwrap();
+        let offer = gather_sdp(&desktop, desktop.create_offer(None).await.unwrap(), PeerKind::Relay)
             .await
             .unwrap();
         let answerer = LanePeer::new(PeerKind::Relay, servers).await.unwrap();
@@ -679,7 +718,7 @@ mod tests {
             }
             let a = FilePeers { direct: Some(direct_a), relay: Some(relay_a) };
             let b = FilePeers { direct: Some(direct_b), relay: Some(relay_b.clone()) };
-            *super::super::lock(&registration.transport.peers) = a.clone();
+            super::super::lock(&registration.transport.active).peers = a.clone();
             assert_eq!(
                 registration.transport.file_paths(
                     true, &tokio_util::sync::CancellationToken::new(),
@@ -692,7 +731,10 @@ mod tests {
             exercise_lanes(&b, &a, Paths::Both).await;
             let closed = Arc::new(Notify::new());
             let wake = closed.clone();
-            relay_b.on_close(move || wake.notify_one());
+            relay_b.channel.on_close(Box::new(move || {
+                wake.notify_one();
+                Box::pin(async {})
+            }));
             assert!(!registration.stopped());
             drop(registration);
             drop(a);

@@ -92,13 +92,7 @@ pub(super) fn disconnect_session(state: &mut Ownership, expected: &str, managed:
         return false;
     }
     if managed {
-        if !state
-            .status
-            .connections
-            .iter()
-            .chain(state.status.connection.iter())
-            .any(|c| c.session_id == expected && !c.observation_lost)
-        {
+        if !state.status.participants().iter().any(|c| c.session_id == expected && !c.observation_lost) {
             return false;
         }
         // Queued, so ending two participants in a row ends both.
@@ -126,12 +120,7 @@ pub(super) fn block_control(state: &mut Ownership, expected: &str, blocked: bool
         return false;
     }
     if managed {
-        if !state
-            .status
-            .connections
-            .iter()
-            .any(|c| c.session_id == expected && !c.observation_lost)
-        {
+        if !state.status.participants().iter().any(|c| c.session_id == expected && !c.observation_lost) {
             return false;
         }
         state.remote_blocks.retain(|(s, _)| s != expected);
@@ -219,6 +208,7 @@ pub(super) fn clear_session(state: &mut Ownership) {
     state.connected_since = None;
     state.status.connection = None;
     state.status.connections.clear();
+    state.status.controller = None;
     state.participants.clear();
     state.update_notice = None;
     if state.status.connected {

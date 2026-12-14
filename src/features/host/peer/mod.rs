@@ -258,8 +258,8 @@ impl Peer {
                 let _ = mapped_tx.send(c);
             });
         connection.on_ice_candidate(Box::new(move |c| {
-            if let Some(c) = c.and_then(|c| c.to_json().ok()) {
-                nat.local_candidate(&c, &publish_mapped);
+            if let Some(mut c) = c.and_then(|c| c.to_json().ok()) {
+                nat.local_candidate(&mut c, &publish_mapped);
                 let _ = candidate_tx.send(c);
             }
             Box::pin(async {})
@@ -578,9 +578,15 @@ impl Peer {
             None => futures_util::future::Either::Right(std::future::ready(())),
         });
         let clipboard_receiver = super::clipboard::Receiver::default();
+        let ice_servers = Arc::new(std::sync::Mutex::new(ice_servers));
+        let (files, file_worker) = super::files::Receiver::start(
+            ice_servers.clone(), file_capabilities, clipboard_receiver.clone(),
+            handle.clone(), connected.clone(), cancel.clone(),
+        );
         let clipboard_screens = reports.clone();
         let clipboard_worker = tokio::spawn(super::clipboard::run(
             clipboard_receiver.clone(),
+            files.clone(),
             report_receiver.clone(),
             handle.clone(),
             connected.clone(),
@@ -597,16 +603,6 @@ impl Peer {
                     .collect();
                 (screens, viewing)
             },
-        ));
-        let ice_servers = Arc::new(std::sync::Mutex::new(ice_servers));
-        let files = super::files::Receiver::new(ice_servers.clone());
-        files.capabilities(file_capabilities);
-        let file_worker = tokio::spawn(super::files::run(
-            files.clone(),
-            handle.clone(),
-            connected.clone(),
-            cancel.clone(),
-            handle.file_scope(),
         ));
         let publisher = tokio::spawn(publish_state(
             screens.clone(),

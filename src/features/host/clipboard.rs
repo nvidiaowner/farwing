@@ -65,12 +65,7 @@ impl Receiver {
         }
     }
     /// Bulk channel: `TRANSFER`/`FLOW` of clipboard and drag streams.
-    /// Returns `false` for frames that belong elsewhere.
-    pub fn receive_bulk(&self, channel: &Arc<RTCDataChannel>, bytes: &[u8]) -> Result<bool> {
-        use crate::transport::transfer::{kind, kind_of};
-        if !matches!(kind_of(bytes), Some(kind::CLIPBOARD | kind::DRAG)) {
-            return Ok(false);
-        }
+    pub fn receive_bulk(&self, channel: &Arc<RTCDataChannel>, bytes: &[u8]) -> Result<()> {
         let s = super::lock(&self.0);
         if s.file.ptr_eq(&Arc::downgrade(channel))
             && let Some(sender) = &s.sender
@@ -79,7 +74,7 @@ impl Receiver {
                 .try_send(bytes.to_vec())
                 .map_err(|_| anyhow::anyhow!("{}", t().features.clipboard_data_queue_full))?;
         }
-        Ok(true)
+        Ok(())
     }
     pub fn bind(&self, channel: u16) -> u64 {
         let (sender, receiver) = mpsc::channel(INBOX);
@@ -114,6 +109,7 @@ impl Receiver {
 /// A backend exists only for the current TEXT binding; old queues never migrate to a new channel.
 pub(super) async fn run(
     receiver: Receiver,
+    files: super::files::Receiver,
     mut routes: tokio::sync::watch::Receiver<super::peer::ReportRoutes>,
     lease: super::Lease,
     connected: Arc<AtomicBool>,
@@ -132,6 +128,7 @@ pub(super) async fn run(
         if let Some(channel) = channel {
             if let Err(error) = binding(
                 &receiver,
+                &files,
                 &mut routes,
                 &lease,
                 &connected,
@@ -171,6 +168,7 @@ pub(super) async fn run(
 
 async fn binding(
     receiver: &Receiver,
+    files: &super::files::Receiver,
     routes: &mut tokio::sync::watch::Receiver<super::peer::ReportRoutes>,
     lease: &super::Lease,
     connected: &Arc<AtomicBool>,
@@ -196,10 +194,11 @@ async fn binding(
     let (bulk_tx, bulk_rx) = mpsc::channel(64);
     let (fault_tx, mut faults) = mpsc::channel(1);
     let bulk_receiver = receiver.clone();
+    let bulk_files = files.clone();
     let bulk_lease = lease.clone();
     let bulk_stop = stop.clone();
     let bulk_worker = tokio::spawn(async move {
-        bulk(bulk_receiver, bulk_lease, bulk_stop, bulk_rx, fault_tx).await;
+        bulk(bulk_receiver, bulk_files, bulk_lease, bulk_stop, bulk_rx, fault_tx).await;
     });
     let mut native_failed = false;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -289,10 +288,11 @@ async fn binding(
     result
 }
 
-/// Writes clipboard and drag stream data on the bulk channel through its
-/// shared writer gate.
+/// Send sequenced clipboard file reads over the same independent peers as
+/// FILE. Ordinary formats and native drag still belong to desktop bulk.
 async fn bulk(
     receiver: Receiver,
+    files: super::files::Receiver,
     lease: super::Lease,
     stop: CancellationToken,
     mut input: mpsc::Receiver<agent::Outbound>,
@@ -313,8 +313,14 @@ async fn bulk(
         let channel = super::lock(&receiver.0).file.upgrade();
         let result = match channel {
             Some(channel) => {
-                crate::transport::outbox::send_while(&channel, bytes::Bytes::from(packet.data), current)
-                    .await
+                let frame = bytes::Bytes::from(packet.data);
+                if let Some(sequence) = crate::transport::transfer::clipboard_sequence(&frame)
+                    && lease.file_access()
+                {
+                    files.peers().send_clipboard(sequence, &channel, frame, current).await
+                } else {
+                    crate::transport::outbox::send_while(&channel, frame, current).await
+                }
             }
             None => Err(anyhow::anyhow!("剪贴板数据通道已关闭")),
         };

@@ -166,8 +166,8 @@ impl NativePeer {
                 let _ = mapped_tx.send(Some(candidate));
             });
         connection.on_ice_candidate(Box::new(move |candidate| {
-            let candidate = candidate.and_then(|candidate| candidate.to_json().ok());
-            if let Some(candidate) = &candidate {
+            let mut candidate = candidate.and_then(|candidate| candidate.to_json().ok());
+            if let Some(candidate) = &mut candidate {
                 nat.local_candidate(candidate, &publish_mapped);
             }
             let _ = local_candidate_tx_for_handler.send(candidate);
