@@ -237,7 +237,7 @@ async fn binding(
                 tracing::info!(enabled=native.enabled, capability=native.token!=0, viewing, "native file drag availability changed");
                 native_permission=Some(native.enabled);
             }
-            backend.policy(policy, pull, native);
+            backend.policy(policy, pull, native, lease.file_access());
             let files = (policy.files && policy.enabled) || (pull.files && pull.enabled);
             if permission != Some(files) {
                 crate::transport::outbox::send(&channel, bytes::Bytes::from(crate::features::stream_control::publisher::clipboard_permission(files))).await?;

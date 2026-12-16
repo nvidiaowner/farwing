@@ -1178,7 +1178,12 @@ impl LocalFiles {
                 "{}",
                 t().features.clipboard_outside_original
             );
-            if n > 0 && s.redirect_paste(f.desc.size, f.root.as_deref()) {
+            if n > 0 && r.offset == 0 && self.items.len() == 1
+                && file_transfer::multipath::large(f.desc.size)
+                && let Some(destination) = &r.destination
+                && let Some(source) = path.to_str()
+                && s.redirect_paste(Direction::Upload, source, destination)
+            {
                 return Ok(None);
             }
             let mut file = std::fs::OpenOptions::new()
@@ -1255,6 +1260,32 @@ impl LocalFiles {
         }
     }
 }
+#[test]
+fn large_file_read_uses_the_offered_file_or_returns_its_bytes_without_a_target() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("farwing-{}.bin", uuid::Uuid::new_v4()));
+    std::fs::File::create_new(&path)?.set_len(10 * 1024 * 1024 + 1)?;
+    let source = dunce::canonicalize(&path)?;
+    let mut items = Vec::new();
+    collect_file(&source, &source, source.file_name().unwrap().to_str().unwrap(), &mut items)?;
+    let files = LocalFiles { items, object: None };
+    let clipboard = Clipboard::memory(transfer::kind::CLIPBOARD);
+    let (tx, rx) = std::sync::mpsc::channel();
+    clipboard.on_large_paste(move |record| tx.send(record).is_ok());
+    let mut read = wire::ReadFile { length: 4, ..Default::default() };
+    let native = files.read(&clipboard.0, &read)?;
+    read.destination = Some(r"D:\粘贴目录".into());
+    let handed_off = files.read(&clipboard.0, &read)?;
+    std::fs::remove_file(path)?;
+    assert_eq!(native, Some(vec![0; 4]));
+    assert!(handed_off.is_none());
+    let record = rx.try_recv()?;
+    assert!(record.direction == Direction::Upload);
+    assert_eq!(Path::new(&record.source), source);
+    assert_eq!(record.destination, read.destination.unwrap());
+    assert!(rx.try_recv().is_err());
+    Ok(())
+}
+
 /// Answer a peer request from our current offer (on the clipboard STA).
 fn serve(s: &Arc<Inner>, epoch: u64, id: u32, body: Body) -> Result<()> {
     use farwing_protocol::peer::error_code;
@@ -1326,6 +1357,14 @@ fn serve(s: &Arc<Inner>, epoch: u64, id: u32, body: Body) -> Result<()> {
                     epoch,
                     id,
                     Body::Files(wire::Files {
+                        source: match files.items.as_slice() {
+                            [file] if list.handoff && s.file_access.load(Ordering::Acquire)
+                                && file_transfer::multipath::large(file.desc.size) =>
+                            {
+                                file.path.as_deref().and_then(Path::to_str).map(str::to_owned)
+                            }
+                            _ => None,
+                        },
                         items: files.items.iter().map(|f| f.desc.clone()).collect(),
                     }),
                 ),
@@ -1429,7 +1468,7 @@ pub(super) struct RemoteOffer {
     formats: Vec<Format>,
     /// The file list was requested; the peer keeps it until `Release`.
     listed: AtomicBool,
-    descriptors: Mutex<Option<Vec<FileItem>>>,
+    descriptors: Mutex<Option<Arc<wire::Files>>>,
     reading: Mutex<()>,
     cached: Mutex<HashMap<u32, Vec<u8>>>,
     dragging: AtomicBool,
@@ -1449,7 +1488,7 @@ pub(crate) struct FileOfferStatus {
 }
 impl FileOffer {
     pub fn prepare(&self) -> Result<FileSummary> {
-        file_summary(self.0.list()?.iter())
+        file_summary(self.0.list()?.items.iter())
     }
     pub fn object(&self) -> Result<IDataObject> {
         self.0.valid()?;
@@ -1495,6 +1534,7 @@ fn data_object(offer: Arc<RemoteOffer>) -> IDataObject {
         offer,
         async_mode: AtomicBool::new(true),
         in_operation: AtomicBool::new(false),
+        paste_target: Mutex::new(None),
         shell: Mutex::new(HashMap::new()),
     }
     .into()
@@ -1518,7 +1558,7 @@ impl RemoteOffer {
         );
         Ok(())
     }
-    fn list(&self) -> Result<Vec<FileItem>> {
+    fn list(&self) -> Result<Arc<wire::Files>> {
         self.valid()?;
         let existing = lock(&self.descriptors).clone();
         if let Some(v) = existing {
@@ -1526,7 +1566,7 @@ impl RemoteOffer {
         }
         let _busy = self.enter_read()?;
         self.listed.store(true, Ordering::Release);
-        let list = self.session.descriptors(self.epoch, self.offer)?;
+        let list = Arc::new(self.session.descriptors(self.epoch, self.offer)?);
         self.valid()?;
         *lock(&self.descriptors) = Some(list.clone());
         Ok(list)
@@ -1542,6 +1582,50 @@ impl Drop for RemoteOffer {
         self.cancel();
     }
 }
+// OLE supplies a file index but no destination. Match the visible folder
+// view, not just its top-level HWND: Explorer tabs share the same window.
+fn paste_folder() -> Option<String> {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.0.is_null() {
+            return None;
+        }
+        let folder = if foreground == GetShellWindow() {
+            file_transfer::known_folder(&FOLDERID_Desktop)?
+        } else {
+            let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).ok()?;
+            let mut matches = (0..windows.Count().ok()?).filter_map(|index| {
+                let item = windows.Item(&index.into()).ok()?;
+                let provider: IServiceProvider = item.cast().ok()?;
+                let browser: IShellBrowser = provider.QueryService(&SID_STopLevelBrowser).ok()?;
+                let view = browser.QueryActiveShellView().ok()?;
+                let hwnd = view.GetWindow().ok()?;
+                if GetAncestor(hwnd, GA_ROOT) != foreground || !IsWindowVisible(hwnd).as_bool() {
+                    return None;
+                }
+                let folder: IPersistFolder2 = view.cast::<IFolderView>().ok()?.GetFolder().ok()?;
+                let pidl = folder.GetCurFolder().ok()?;
+                let mut path = vec![0u16; 32768];
+                let ok = SHGetPathFromIDListEx(pidl, &mut path, GPFIDL_DEFAULT);
+                CoTaskMemFree(Some(pidl.cast()));
+                if !ok.as_bool() {
+                    return None;
+                }
+                Some(PathBuf::from(String::from_utf16(&path[..path.iter().position(|&c| c == 0)?]).ok()?))
+            });
+            let path = matches.next()?;
+            if matches.any(|other| other != path) {
+                return None;
+            }
+            path
+        };
+        if GetForegroundWindow() != foreground || folder.to_str()?.as_bytes().get(1) != Some(&b':') || !folder.is_dir() {
+            return None;
+        }
+        folder.into_os_string().into_string().ok()
+    }
+}
+
 pub(super) fn paste_cancelled() -> windows::core::Error {
     windows::core::Error::from(ERROR_CANCELLED.to_hresult())
 }
@@ -1572,6 +1656,7 @@ struct RemoteData {
     offer: Arc<RemoteOffer>,
     async_mode: AtomicBool,
     in_operation: AtomicBool,
+    paste_target: Mutex<Option<String>>,
     shell: Mutex<HashMap<u32, Arc<ShellMedium>>>,
 }
 impl Drop for RemoteData {
@@ -1589,6 +1674,11 @@ impl IDataObjectAsyncCapability_Impl for RemoteData_Impl {
     }
     fn StartOperation(&self, _: Ref<IBindCtx>) -> windows::core::Result<()> {
         self.offer.valid().map_err(com_error)?;
+        // Explorer can put its progress window in front before FileContents.
+        if self.offer.session.kind == transfer::kind::CLIPBOARD && self.offer.session.file_allowed() {
+            let target = paste_folder();
+            *lock(&self.paste_target) = target;
+        }
         self.in_operation.store(true, Ordering::Release);
         self.offer.async_started.store(true, Ordering::Release);
         Ok(())
@@ -1598,6 +1688,7 @@ impl IDataObjectAsyncCapability_Impl for RemoteData_Impl {
     }
     fn EndOperation(&self, result: HRESULT, _: Ref<IBindCtx>, _: u32) -> windows::core::Result<()> {
         self.in_operation.store(false, Ordering::Release);
+        *lock(&self.paste_target) = None;
         self.offer.async_result.store(result.0, Ordering::Release);
         self.offer.async_done.store(true, Ordering::Release);
         if result.is_err() {
@@ -1650,17 +1741,36 @@ impl IDataObject_Impl for RemoteData_Impl {
         }
         if id == formats::register("FileContents") {
             let list = self.offer.list().map_err(com_error)?;
-            let d = list
+            let d = list.items
                 .get(f.lindex as usize)
                 .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
-            if self.offer.session.redirect_paste(d.size, None) {
-                return Err(paste_cancelled());
+            let session = &self.offer.session;
+            let mut destination = None;
+            if session.kind == transfer::kind::CLIPBOARD && list.items.len() == 1
+                && file_transfer::multipath::large(d.size)
+                && let Some(folder) = (if self.in_operation.load(Ordering::Acquire) {
+                    lock(&self.paste_target).clone()
+                } else {
+                    paste_folder()
+                })
+            {
+                if session.host_role.load(Ordering::Acquire) {
+                    if session.file_access.load(Ordering::Acquire) {
+                        destination = Some(folder);
+                    }
+                } else if let Some(source) = &list.source
+                    && Path::new(source).file_name().and_then(|name| name.to_str()) == Some(&d.path)
+                    && session.redirect_paste(Direction::Download, source, &folder)
+                {
+                    return Err(paste_cancelled());
+                }
             }
             self.offer.streams.fetch_add(1, Ordering::AcqRel);
             let stream: IStream = RemoteStream {
                 offer: self.offer.clone(),
                 index: f.lindex as u32,
                 size: d.size,
+                destination,
                 position: Mutex::new(0),
                 cache: Mutex::new(None),
             }
@@ -1674,7 +1784,7 @@ impl IDataObject_Impl for RemoteData_Impl {
             });
         }
         let data = if id == formats::register("FileGroupDescriptorW") {
-            descriptor_bytes(&self.offer.list().map_err(com_error)?).map_err(com_error)?
+            descriptor_bytes(&self.offer.list().map_err(com_error)?.items).map_err(com_error)?
         } else {
             let cache = lock(&self.offer.cached).get(&id).cloned();
             if let Some(v) = cache {
@@ -1915,6 +2025,7 @@ struct RemoteStream {
     offer: Arc<RemoteOffer>,
     index: u32,
     size: u64,
+    destination: Option<String>,
     position: Mutex<u64>,
     cache: Mutex<Option<ReadCache>>,
 }
@@ -1995,6 +2106,7 @@ impl ISequentialStream_Impl for RemoteStream_Impl {
                         self.size,
                         offset,
                         length,
+                        self.destination.as_deref().filter(|_| offset == 0),
                     )?;
                     self.offer.valid()?;
                     if data.is_empty() {
@@ -2165,6 +2277,7 @@ impl IStream_Impl for RemoteStream_Impl {
             offer: self.offer.clone(),
             index: self.index,
             size: self.size,
+            destination: self.destination.clone(),
             position: Mutex::new(*lock(&self.position)),
             cache: Mutex::new(None),
         }

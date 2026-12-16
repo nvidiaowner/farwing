@@ -94,7 +94,9 @@ enum Backend {
     Native,
     Memory(Arc<memory::Store>),
 }
-type LargePaste = Box<dyn Fn(Option<std::path::PathBuf>) -> bool + Send + Sync>;
+use file_transfer::service::{Direction, Record};
+
+type LargePaste = Box<dyn Fn(Record) -> bool + Send + Sync>;
 
 struct Inner {
     large_paste: Mutex<Option<LargePaste>>,
@@ -119,6 +121,7 @@ struct Inner {
     allowed_files: AtomicBool,
     /// This side is the host: it answers `Pull`.
     host_role: AtomicBool,
+    file_access: AtomicBool,
     epoch: AtomicU64,
     requests: AtomicU32,
     streams: AtomicU32,
@@ -158,7 +161,7 @@ const CLEANUP: u64 = 0;
 enum Value {
     Redirected,
     Data(Vec<u8>),
-    Files(Vec<FileItem>),
+    Files(wire::Files),
     Offer(u32, Vec<Format>),
 }
 /// A remote clipboard request without any progress for this long is given
@@ -274,6 +277,7 @@ impl Clipboard {
             auto: AtomicBool::new(false),
             allowed_files: AtomicBool::new(true),
             host_role: AtomicBool::new(false),
+            file_access: AtomicBool::new(false),
             epoch: AtomicU64::new(1),
             requests: AtomicU32::new(0),
             streams: AtomicU32::new(0),
@@ -327,7 +331,11 @@ impl Clipboard {
     pub(crate) fn delivery_allowed(&self, epoch: u64) -> bool {
         epoch == CLEANUP || (epoch == self.epoch() && self.0.valid(epoch))
     }
-    pub(crate) fn on_large_paste(&self, open: impl Fn(Option<std::path::PathBuf>) -> bool + Send + Sync + 'static) {
+    pub(crate) fn set_file_access(&self, allowed: bool) {
+        self.0.file_access.store(allowed, Ordering::Release);
+    }
+
+    pub(crate) fn on_large_paste(&self, open: impl Fn(Record) -> bool + Send + Sync + 'static) {
         *lock(&self.0.large_paste) = Some(Box::new(open));
     }
 
@@ -928,7 +936,7 @@ impl Inner {
                     if files.items.len() <= MAX_FILES
                         && files.items.iter().all(|f| native::safe_name(&f.path))
                     {
-                        Ok(Value::Files(files.items))
+                        Ok(Value::Files(files))
                     } else {
                         Err(t().features.clipboard_invalid_file_list.into())
                     },
@@ -1036,10 +1044,18 @@ impl Inner {
         }
         Ok(true)
     }
-    fn redirect_paste(&self, size: u64, source: Option<&std::path::Path>) -> bool {
-        self.kind == transfer::kind::CLIPBOARD
-            && file_transfer::multipath::large(size)
-            && lock(&self.large_paste).as_ref().is_some_and(|open| open(source.map(ToOwned::to_owned)))
+    fn redirect_paste(&self, direction: Direction, source: &str, destination: &str) -> bool {
+        let Some(name) = std::path::Path::new(source).file_name() else { return false };
+        let drive_path = |value: &str| {
+            value.as_bytes().get(1) == Some(&b':') && std::path::Path::new(value).is_absolute()
+        };
+        if !drive_path(source) || !drive_path(destination) || !native::safe_name(&name.to_string_lossy())
+        {
+            return false;
+        }
+        lock(&self.large_paste).as_ref().is_some_and(|open| {
+            open(Record::new(direction, source.into(), destination.into(), file_transfer::wire::conflict::RENAME))
+        })
     }
 
     fn note_read(&self, body: &Body) {
@@ -1134,12 +1150,15 @@ impl Inner {
         }
     }
     /// The file list of the peer's offer `offer`.
-    fn descriptors(&self, epoch: u64, offer: u32) -> Result<Vec<FileItem>> {
+    fn descriptors(&self, epoch: u64, offer: u32) -> Result<wire::Files> {
         ensure!(self.file_allowed(), "{}", t().features.clipboard_files_off);
         let (id, w) = self.begin(
             epoch,
             Expect::Files,
-            Body::ListFiles(wire::ListFiles { offer }),
+            Body::ListFiles(wire::ListFiles {
+                offer,
+                handoff: lock(&self.large_paste).is_some(),
+            }),
         )?;
         match self.wait(epoch, id, w)? {
             Value::Files(v) => Ok(v),
@@ -1154,6 +1173,7 @@ impl Inner {
         size: u64,
         offset: u64,
         length: usize,
+        destination: Option<&str>,
     ) -> Result<Vec<u8>> {
         ensure!(self.file_allowed(), "{}", t().features.clipboard_files_off);
         ensure!(length <= FILE_BLOCK, "{}", t().features.clipboard_read_too_large);
@@ -1167,6 +1187,7 @@ impl Inner {
                 offset,
                 length: length as u32,
                 stream,
+                destination: destination.map(str::to_owned),
                 independent: self.kind == transfer::kind::CLIPBOARD
                     && file_transfer::multipath::large(size)
                     && length > wire::INLINE,

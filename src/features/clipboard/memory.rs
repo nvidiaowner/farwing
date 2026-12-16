@@ -57,6 +57,7 @@ pub(super) fn serve(inner: &Arc<Inner>, store: &Store, epoch: u64, id: u32, body
                 epoch,
                 id,
                 Body::Files(wire::Files {
+                    source: None,
                     items: local.files.iter().map(|(item, _)| item.clone()).collect(),
                 }),
             ),
@@ -148,7 +149,7 @@ impl Clipboard {
     }
     /// The file list of the peer's offer (blocks).
     pub(crate) fn memory_list(&self, offer: u32) -> Result<Vec<FileItem>> {
-        self.0.descriptors(self.epoch(), offer)
+        Ok(self.0.descriptors(self.epoch(), offer)?.items)
     }
     /// A whole file of the peer's offer, read in protocol blocks (blocks).
     pub(crate) fn memory_read(&self, offer: u32, index: u32, size: u64) -> Result<Vec<u8>> {
@@ -157,7 +158,7 @@ impl Clipboard {
             let length = (size - data.len() as u64).min(FILE_BLOCK as u64) as usize;
             let block = self
                 .0
-                .read_file(self.epoch(), offer, index, size, data.len() as u64, length)?;
+                .read_file(self.epoch(), offer, index, size, data.len() as u64, length, None)?;
             ensure!(!block.is_empty(), "远端文件提前结束");
             data.extend_from_slice(&block);
         }
@@ -280,18 +281,25 @@ mod tests {
     }
 
     #[test]
-    fn only_large_clipboard_files_handoff_to_an_available_window() {
+    fn paste_submits_the_copied_file_and_exact_destination() {
         let clipboard = Clipboard::memory(transfer::kind::CLIPBOARD);
-        let limit = 10 * 1024 * 1024;
-        assert!(!clipboard.0.redirect_paste(limit + 1, None));
+        let source = r"C:\Source\报告.zip";
+        let destination = r"D:\目标";
+        assert!(!clipboard.0.redirect_paste(Direction::Upload, source, destination));
         clipboard.on_large_paste(|_| false);
-        assert!(!clipboard.0.redirect_paste(limit + 1, None));
-        clipboard.on_large_paste(|_| true);
-        assert!(!clipboard.0.redirect_paste(limit, None));
-        assert!(clipboard.0.redirect_paste(limit + 1, None));
-        let drag = Clipboard::memory(transfer::kind::DRAG);
-        drag.on_large_paste(|_| panic!("drag must not open a transfer window"));
-        assert!(!drag.0.redirect_paste(limit + 1, None));
+        assert!(!clipboard.0.redirect_paste(Direction::Upload, source, destination));
+        let (tx, rx) = std::sync::mpsc::channel();
+        clipboard.on_large_paste(move |record| tx.send(record).is_ok());
+        assert!(!clipboard.0.redirect_paste(Direction::Upload, source, ""));
+        for direction in [Direction::Upload, Direction::Download] {
+            assert!(clipboard.0.redirect_paste(direction, source, destination));
+            let record = rx.try_recv().unwrap();
+            assert!(record.direction == direction);
+            assert_eq!(record.source, source);
+            assert_eq!(record.destination, destination);
+            assert_eq!(record.policy, file_transfer::wire::conflict::RENAME);
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -305,7 +313,7 @@ mod tests {
         let reader = paste.clone();
         let length = transfer::CHUNK + 17;
         let read = tokio::task::spawn_blocking(move || {
-            reader.0.read_file(reader.epoch(), 1, 0, 10 * 1024 * 1024 + 1, 0, length)
+            reader.0.read_file(reader.epoch(), 1, 0, 10 * 1024 * 1024 + 1, 0, length, None)
         });
         let request = rx.recv().await.unwrap();
         assert!(paste.reading());
@@ -336,10 +344,14 @@ mod tests {
         // A viewer-side handoff cancels the host's OLE read, never an empty file.
         let reader = paste.clone();
         let read = tokio::task::spawn_blocking(move || {
-            reader.0.read_file(reader.epoch(), 2, 0, 10 * 1024 * 1024 + 1, 0, length)
+            reader.0.read_file(reader.epoch(), 2, 0, 10 * 1024 * 1024 + 1, 0, length, Some(r"D:\Inbox"))
         });
         let request = rx.recv().await.unwrap();
-        let (header, _) = peer::decode(&request).unwrap();
+        let (header, body) = peer::decode(&request).unwrap();
+        let Received::Request(_, Body::ReadFile(block)) = wire::decode(&header, body).unwrap() else {
+            panic!("expected ReadFile")
+        };
+        assert_eq!(block.destination.as_deref(), Some(r"D:\Inbox"));
         let reply = wire::failure(header.request_id, farwing_protocol::peer::error_code::UNAVAILABLE, wire::reason::FILE_TRANSFER);
         paste.receive(&reply).unwrap();
         let error = read.await.unwrap().unwrap_err();

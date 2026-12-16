@@ -24,6 +24,7 @@ struct Policy {
     /// Manual `Pull` by this participant.
     pull: Settings,
     drag: HostPolicy,
+    file_access: bool,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -34,6 +35,7 @@ impl Default for Policy {
         Self {
             revision: 0,
             drag: HostPolicy::default(),
+            file_access: false,
             settings: off,
             pull: off,
         }
@@ -134,11 +136,13 @@ impl Backend {
             worker,
         })
     }
-    pub fn policy(&self, settings: Settings, pull: Settings, drag: HostPolicy) {
+    pub fn policy(&self, settings: Settings, pull: Settings, drag: HostPolicy, file_access: bool) {
         let mut p = super::super::lock(&self.policy);
-        let changed = p.drag != drag || p.settings != settings || p.pull != pull;
+        let clipboard_changed = p.settings != settings || p.pull != pull || p.file_access != file_access;
+        let changed = p.drag != drag || clipboard_changed;
         p.drag = drag;
-        if p.settings != settings || p.pull != pull {
+        if clipboard_changed {
+            p.file_access = file_access;
             p.revision = p.revision.wrapping_add(1);
             p.settings = settings;
             p.pull = pull;
@@ -300,6 +304,7 @@ impl Local {
         let files = (policy.settings.enabled && policy.settings.files)
             || (policy.pull.enabled && policy.pull.files);
         self.clipboard.host_role();
+        self.clipboard.set_file_access(policy.file_access);
         self.clipboard.set_enabled(true)?;
         self.clipboard.set_files(true);
         self.clipboard.policy(ready, auto, files);

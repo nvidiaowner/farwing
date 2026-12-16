@@ -4,7 +4,7 @@ pub(crate) mod host;
 pub(crate) mod model;
 pub(crate) mod multipath;
 mod storage;
-pub(crate) use storage::Store;
+pub(crate) use storage::{Store, known_folder};
 pub(crate) mod service;
 mod tasks;
 pub(crate) mod ui;

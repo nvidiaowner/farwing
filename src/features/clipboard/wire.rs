@@ -81,12 +81,17 @@ pub(crate) struct Data {
 pub(crate) struct ListFiles {
     #[prost(uint32, tag = "1")]
     pub offer: u32,
+    #[prost(bool, tag = "2")]
+    pub handoff: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub(crate) struct Files {
     #[prost(message, repeated, tag = "1")]
     pub items: Vec<FileItem>,
+    /// Host-only path of a single copied file, for an authorized download.
+    #[prost(string, optional, tag = "2")]
+    pub source: Option<String>,
 }
 
 /// Request: `length` bytes of file `index` (of the offer's list) from
@@ -106,6 +111,9 @@ pub(crate) struct ReadFile {
     /// The requester accepts sequenced chunks on the independent file peers.
     #[prost(bool, tag = "6")]
     pub independent: bool,
+    /// Host Explorer folder for an upload, only on the first read.
+    #[prost(string, optional, tag = "7")]
+    pub destination: Option<String>,
 }
 
 /// Push: the receiver no longer reads the files of `offer`.
@@ -314,9 +322,9 @@ mod tests {
                 size: i * 1000,
             })
             .collect::<Vec<_>>();
-        let frames = response(8, Body::Files(Files { items: items.clone() }));
+        let frames = response(8, Body::Files(Files { items: items.clone(), source: None }));
         assert!(frames.len() > 1);
         assert!(frames.iter().all(|f| f.len() <= 64 * 1024));
-        assert_eq!(one(frames), Received::Response(8, Body::Files(Files { items })));
+        assert_eq!(one(frames), Received::Response(8, Body::Files(Files { items, source: None })));
     }
 }

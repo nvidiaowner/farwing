@@ -21,7 +21,7 @@ pub(crate) fn open_for_paste(
     client: Arc<crate::account::client::AuthenticatedClient>,
     device: crate::account::api::DeviceInfo,
     options: crate::media::ConnectionMediaOptions,
-    source: Option<std::path::PathBuf>,
+    paste: Option<Record>,
 ) -> Result<()> {
     crate::account::api::validate_device_id(&device.device_id)?;
     let runtime = tokio::runtime::Handle::current();
@@ -31,6 +31,17 @@ pub(crate) fn open_for_paste(
         .with_icon(crate::ui::branding::icon())
         .with_inner_size(theme::FILES_WINDOW_SIZE)
         .with_min_inner_size(theme::FILES_WINDOW_MIN);
+    // A second Open only focuses the existing window; its factory never runs.
+    // Submit through the shared service independently of window creation.
+    let handle = super::service::start(client.clone(), device.clone(), options);
+    let sender = handle.clone();
+    let folders = paste.as_ref().map(|record| {
+        let parent = std::path::Path::new(&record.source).parent().unwrap().to_string_lossy().into_owned();
+        match record.direction {
+            Direction::Upload => (parent, record.destination.clone()),
+            Direction::Download => (record.destination.clone(), parent),
+        }
+    });
     window_manager::send(window_manager::Request::Open {
         key,
         config: crate::ui::WindowConfig {
@@ -41,10 +52,9 @@ pub(crate) fn open_for_paste(
         factory: Box::new(move |ctx, _| {
             theme::configure(ctx);
             let _enter = runtime.enter();
-            let handle = super::service::start(client.clone(), device.clone(), options);
             let previous = handle.snapshot();
-            let local = if let Some(parent) = source.as_deref().and_then(std::path::Path::parent) {
-                parent.to_string_lossy().into_owned()
+            let local = if let Some((local, _)) = &folders {
+                local.clone()
             } else if previous.local.path.is_empty() {
                 super::storage::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads)
                     .filter(|p| p.is_dir())
@@ -52,19 +62,21 @@ pub(crate) fn open_for_paste(
             } else {
                 previous.local.path
             };
-            let remote = if previous.remote.path.is_empty() { ":/".into() } else { previous.remote.path };
+            let remote = if let Some((_, remote)) = folders {
+                remote
+            } else if previous.remote.path.is_empty() {
+                ":/".into()
+            } else {
+                previous.remote.path
+            };
             let error = handle.send(Command::Browse(false, local.clone())).err().map(|e| e.to_string());
-            let mut local = Pane::new(local, false);
-            if let Some(path) = source {
-                local.selection.insert(path.to_string_lossy().into_owned());
-            }
             Box::new(Window {
                 client,
                 local_name: crate::platform::windows::device_profile::computer_name()
                     .unwrap_or_else(|_| t().features.transfer_this_pc.into()),
                 alias: device.alias,
                 handle,
-                local,
+                local: Pane::new(local, false),
                 remote: Pane::new(remote, true),
                 connection_generation: 0,
                 dialog: None,
@@ -76,7 +88,15 @@ pub(crate) fn open_for_paste(
                 active_remote: false,
             })
         }),
-    })
+    })?;
+    if let Some(record) = paste {
+        let state = sender.snapshot();
+        if !state.connected && !state.connecting {
+            sender.send(Command::Connect)?;
+        }
+        sender.send(Command::Add(vec![record]))?;
+    }
+    Ok(())
 }
 struct Window {
     client: Arc<crate::account::client::AuthenticatedClient>,
