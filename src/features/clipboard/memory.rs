@@ -279,6 +279,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_large_clipboard_files_handoff_to_an_available_window() {
+        let clipboard = Clipboard::memory(transfer::kind::CLIPBOARD);
+        let limit = 10 * 1024 * 1024;
+        assert!(!clipboard.0.redirect_paste(limit + 1, None));
+        clipboard.on_large_paste(|_| false);
+        assert!(!clipboard.0.redirect_paste(limit + 1, None));
+        clipboard.on_large_paste(|_| true);
+        assert!(!clipboard.0.redirect_paste(limit, None));
+        assert!(clipboard.0.redirect_paste(limit + 1, None));
+        let drag = Clipboard::memory(transfer::kind::DRAG);
+        drag.on_large_paste(|_| panic!("drag must not open a transfer window"));
+        assert!(!drag.0.redirect_paste(limit + 1, None));
+    }
+
     #[tokio::test]
     async fn paste_routes_by_file_size_and_waits_for_the_missing_lane() {
         let paste = Clipboard::memory(transfer::kind::CLIPBOARD);
@@ -293,6 +308,7 @@ mod tests {
             reader.0.read_file(reader.epoch(), 1, 0, 10 * 1024 * 1024 + 1, 0, length)
         });
         let request = rx.recv().await.unwrap();
+        assert!(paste.reading());
         assert!(wire::independent_read(&request));
         let (header, body) = peer::decode(&request).unwrap();
         let Received::Request(id, Body::ReadFile(block)) = wire::decode(&header, body).unwrap() else {
@@ -316,6 +332,18 @@ mod tests {
         let response = Body::Data(wire::Data { size: length as u64, inline: Vec::new() });
         paste.receive(&wire::response(id, response)[0]).unwrap();
         assert!(read.await.unwrap().unwrap() == data);
+
+        // A viewer-side handoff cancels the host's OLE read, never an empty file.
+        let reader = paste.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            reader.0.read_file(reader.epoch(), 2, 0, 10 * 1024 * 1024 + 1, 0, length)
+        });
+        let request = rx.recv().await.unwrap();
+        let (header, _) = peer::decode(&request).unwrap();
+        let reply = wire::failure(header.request_id, farwing_protocol::peer::error_code::UNAVAILABLE, wire::reason::FILE_TRANSFER);
+        paste.receive(&reply).unwrap();
+        let error = read.await.unwrap().unwrap_err();
+        assert_eq!(error.downcast_ref::<windows::core::Error>().unwrap().code(), native::paste_cancelled().code());
         sender.abort();
     }
 

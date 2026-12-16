@@ -1163,7 +1163,8 @@ fn collect_file_guarded(
     Ok(())
 }
 impl LocalFiles {
-    fn read(&self, r: &wire::ReadFile) -> Result<Vec<u8>> {
+    /// None means the viewer handed this paste to the file manager.
+    fn read(&self, s: &Inner, r: &wire::ReadFile) -> Result<Option<Vec<u8>>> {
         let f = self
             .items
             .get(r.index as usize)
@@ -1177,6 +1178,9 @@ impl LocalFiles {
                 "{}",
                 t().features.clipboard_outside_original
             );
+            if n > 0 && s.redirect_paste(f.desc.size, f.root.as_deref()) {
+                return Ok(None);
+            }
             let mut file = std::fs::OpenOptions::new()
                 .read(true)
                 .share_mode(7)
@@ -1220,7 +1224,7 @@ impl LocalFiles {
                 done += got;
             }
             data.truncate(done);
-            return Ok(data);
+            return Ok(Some(data));
         }
         let source = self
             .object
@@ -1235,7 +1239,7 @@ impl LocalFiles {
         if medium.0.tymed == TYMED_HGLOBAL.0 as u32 {
             let bytes = global_bytes(unsafe { medium.0.u.hGlobal })?;
             let start = usize::try_from(r.offset)?.min(bytes.len());
-            return Ok(bytes[start..(start + n).min(bytes.len())].to_vec());
+            return Ok(Some(bytes[start..(start + n).min(bytes.len())].to_vec()));
         }
         let stream =
             unsafe { medium.0.u.pstm.as_ref().cloned() }.ok_or_else(|| anyhow!("{}", t().features.clipboard_no_file_stream))?;
@@ -1247,7 +1251,7 @@ impl LocalFiles {
                 .Read(bytes.as_mut_ptr().cast(), n as u32, Some(&mut got))
                 .ok()?;
             bytes.truncate(got as usize);
-            Ok(bytes)
+            Ok(Some(bytes))
         }
     }
 }
@@ -1342,12 +1346,16 @@ fn serve(s: &Arc<Inner>, epoch: u64, id: u32, body: Body) -> Result<()> {
             let result = if s.file_allowed() {
                 files
                     .ok_or_else(|| anyhow!("{}", t().features.clipboard_file_task_expired))
-                    .and_then(|f| f.read(&read))
+                    .and_then(|f| f.read(s, &read))
             } else {
                 Err(anyhow!("{}", t().features.clipboard_files_off))
             };
             match result {
-                Ok(data) => s.respond_data(epoch, id, read.stream, data, read.independent),
+                Ok(Some(data)) => s.respond_data(epoch, id, read.stream, data, read.independent),
+                Ok(None) => {
+                    s.refuse(id, error_code::UNAVAILABLE, wire::reason::FILE_TRANSFER);
+                    Ok(())
+                }
                 Err(error) => {
                     tracing::debug!(%error, "clipboard file read rejected");
                     tracing::debug!(error = %format!("{error:#}"), "clipboard request refused");
@@ -1534,6 +1542,10 @@ impl Drop for RemoteOffer {
         self.cancel();
     }
 }
+pub(super) fn paste_cancelled() -> windows::core::Error {
+    windows::core::Error::from(ERROR_CANCELLED.to_hresult())
+}
+
 fn com_error(e: anyhow::Error) -> windows::core::Error {
     windows::core::Error::new(E_FAIL, e.to_string())
 }
@@ -1641,6 +1653,9 @@ impl IDataObject_Impl for RemoteData_Impl {
             let d = list
                 .get(f.lindex as usize)
                 .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
+            if self.offer.session.redirect_paste(d.size, None) {
+                return Err(paste_cancelled());
+            }
             self.offer.streams.fetch_add(1, Ordering::AcqRel);
             let stream: IStream = RemoteStream {
                 offer: self.offer.clone(),
@@ -2027,6 +2042,11 @@ impl ISequentialStream_Impl for RemoteStream_Impl {
                     }
                 }
                 if done == length { S_OK } else { S_FALSE }
+            }
+            Err(e) if e.downcast_ref::<windows::core::Error>()
+                .is_some_and(|error| error.code() == ERROR_CANCELLED.to_hresult()) =>
+            {
+                ERROR_CANCELLED.to_hresult()
             }
             Err(e) => {
                 *lock(&self.offer.failure) = Some(e.to_string());

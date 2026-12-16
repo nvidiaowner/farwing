@@ -32,13 +32,22 @@ pub(crate) fn large(size: u64) -> bool {
     size > DUAL_LANE_THRESHOLD
 }
 
-/// Preferred lane when both send queues have room. The first chunk of
-/// a large entry prefers direct; subsequent chunks alternate.
+/// Tie-breaker when both lanes have similar outstanding data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, prost::Enumeration)]
 pub(crate) enum Lane {
     DirectOnly = 0,
     PreferDirect = 1,
     PreferRelay = 2,
+}
+
+// SCTP releases buffered bytes on acknowledgement. Ignore sub-chunk
+// differences so small control frames do not starve either lane.
+fn prefer_relay(lane: Lane, direct: usize, relay: usize) -> bool {
+    if direct.abs_diff(relay) < CHUNK {
+        lane == Lane::PreferRelay
+    } else {
+        relay < direct
+    }
 }
 
 pub(crate) struct Lanes {
@@ -213,7 +222,12 @@ impl FilePeers {
             return outbox::send_while(primary, frame, alive).await;
         }
         let relay = relay.context(unavailable)?;
-        let (first, second) = if lane == Lane::PreferRelay { (relay, primary) } else { (primary, relay) };
+        let relay_first = if paths == Paths::Both {
+            prefer_relay(lane, primary.buffered_amount().await, relay.buffered_amount().await)
+        } else {
+            lane == Lane::PreferRelay
+        };
+        let (first, second) = if relay_first { (relay, primary) } else { (primary, relay) };
         outbox::send_either(first, second, frame, alive).await
     }
 }
@@ -457,6 +471,14 @@ mod tests {
         },
         util::vnet::net::Net,
     };
+
+    #[test]
+    fn slower_lane_yields_before_its_queue_fills() {
+        assert!(!prefer_relay(Lane::PreferRelay, CHUNK, 3 * CHUNK));
+        assert!(prefer_relay(Lane::PreferDirect, 3 * CHUNK, CHUNK));
+        assert!(prefer_relay(Lane::PreferRelay, CHUNK, CHUNK + 64));
+        assert!(!prefer_relay(Lane::PreferDirect, CHUNK + 64, CHUNK));
+    }
 
     #[test]
     fn threshold_and_cross_lane_reordering() {

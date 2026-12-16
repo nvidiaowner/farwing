@@ -94,7 +94,10 @@ enum Backend {
     Native,
     Memory(Arc<memory::Store>),
 }
+type LargePaste = Box<dyn Fn(Option<std::path::PathBuf>) -> bool + Send + Sync>;
+
 struct Inner {
+    large_paste: Mutex<Option<LargePaste>>,
     id: u64,
     /// `TRANSFER` kind of this exchange: CLIPBOARD, or DRAG for a drag's
     /// private file exchange.
@@ -127,6 +130,7 @@ struct Inner {
     pending: Mutex<HashMap<u32, Pending>>,
     reassembly: Mutex<peer::Reassembly>,
     error: Mutex<Option<String>>,
+    last_read: Mutex<Option<std::time::Instant>>,
     file_offers: Option<mpsc::Sender<FileOffer>>,
 }
 static SEND_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -152,6 +156,7 @@ enum Outbound {
 /// Epoch passed to the transport for [`Outbound::Cleanup`] frames.
 const CLEANUP: u64 = 0;
 enum Value {
+    Redirected,
     Data(Vec<u8>),
     Files(Vec<FileItem>),
     Offer(u32, Vec<Format>),
@@ -279,6 +284,8 @@ impl Clipboard {
             pending: Mutex::new(HashMap::new()),
             reassembly: Mutex::new(peer::Reassembly::new(wire::MAX_MESSAGE)),
             error: Mutex::new(None),
+            last_read: Mutex::new(None),
+            large_paste: Mutex::new(None),
             file_offers,
         }))
     }
@@ -320,6 +327,15 @@ impl Clipboard {
     pub(crate) fn delivery_allowed(&self, epoch: u64) -> bool {
         epoch == CLEANUP || (epoch == self.epoch() && self.0.valid(epoch))
     }
+    pub(crate) fn on_large_paste(&self, open: impl Fn(Option<std::path::PathBuf>) -> bool + Send + Sync + 'static) {
+        *lock(&self.0.large_paste) = Some(Box::new(open));
+    }
+
+    pub(crate) fn reading(&self) -> bool {
+        // Cover the ICE loss window after the last block, including inline reads.
+        lock(&self.0.last_read).is_some_and(|at| at.elapsed() < Duration::from_secs(10))
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             enabled: self.0.enabled.load(Ordering::Acquire),
@@ -773,6 +789,7 @@ impl Inner {
                     credit.spend(end - stream.offset)?;
                 }
                 send(stream.epoch, peer::message(FrameType::Transfer, &chunk)).await?;
+                *lock(&self.last_read) = Some(std::time::Instant::now());
                 stream.offset = end;
                 sent += 1;
                 if chunk.last {
@@ -829,6 +846,7 @@ impl Inner {
                     self.refuse(id, farwing_protocol::peer::error_code::FORBIDDEN, wire::reason::FILES_OFF);
                     return Ok(());
                 }
+                self.note_read(&body);
                 match &self.backend {
                     Backend::Native => native::post(native::Command::Request(
                         Arc::downgrade(self),
@@ -846,7 +864,11 @@ impl Inner {
                         lock(&self.credit).remove(&stream);
                     }
                     tracing::debug!(id, code, reason = %message, "remote clipboard request failed");
-                    p.waiter.finish(Err(wire::reason_text(&message).into()));
+                    if message == wire::reason::FILE_TRANSFER {
+                        p.waiter.finish(Ok(Value::Redirected));
+                    } else {
+                        p.waiter.finish(Err(wire::reason_text(&message).into()));
+                    }
                 }
             }
         }
@@ -934,6 +956,7 @@ impl Inner {
             return Ok(false);
         };
         p.waiter.touch();
+        *lock(&self.last_read) = Some(std::time::Instant::now());
         let Expect::Data {
             stream,
             maximum,
@@ -1013,7 +1036,20 @@ impl Inner {
         }
         Ok(true)
     }
+    fn redirect_paste(&self, size: u64, source: Option<&std::path::Path>) -> bool {
+        self.kind == transfer::kind::CLIPBOARD
+            && file_transfer::multipath::large(size)
+            && lock(&self.large_paste).as_ref().is_some_and(|open| open(source.map(ToOwned::to_owned)))
+    }
+
+    fn note_read(&self, body: &Body) {
+        if matches!(body, Body::ReadFile(_) | Body::Fetch(_)) {
+            *lock(&self.last_read) = Some(std::time::Instant::now());
+        }
+    }
+
     fn begin(&self, epoch: u64, expect: Expect, body: Body) -> Result<(u32, Arc<Waiter>)> {
+        self.note_read(&body);
         let id = self.next_request();
         let waiter = Waiter::new();
         {
@@ -1138,6 +1174,7 @@ impl Inner {
         )?;
         match self.wait(epoch, id, w)? {
             Value::Data(v) => Ok(v),
+            Value::Redirected => Err(native::paste_cancelled().into()),
             _ => bail!("{}", t().features.clipboard_wrong_file_response),
         }
     }

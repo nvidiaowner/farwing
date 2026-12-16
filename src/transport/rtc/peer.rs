@@ -258,6 +258,7 @@ impl NativePeer {
         data_channels.workers.spawn(super::access_probe::sample(
             performance.clone(),
             Arc::clone(&connection),
+            data_channels.stream_control.clipboard().clone(),
         ));
         data_channels.workers.spawn(sample_network_performance(
             Arc::clone(&connection),

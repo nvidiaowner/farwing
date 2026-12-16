@@ -195,6 +195,7 @@ pub(crate) mod reason {
     pub const FORMAT_UNAVAILABLE: &str = "format_unavailable";
     /// The offered files are gone or can no longer be read.
     pub const FILES_UNAVAILABLE: &str = "files_unavailable";
+    pub const FILE_TRANSFER: &str = "file_transfer";
     pub const FAILED: &str = "failed";
 }
 

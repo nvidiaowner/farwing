@@ -16,7 +16,11 @@ const HISTORY: usize = 60;
 const RECOVERY_REPLIES: usize = 3;
 const JITTER_MS: u32 = 15;
 
-pub(super) async fn sample(performance: PerformanceMonitor, connection: Arc<RTCPeerConnection>) {
+pub(super) async fn sample(
+    performance: PerformanceMonitor,
+    connection: Arc<RTCPeerConnection>,
+    clipboard: crate::features::clipboard::Clipboard,
+) {
     let dtls = connection.sctp().transport();
     let ice = dtls.ice_transport();
     let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -45,7 +49,8 @@ pub(super) async fn sample(performance: PerformanceMonitor, connection: Arc<RTCP
             None => None,
         };
         misses = if rtt.is_some() { 0 } else { misses + 1 };
-        let reading = window.push(rtt);
+        let mut reading = window.push(rtt);
+        reading.quality.clipboard_busy = clipboard.reading();
         performance.set_baidu_rtt(reading.rtt_ms);
         ice.report_access_path(reading.quality, reading.recovered).await;
     }
@@ -116,6 +121,7 @@ impl ProbeWindow {
         let missing = self.recent - current.len();
         let rtt_ms = median(current.iter().copied(), 1).filter(|_| !tail.is_empty());
         let quality = AccessPathQuality {
+            clipboard_busy: false,
             rtt_increase_ms: match (rtt_ms, typical) {
                 (Some(now), Some(normal)) if current.len() >= 5 => now.saturating_sub(normal),
                 _ => 0,

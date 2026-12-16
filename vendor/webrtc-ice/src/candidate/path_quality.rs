@@ -1,10 +1,8 @@
 //! Measured quality of candidate pairs, for the controlling agent's choice
 //! among three kinds of path ([`PathClass`]): direct, relayed over UDP, and
 //! relayed over TCP or TLS (this side's leg to the relay server; the relay
-//! forwards over UDP either way). A stream relay only stalls when its own
-//! leg loses packets, and carriers that throttle UDP rarely touch TLS, so
-//! neither relay is preferred by rule: the session uses the cheapest by
-//! measurement, and the best path of each other kind stays probed.
+//! forwards over UDP either way). Each other kind stays probed while the
+//! selected path carries traffic.
 //!
 //! Each pair keeps a once-a-second series of its check counters, its smoothed
 //! RTT and, while selected, the application's media counters (packets
@@ -20,10 +18,9 @@
 //! measured on its media; the alternatives carry none and are probed with
 //! connectivity checks four times a second. The session moves to another
 //! relay, or from a direct path to a relay, that is cheaper by
-//! max(30 ms, 25 %). Leaving a direct path without measured loss above 1 %
-//! needs twice that margin: a relay's idle probe should not displace a
-//! working direct path for a modest RTT gain. Concurrent degradation on a
-//! public reference path discounts the part of that gain it can explain.
+//! max(30 ms, 25 %). Below 4 % loss, leaving direct or moving from UDP
+//! to stream relay needs max(100 ms, 50 %) to offset the idle probe advantage.
+//! A public reference path discounts the part of that gain it can explain.
 //! A direct path can take over
 //! when it costs no more than the relay. The verdict holds for three
 //! seconds before switching; the cheapest qualifying alternative wins.
@@ -164,6 +161,8 @@ pub struct AccessPathQuality {
     pub rtt_increase_ms: u32,
     /// Share of unanswered probes in a populated window.
     pub loss: f64,
+    /// This desktop is carrying or sharing its uplink with a clipboard read.
+    pub clipboard_busy: bool,
 }
 
 /// Why `alternative` should carry the session instead of `current`, if it
@@ -178,6 +177,11 @@ pub(crate) fn better(
     alternative.loss?;
     let leaving_direct = current_class == PathClass::Direct && alternative_class != PathClass::Direct;
     let check_alarm = !current.media && current.loss.is_some_and(|loss| loss >= ALARM_LOSS);
+    // Copy bursts can saturate the shared link. Keep the working desktop
+    // unless loss is severe; ICE still replaces unwritable pairs immediately.
+    if leaving_direct && access.clipboard_busy && current.loss.unwrap_or(0.0) < 0.15 {
+        return None;
+    }
     let adjusted = if leaving_direct && !check_alarm {
         let rtt_gap = current.rtt_ms.saturating_sub(alternative.rtt_ms);
         Measure {
@@ -192,8 +196,11 @@ pub(crate) fn better(
     let alternative_cost = alternative.cost();
     let normal_margin = (current_cost * MARGIN_SHARE).max(MARGIN_MS);
     let margin = match (current_class, alternative_class) {
+        // An idle TURN check can be 80–90 ms faster than a healthy loaded
+        // path. Prefer UDP over a stream relay in that range, not vice versa.
         (PathClass::Direct, PathClass::UdpRelay | PathClass::StreamRelay)
-            if adjusted.penalty() == 0.0 => 2.0 * normal_margin,
+        | (PathClass::UdpRelay, PathClass::StreamRelay)
+            if adjusted.loss.unwrap_or(0.0) < 0.04 => (2.0 * normal_margin).max(100.0),
         (PathClass::UdpRelay | PathClass::StreamRelay, PathClass::Direct) => 0.0,
         _ => normal_margin,
     };
@@ -233,6 +240,7 @@ pub(crate) fn cheapest_better(
 #[derive(Default, Debug)]
 pub(crate) struct PathQuality {
     samples: VecDeque<Sample>,
+    last_relay_rtt: Option<(u64, u32)>,
     retry_after: u64,
     strikes: u32,
     left_at: u64,
@@ -355,6 +363,22 @@ impl PathQuality {
                 media,
             },
         })
+    }
+
+    pub(crate) fn remember_relay(&mut self, now: u64, rtt_ms: u32) {
+        self.last_relay_rtt = Some((now, rtt_ms));
+    }
+
+    /// Do not immediately buy back a relay at its empty-queue RTT. Keep the
+    /// last carried window's RTT for one retry interval, not its packet loss.
+    pub(crate) fn alternative(&self, now: u64, in_flight: u64) -> Option<Measure> {
+        let mut estimate = self.measure(now, in_flight)?;
+        if let Some((at, rtt)) = self.last_relay_rtt {
+            if now.saturating_sub(at) < RETRY_BASE {
+                estimate.rtt_ms = estimate.rtt_ms.max(rtt);
+            }
+        }
+        Some(estimate)
     }
 
     /// The session left this path for losing too much of its media: do not
@@ -511,15 +535,41 @@ mod tests {
     }
 
     #[test]
+    fn recently_used_relay_keeps_its_loaded_rtt_only_while_idle() {
+        let mut relay = PathQuality::default();
+        relay.remember_relay(SECOND, 105);
+        let now = feed(&mut relay, 41, 10, (4, 4), 39, None);
+        assert_eq!(relay.measure(now, 0).unwrap().rtt_ms, 39);
+        assert_eq!(relay.alternative(now, 0).unwrap().rtt_ms, 105);
+        let later = feed(&mut relay, 62, 10, (4, 4), 39, None);
+        assert_eq!(relay.alternative(later, 0).unwrap().rtt_ms, 39);
+    }
+
+    #[test]
+    fn loaded_desktop_does_not_chase_idle_turn_checks() {
+        let idle = measure(36, 0.0, false);
+        assert!(better(&measure(43, 0.02, true), Direct, &idle, UdpRelay).is_none());
+        assert!(better(&measure(44, 0.035, true), Direct, &idle, UdpRelay).is_none());
+        assert!(better(&measure(117, 0.0, true), Direct, &idle, UdpRelay).is_none());
+        assert!(better(&measure(131, 0.0, true), UdpRelay, &idle, StreamRelay).is_none());
+        let busy = AccessPathQuality { clipboard_busy: true, ..Default::default() };
+        let burst = measure(117, 0.035, true);
+        assert!(super::better(&burst, Direct, &idle, UdpRelay, busy).is_none());
+        assert!(better(&burst, Direct, &idle, UdpRelay).is_some());
+        assert!(super::better(&measure(117, 0.2, true), Direct, &idle, UdpRelay, busy).is_some());
+        assert!(super::better(&burst, UdpRelay, &idle, Direct, busy).is_some());
+    }
+
+    #[test]
     fn shared_access_degradation_does_not_displace_direct() {
         let relay = measure(40, 0.0, false);
         let direct = measure(110, 0.12, true);
-        let shared = AccessPathQuality { rtt_increase_ms: 65, loss: 0.12 };
+        let shared = AccessPathQuality { rtt_increase_ms: 65, loss: 0.12, ..Default::default() };
         assert!(better(&direct, Direct, &relay, UdpRelay).is_some());
         assert!(super::better(&direct, Direct, &relay, UdpRelay, shared).is_none());
 
-        let loss_only = AccessPathQuality { rtt_increase_ms: 0, loss: 0.10 };
-        let latency_only = AccessPathQuality { rtt_increase_ms: 65, loss: 0.0 };
+        let loss_only = AccessPathQuality { loss: 0.10, ..Default::default() };
+        let latency_only = AccessPathQuality { rtt_increase_ms: 65, ..Default::default() };
         assert!(super::better(&measure(42, 0.10, true), Direct, &relay, UdpRelay, loss_only).is_none());
         assert!(super::better(&measure(110, 0.0, true), Direct, &relay, UdpRelay, latency_only).is_none());
 

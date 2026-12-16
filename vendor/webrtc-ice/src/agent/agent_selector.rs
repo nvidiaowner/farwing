@@ -141,6 +141,7 @@ pub(crate) struct PathChoice {
     pub(crate) hold: u32,
     holding: std::sync::Weak<CandidatePair>,
     decided_at: u64,
+    next_recovery_punch: u64,
     /// The path a retry came from, and when the retry's trial ends.
     trial: Option<(std::sync::Weak<CandidatePair>, u64)>,
     /// A relay chosen over a better-ranked path.
@@ -166,6 +167,16 @@ impl LoadTest {
 }
 
 impl PathChoice {
+    fn probing(&self) -> Option<Arc<CandidatePair>> {
+        if let Some(test) = &self.load {
+            test.pair.upgrade()
+        } else if self.hold > 0 {
+            self.holding.upgrade()
+        } else {
+            None
+        }
+    }
+
     fn pinned(&self, pair: &Arc<CandidatePair>) -> bool {
         self.pinned
             .as_ref()
@@ -615,12 +626,16 @@ impl AgentInternal {
         let relay_grace = Duration::from_secs(10).as_nanos() as u64;
         let mut kept_udp_relay = false;
         let mut kept_stream_relay = false;
+        let probing = self.path_choice.lock().unwrap_or_else(|e| e.into_inner()).probing();
 
         for pair in &ordered {
             if pair.pruned.load(Ordering::Relaxed) {
                 continue;
             }
 
+            if probing.as_ref().is_some_and(|target| Arc::ptr_eq(pair, target)) {
+                continue;
+            }
             let class = path_class(pair);
             if class != PathClass::Direct {
                 let created = pair.created_at_nanos.load(Ordering::Relaxed);
@@ -712,21 +727,38 @@ impl AgentInternal {
         if !self.agent_conn.get_selected_pair().is_some_and(|pair| path_class(&pair) != PathClass::Direct) {
             return;
         }
+        if self.path_choice.lock().unwrap_or_else(|e| e.into_inner()).load.is_some() {
+            return;
+        }
+        let mut reusable = false;
         {
             let pairs = self.agent_conn.checklist.lock().await;
             for pair in pairs.iter().filter(|pair| {
-                path_class(pair) == PathClass::Direct
+                !pair.pruned.load(Ordering::Relaxed)
+                    && path_class(pair) == PathClass::Direct
                     && pair.local_candidate().network_type().is_udp()
                     && pair.remote.network_type().is_udp()
             }) {
+                reusable |= self.ice_writable(pair);
                 pair.quality.lock().expect("path quality poisoned").retry_now();
             }
         }
-        log::info!(target: "webrtc_ice::agent::path", "access path recovered; retrying direct UDP while keeping relay");
         self.request_connectivity_check();
-        if !self.probe_punching_disabled {
-            self.punch.retry(self).await;
+        if reusable || self.probe_punching_disabled {
+            log::debug!(target: "webrtc_ice::agent::path", "access recovered; rechecking existing UDP pairs");
+            return;
         }
+        {
+            let mut choice = self.path_choice.lock().unwrap_or_else(|e| e.into_inner());
+            let now = CandidatePair::now_nanos();
+            if now < choice.next_recovery_punch {
+                return;
+            }
+            // Repeated ICMP recovery edges should not restart a punch every few seconds.
+            choice.next_recovery_punch = now + Duration::from_secs(30).as_nanos() as u64;
+        }
+        log::info!(target: "webrtc_ice::agent::path", "access recovered; no writable direct UDP pair, retrying punch");
+        self.punch.retry(self).await;
     }
 
     /// Keep the session on the cheapest of the selected path and the best
@@ -743,6 +775,9 @@ impl AgentInternal {
         }
         let on = path_class(&selected);
         let access = *self.access_path.lock().unwrap_or_else(|e| e.into_inner());
+        // Keep probing the same writable pair across the hold and load test.
+        // A newly punched, idle port can otherwise win every RTT comparison.
+        let probing = self.path_choice.lock().unwrap_or_else(|e| e.into_inner()).probing();
         let mut alternatives: Vec<Arc<CandidatePair>> = Vec::new();
         for class in [PathClass::Direct, PathClass::UdpRelay, PathClass::StreamRelay] {
             if class == on {
@@ -756,7 +791,10 @@ impl AgentInternal {
                         && self.ice_writable(pair)
                         && self.ice_ready_to_send(pair)
                 })
-                .min_by_key(|pair| pair.smoothed_round_trip_ms.load(Ordering::Relaxed));
+                .min_by_key(|pair| {
+                    let preferred = probing.as_ref().is_some_and(|target| Arc::ptr_eq(pair, target));
+                    (!preferred, pair.smoothed_round_trip_ms.load(Ordering::Relaxed))
+                });
             if let Some(best) = best {
                 alternatives.push(Arc::clone(best));
             }
@@ -781,6 +819,10 @@ impl AgentInternal {
             }
         }
         if alternatives.is_empty() {
+            if self.path_choice.lock().unwrap_or_else(|e| e.into_inner()).load.take().is_some() {
+                self.end_load_test();
+                log::info!(target: "webrtc_ice::agent::path", "path load test cancelled: no usable alternative");
+            }
             log::debug!(
                 target: "webrtc_ice::agent::path",
                 "path choice: no usable path besides {selected} ({})",
@@ -808,7 +850,7 @@ impl AgentInternal {
             .map(|pair| {
                 let quality = pair.quality.lock().expect("path quality poisoned");
                 (
-                    quality.measure(now, in_flight(pair)),
+                    quality.alternative(now, in_flight(pair)),
                     quality.blocked(now),
                     quality.was_left(now),
                 )
@@ -837,6 +879,7 @@ impl AgentInternal {
                 Some(test) => match alternatives.iter().position(|pair| test.of(pair)) {
                     None => {
                         self.end_load_test();
+                        log::info!(target: "webrtc_ice::agent::path", "path load test cancelled: tested pair no longer eligible");
                         None
                     }
                     Some(_) if now < test.until => {
@@ -854,6 +897,7 @@ impl AgentInternal {
             let received = self.end_load_test();
             let loss = 1.0 - (f64::from(received) / f64::from(test.total.max(1))).min(1.0);
             let Some(probed) = probed else {
+                log::info!(target: "webrtc_ice::agent::path", "path load test inconclusive: missing check samples for {alternative}");
                 return;
             };
             let loaded = Measure {
@@ -1045,6 +1089,11 @@ impl AgentInternal {
             choice.hold = 0;
             choice.trial.is_some()
         };
+        if path_class(selected) != PathClass::Direct {
+            if let Some(measure) = current {
+                selected.quality.lock().expect("path quality poisoned").remember_relay(now, measure.rtt_ms);
+            }
+        }
         let left_for = current
             .filter(|current| current.lossy_under_load())
             .map(|_| {

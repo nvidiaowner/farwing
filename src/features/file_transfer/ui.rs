@@ -14,6 +14,15 @@ pub(crate) fn open(
     device: crate::account::api::DeviceInfo,
     options: crate::media::ConnectionMediaOptions,
 ) -> Result<()> {
+    open_for_paste(client, device, options, None)
+}
+
+pub(crate) fn open_for_paste(
+    client: Arc<crate::account::client::AuthenticatedClient>,
+    device: crate::account::api::DeviceInfo,
+    options: crate::media::ConnectionMediaOptions,
+    source: Option<std::path::PathBuf>,
+) -> Result<()> {
     crate::account::api::validate_device_id(&device.device_id)?;
     let runtime = tokio::runtime::Handle::current();
     let key = format!("files:{}:{}", client.device_id(), device.device_id);
@@ -34,7 +43,9 @@ pub(crate) fn open(
             let _enter = runtime.enter();
             let handle = super::service::start(client.clone(), device.clone(), options);
             let previous = handle.snapshot();
-            let local = if previous.local.path.is_empty() {
+            let local = if let Some(parent) = source.as_deref().and_then(std::path::Path::parent) {
+                parent.to_string_lossy().into_owned()
+            } else if previous.local.path.is_empty() {
                 super::storage::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads)
                     .filter(|p| p.is_dir())
                     .map_or_else(|| ":/".into(), |p| p.to_string_lossy().into_owned())
@@ -43,13 +54,17 @@ pub(crate) fn open(
             };
             let remote = if previous.remote.path.is_empty() { ":/".into() } else { previous.remote.path };
             let error = handle.send(Command::Browse(false, local.clone())).err().map(|e| e.to_string());
+            let mut local = Pane::new(local, false);
+            if let Some(path) = source {
+                local.selection.insert(path.to_string_lossy().into_owned());
+            }
             Box::new(Window {
                 client,
                 local_name: crate::platform::windows::device_profile::computer_name()
                     .unwrap_or_else(|_| t().features.transfer_this_pc.into()),
                 alias: device.alias,
                 handle,
-                local: Pane::new(local, false),
+                local,
                 remote: Pane::new(remote, true),
                 connection_generation: 0,
                 dialog: None,

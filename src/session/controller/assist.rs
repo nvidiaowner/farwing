@@ -133,6 +133,7 @@ pub(super) async fn resolve(
         client,
         visit: super::record::new_visit(),
         target_device_id: String::new(),
+        file_device: None,
         controller_device_id,
         profile,
         default_codec: profile.codec,
