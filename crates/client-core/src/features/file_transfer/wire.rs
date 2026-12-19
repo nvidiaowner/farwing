@@ -5,7 +5,8 @@
 //! `RESPONSE` flag; `ItemDone` pushes carry ID 0. A message larger than
 //! [`crate::protocol::peer::FRAGMENT`] is split over consecutive frames of the same ID, all but the
 //! last flagged `MORE` (§5.1). File data travels as `TRANSFER{kind: FILE}`
-//! paced by `FLOW{channel: BULK, kind: FILE}` on the bulk channel.
+//! paced by `FLOW{channel: BULK, kind: FILE}` on the same file transport.
+//! Older peers and small files use the session's bulk channel.
 use super::model::{FileEntry, FileInfo, entry};
 use crate::i18n::t;
 use crate::protocol::peer::{FrameType, Header, flags};
@@ -20,7 +21,7 @@ pub const MAX_MESSAGE: usize = 32 * 1024 * 1024;
 pub struct FileMessage {
     #[prost(
         oneof = "Body",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 21, 22, 23, 24, 25, 26, 30"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 20, 21, 22, 23, 24, 25, 26, 27, 30"
     )]
     pub body: Option<Body>,
 }
@@ -48,6 +49,8 @@ pub enum Body {
     DownloadStart(DownloadStart),
     #[prost(message, tag = "10")]
     Cancel(Cancel),
+    #[prost(message, tag = "11")]
+    RelayOffer(RelayDescription),
     // ----------------------------------------------- responses (H→C)
     #[prost(message, tag = "20")]
     Listing(Listing),
@@ -61,6 +64,8 @@ pub enum Body {
     Manifest(Manifest),
     #[prost(message, tag = "25")]
     Accepted(Accepted),
+    #[prost(message, tag = "27")]
+    RelayAnswer(RelayDescription),
     // ------------------------------------------------- pushes (H→C)
     #[prost(message, tag = "30")]
     ItemDone(ItemDone),
@@ -86,6 +91,8 @@ impl Body {
             Self::Manifest(_) => "Manifest",
             Self::Accepted(_) => "Accepted",
             Self::ItemDone(_) => "ItemDone",
+            Self::RelayOffer(_) => "RelayOffer",
+            Self::RelayAnswer(_) => "RelayAnswer",
         }
     }
 }
@@ -330,6 +337,8 @@ pub struct UploadStart {
     /// Start of every item after the controller checked the tails.
     #[prost(uint64, repeated, tag = "2")]
     pub offsets: Vec<u64>,
+    #[prost(enumeration = "super::multipath::Paths", tag = "3")]
+    pub paths: i32,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -355,10 +364,35 @@ pub struct Manifest {
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct DownloadStart {
+    #[prost(bool, tag = "3")]
+    pub dual_lane: bool,
+    #[prost(enumeration = "super::multipath::Paths", tag = "4")]
+    pub paths: i32,
     #[prost(uint32, tag = "1")]
     pub transfer: u32,
     #[prost(message, repeated, tag = "2")]
     pub items: Vec<ItemPlan>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RelayDescription {
+    #[prost(string, tag = "1")]
+    pub sdp: String,
+    /// False keeps the legacy TURN-only offer/answer meaning.
+    #[prost(bool, tag = "2")]
+    pub direct: bool,
+}
+
+/// A relay offer is sent in a single FILE request frame.
+pub fn relay_offer(bytes: &[u8]) -> Option<(u32, RelayDescription)> {
+    let (header, body) = crate::protocol::peer::decode(bytes).ok()?;
+    if header.frame_type() != Some(FrameType::File) || header.flags != 0 || header.request_id == 0 {
+        return None;
+    }
+    match decode_message(&header, body).ok()?.body {
+        Ok(Body::RelayOffer(offer)) => Some((header.request_id, offer)),
+        _ => None,
+    }
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -763,6 +797,7 @@ mod tests {
     #[test]
     fn data_frames_are_classified_by_kind() {
         let data = chunk(&Chunk {
+            sequence: 0,
             stream: 4,
             kind: transfer::kind::FILE,
             offset: 0,

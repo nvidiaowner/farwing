@@ -94,6 +94,9 @@ fn controller_hello() -> peer::Hello {
         feature::CLIPBOARD,
         feature::CLIPBOARD_FILES,
         feature::FILES,
+        feature::FILES_DUAL_LANE,
+        feature::FILES_INDEPENDENT_LANES,
+        feature::CLIPBOARD_FILE_LANES,
         feature::CURSOR_PARTICIPANTS,
     ]);
     if crate::features::stream_control::controller_recovery() {
@@ -140,24 +143,11 @@ impl DataChannels {
         let text_channel = channel(label::SESSION);
         let bulk_channel = channel(label::BULK);
         let clipboard = clipboard_of(&stream_control);
+        let files = stream_control.file_transfer().clone();
         let session_channel = text_channel.clone();
-        workers.spawn(clipboard.clone().sender(move |epoch, data| {
-            let bulk = crate::features::clipboard::is_bulk(&data);
-            let channel = if bulk {
-                bulk_channel.clone()
-            } else {
-                session_channel.clone()
-            };
-            let owner = clipboard.clone();
-            let frame = Bytes::from(data);
-            async move {
-                if bulk {
-                    crate::transport::outbox::send_while(&channel, frame, || owner.delivery_allowed(epoch)).await
-                } else {
-                    crate::transport::outbox::send(&channel, frame).await
-                }
-            }
-        }));
+        workers.spawn(async move {
+            clipboard.run_sender(session_channel, bulk_channel, files).await;
+        });
         workers.spawn(send_remote_input(
             control_channel.clone(),
             core.control.clone(),
@@ -314,7 +304,6 @@ async fn route_message(
         Controller::File => stream_control
             .file_transfer()
             .receive(data)
-            .await
             .map(drop)
             .map_err(|error| ("file transfer", error)),
         Controller::Diagnostics => stream_control
@@ -639,7 +628,12 @@ mod tests {
         control.set_transport_connected(true);
         control.set_data_channel_open(label::CONTROL, true);
         let local = peer::decode_hello(&control.hello_request(None).unwrap())?.unwrap();
-        assert!(local.hello.has(feature::FILES));
+        for capability in [
+            feature::FILES, feature::FILES_DUAL_LANE,
+            feature::FILES_INDEPENDENT_LANES, feature::CLIPBOARD_FILE_LANES,
+        ] {
+            assert!(local.hello.has(capability));
+        }
         let route = async |label: &str, data: Vec<u8>| {
             route_message(label, &Bytes::from(data), control, mapping, None).await;
         };

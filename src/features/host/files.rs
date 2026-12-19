@@ -1,9 +1,15 @@
 //! FILE v2 admission and session/bulk channel ownership for the
 //! ordinary-user executor. Frames pass through unchanged in both directions.
 use super::{Lease, lock};
-use crate::features::file_transfer::host::{self as executor, agent::Backend};
+use crate::features::file_transfer::{
+    host::{self as executor, agent::Backend},
+    multipath::{FilePeers, LanePeer, Paths, PeerKind, SETUP_TIMEOUT},
+    wire::{self, Body, RelayDescription},
+};
 use crate::i18n::t;
-use anyhow::{Result, ensure};
+use crate::protocol::peer::channel;
+use anyhow::{Context, Result, ensure};
+use farwing_net::channel::{Channel, WeakChannel};
 use std::{
     collections::HashMap,
     sync::{
@@ -14,7 +20,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use farwing_net::channel::{Channel, WeakChannel};
+use webrtc::ice_transport::ice_server::RTCIceServer;
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Status {
     pub active: bool,
@@ -25,162 +31,285 @@ struct State {
     capabilities: executor::Capabilities,
     channels: HashMap<String, WeakChannel>,
     generation: u64,
-    incoming: Option<mpsc::Sender<(u64, Vec<u8>)>>,
-    receiver: Option<mpsc::Receiver<(u64, Vec<u8>)>>,
+    peers: FilePeers,
 }
-#[derive(Clone)]
-pub(crate) struct Receiver(Arc<Mutex<State>>);
-impl Default for Receiver {
-    fn default() -> Self {
-        let (tx, rx) = mpsc::channel(32);
-        Self(Arc::new(Mutex::new(State {
-            incoming: Some(tx),
-            receiver: Some(rx),
-            ..Default::default()
-        })))
+impl State {
+    fn owns(&self, channel: &Channel) -> bool {
+        self.channels
+            .get(channel.label())
+            .is_some_and(|c| c.ptr_eq(&channel.downgrade()))
+    }
+
+    fn channel(&self, label: &str) -> Option<Channel> {
+        self.channels.get(label).and_then(WeakChannel::upgrade)
     }
 }
+
+#[derive(Clone)]
+pub(crate) struct Receiver {
+    incoming: mpsc::Sender<(u64, bytes::Bytes)>,
+    state: Arc<Mutex<State>>,
+    ice_servers: Arc<Mutex<Vec<RTCIceServer>>>,
+}
+
 impl Receiver {
+    pub(super) fn start(
+        ice_servers: Arc<Mutex<Vec<RTCIceServer>>>,
+        clipboard: super::clipboard::Receiver,
+        lease: Lease,
+        connected: Arc<AtomicBool>,
+        cancel: CancellationToken,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let (incoming, input) = mpsc::channel(32);
+        let receiver = Self {
+            incoming,
+            state: Arc::new(Mutex::new(State::default())),
+            ice_servers,
+        };
+        let worker = tokio::spawn(run(
+            receiver.clone(),
+            input,
+            clipboard,
+            lease,
+            connected,
+            cancel,
+        ));
+        (receiver, worker)
+    }
+
+    pub(super) fn peers(&self) -> FilePeers {
+        lock(&self.state).peers.clone()
+    }
+
+    async fn answer_lane(
+        &self,
+        generation: u64,
+        id: u32,
+        offer: RelayDescription,
+        cancel: &CancellationToken,
+        lease: &Lease,
+    ) {
+        let channel = {
+            let state = lock(&self.state);
+            if state.generation != generation {
+                return;
+            }
+            state.channel(channel::SESSION)
+        };
+        let Some(channel) = channel else {
+            return;
+        };
+        let setup = async {
+            ensure!(
+                lease.file_access(),
+                "{}",
+                t().features.transfer_permission_off
+            );
+            let servers = lock(&self.ice_servers).clone();
+            let kind = if offer.direct {
+                PeerKind::Direct
+            } else {
+                PeerKind::Relay
+            };
+            let peer = LanePeer::new(kind, servers).await?;
+            let sender = self.incoming.clone();
+            peer.on_frame(move |bytes| {
+                let sender = sender.clone();
+                Box::pin(async move {
+                    // The dispatcher checks the generation after dequeueing.
+                    let _ = sender.send((generation, bytes)).await;
+                })
+            });
+            let sdp = peer.answer(offer.sdp).await?;
+            let mut state = lock(&self.state);
+            ensure!(
+                state.generation == generation && lease.file_access(),
+                "{}",
+                t().features.transfer_connection_ended
+            );
+            *state.peers.slot(kind) = Some(peer);
+            Ok::<_, anyhow::Error>(Body::RelayAnswer(RelayDescription {
+                sdp,
+                direct: offer.direct,
+            }))
+        };
+        let frames = tokio::select! {
+            _ = cancel.cancelled() => return,
+            result = tokio::time::timeout(SETUP_TIMEOUT, setup) => match result {
+                Ok(Ok(answer)) => wire::response(id, answer),
+                error => {
+                    tracing::debug!(?error, "file data path not available");
+                    wire::failed(id, &wire::Failure::new(wire::code::DENIED, ""))
+                }
+            },
+        };
+        let _ = crate::transport::outbox::send_all(
+            &channel,
+            frames.into_iter().map(bytes::Bytes::from),
+            || !cancel.is_cancelled(),
+        )
+        .await;
+    }
+
     pub fn capabilities(&self, capabilities: executor::Capabilities) {
-        let mut state = lock(&self.0);
+        let mut state = lock(&self.state);
         if state.capabilities != capabilities {
-            tracing::debug!(files = capabilities.files, "host file capabilities negotiated");
+            tracing::debug!(
+                files = capabilities.files,
+                "host file capabilities negotiated"
+            );
             state.capabilities = capabilities;
         }
     }
     pub fn bind(&self, channel: &Channel) {
-        let mut s = lock(&self.0);
-        if s.channels
-            .get(channel.label())
-            .is_some_and(|old| !old.ptr_eq(&channel.downgrade()))
-        {
-            s.generation = s.generation.wrapping_add(1);
-        }
-        s.channels
+        let mut s = lock(&self.state);
+        let old = s
+            .channels
             .insert(channel.label().to_owned(), channel.downgrade());
+        if old.is_some_and(|old| !old.ptr_eq(&channel.downgrade())) {
+            s.generation = s.generation.wrapping_add(1);
+            s.peers = FilePeers::default();
+        }
     }
     pub fn close(&self, channel: &Channel) {
-        let mut s = lock(&self.0);
-        if s.channels
-            .get(channel.label())
-            .is_some_and(|old| old.ptr_eq(&channel.downgrade()))
-        {
+        let mut s = lock(&self.state);
+        if s.owns(channel) {
             s.channels.remove(channel.label());
             s.generation = s.generation.wrapping_add(1);
+            s.peers = FilePeers::default();
         }
     }
     pub async fn receive(&self, channel: &Channel, bytes: &[u8]) -> Result<()> {
-        let delivery = {
-            let s = lock(&self.0);
-            if !s
-                .channels
-                .get(channel.label())
-                .is_some_and(|old| old.ptr_eq(&channel.downgrade()))
-            {
+        let generation = {
+            let state = lock(&self.state);
+            if !state.owns(channel) {
                 return Ok(());
             }
-            s.incoming.clone().map(|tx| (tx, s.generation))
+            state.generation
         };
-        if let Some((tx, generation)) = delivery {
-            tx.send((generation, bytes.to_vec()))
-                .await
-                .map_err(|_| anyhow::anyhow!(t().features.host_file_queue_closed))?;
-        }
-        Ok(())
+        self.incoming
+            .send((generation, bytes::Bytes::copy_from_slice(bytes)))
+            .await
+            .map_err(|_| anyhow::anyhow!(t().features.host_file_queue_closed))
     }
 }
-pub(super) async fn run(
+
+async fn run(
     receiver: Receiver,
+    mut input: mpsc::Receiver<(u64, bytes::Bytes)>,
+    clipboard: super::clipboard::Receiver,
     lease: Lease,
     connected: Arc<AtomicBool>,
     cancel: CancellationToken,
-    scope: String,
 ) {
-    let mut input = lock(&receiver.0)
-        .receiver
-        .take()
-        .expect("file receiver has one owner");
-    let mut backend: Option<(u64, Backend)> = None;
+    let mut generation = 0;
+    let mut backend: Option<Backend> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(25));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut pending: Option<(u64, Vec<u8>)> = None;
+    let mut pending = None;
+    let mut lane_setup = tokio::task::JoinSet::new();
     loop {
         if cancel.is_cancelled() || !lease.requested() {
             break;
         }
-        let (generation, text_ready, file_ready) = {
-            let s = lock(&receiver.0);
-            let open = |name| {
-                s.channels
-                    .get(name)
-                    .and_then(WeakChannel::upgrade)
-                    .is_some_and(|c| c.is_open())
-            };
+        let file_access = lease.file_access();
+        let (current, text_ready, ready, capabilities) = {
+            let mut state = lock(&receiver.state);
+            if !file_access {
+                state.peers = FilePeers::default();
+            }
+            let open = |label| state.channel(label).is_some_and(|c| c.is_open());
+            let text = open(channel::SESSION);
             (
-                s.generation,
-                open(crate::protocol::peer::channel::SESSION),
-                open(crate::protocol::peer::channel::BULK),
+                state.generation,
+                text,
+                text && open(channel::BULK),
+                state.capabilities,
             )
         };
-        let ready = text_ready && file_ready;
-        if backend
-            .as_ref()
-            .is_some_and(|(g, _)| *g != generation || !ready)
-        {
-            lease.file_notices(backend.take().unwrap().1.close().await);
+        if generation != current || (backend.is_some() && !ready) {
+            if let Some(b) = backend.take() {
+                lease.file_notices(b.close().await);
+            }
             pending = None;
+            generation = current;
         }
         if backend.is_none() && ready && pending.is_some() {
-            match Backend::new(scope.clone(), cancel.child_token()) {
-                Ok(created) => backend = Some((generation, created)),
+            match Backend::new(lease.file_scope(), cancel.child_token()) {
+                Ok(created) => backend = Some(created),
                 Err(error) => {
-                    lease.file_status(Status { active: false, error: Some(error.to_string()) });
+                    lease.file_status(Status {
+                        active: false,
+                        error: Some(error.to_string()),
+                    });
                     break;
                 }
             }
         }
-        let allowed = lease.file_access() && connected.load(Ordering::Acquire);
-        let revision = backend.as_ref().map_or(0, |(_, b)| {
-            b.policy(allowed, lock(&receiver.0).capabilities)
-        });
-        let sender = backend.as_ref().map(|(_, b)| b.input.clone());
-        if let Some((_, b)) = &backend {
+        let allowed = file_access && connected.load(Ordering::Acquire);
+        let revision = backend.as_ref().map(|b| {
+            let revision = b.policy(allowed, capabilities);
             lease.file_notices(b.notices.take());
             lease.file_status(Status {
                 active: allowed && b.ready.load(Ordering::Acquire),
                 error: lock(&b.error).clone(),
             });
-        }
-
+            revision
+        });
+        let sender = backend.as_ref().map(|b| b.input.clone());
         tokio::select! {
-            _=cancel.cancelled()=>break,
-            _=tick.tick()=>{},
-            packet=input.recv(), if pending.is_none() && text_ready=>{
-                let Some((g,packet))=packet else{break};
-                if g != generation {continue;}
-                let _ = file_ready;
-                pending=Some((if backend.is_some(){revision}else{u64::MAX},packet));
+            _ = cancel.cancelled() => break,
+            _ = tick.tick() => lock(&receiver.state).peers.prune(),
+            _ = lane_setup.join_next(), if !lane_setup.is_empty() => {},
+            packet = input.recv(), if pending.is_none() && text_ready => {
+                let Some((g, packet)) = packet else { break };
+                if g != generation { continue; }
+                if crate::transport::transfer::clipboard_sequence(&packet).is_some() {
+                    if allowed && let Some(channel) = lock(&receiver.state).channel(channel::BULK)
+                        && let Err(error) = clipboard.receive_bulk(&channel, &packet)
+                    {
+                        tracing::warn!(%error, "clipboard file chunk rejected");
+                    }
+                    continue;
+                }
+                if let Some((id, offer)) = wire::relay_offer(&packet) {
+                    if lane_setup.len() < 2 {
+                        let receiver = receiver.clone();
+                        let cancel = cancel.clone();
+                        let lease = lease.clone();
+                        lane_setup.spawn(async move {
+                            receiver.answer_lane(g, id, offer, &cancel, &lease).await;
+                        });
+                    }
+                    continue;
+                }
+                // The first packet starts the backend and precedes its first policy.
+                pending = Some((revision, Vec::from(packet)));
             },
-            permit=async{match &sender{Some(tx)=>tx.reserve().await,None=>std::future::pending().await}}, if pending.is_some()=>{
-                let Ok(permit)=permit else{break};
-                let packet=pending.take().unwrap();
-                if packet.0==revision||packet.0==u64::MAX{
-                    permit.send((revision,packet.1));
-                    if let Some((_,b))=&backend{b.notify();}
+            permit = async { sender?.reserve_owned().await.ok() }, if pending.is_some() && ready => {
+                let Some(permit) = permit else { break };
+                let (requested, packet) = pending.take().unwrap();
+                if let (Some(revision), Some(b)) = (revision, &backend)
+                    && requested.is_none_or(|r| r == revision)
+                {
+                    permit.send((revision, packet));
+                    b.notify();
                 }
             },
-            packet=async{match &mut backend{Some((_,b))=>b.output.recv().await,None=>std::future::pending().await}}=>{
-                if let Some((packet_revision,packet))=packet {
-                    if packet_revision!=revision {continue;}
-                    if let Err(e)=send(&receiver,generation,packet,&cancel,&lease).await{lease.file_status(Status{active:false,error:Some(e.to_string())});break;}
-                } else {break;}
+            packet = async { backend.as_mut()?.output.recv().await }, if backend.is_some() => {
+                let Some((sent, packet)) = packet else { break };
+                if Some(sent) != revision { continue; }
+                if let Err(e) = send(&receiver, generation, packet, &cancel, &lease).await {
+                    lease.file_status(Status { active: false, error: Some(e.to_string()) });
+                    break;
+                }
             }
         }
     }
-    if let Some((_, b)) = backend {
+    if let Some(b) = backend {
         lease.file_notices(b.close().await);
     }
-    lock(&receiver.0).incoming = None;
+    lock(&receiver.state).peers = FilePeers::default();
     lease.file_status(Status::default());
 }
 async fn send(
@@ -190,30 +319,48 @@ async fn send(
     cancel: &CancellationToken,
     lease: &Lease,
 ) -> Result<()> {
-    let rejection = executor::is_failure(&packet);
-    if !lease.requested() || (!lease.file_access() && !rejection) {
-        return Ok(());
-    }
-    let channel = {
-        let s = lock(&receiver.0);
-        ensure!(s.generation == generation, "{}", t().features.host_file_channel_replaced);
-        s.channels
-            .get(if packet.bulk {
-                crate::protocol::peer::channel::BULK
+    let paths = packet.paths();
+    let (desktop, peers) = {
+        let s = lock(&receiver.state);
+        if s.generation != generation {
+            return Ok(());
+        }
+        let channel = if paths == Paths::Desktop {
+            let label = if packet.bulk {
+                channel::BULK
             } else {
-                crate::protocol::peer::channel::SESSION
-            })
-            .and_then(WeakChannel::upgrade)
-            .ok_or_else(|| anyhow::anyhow!(t().features.host_file_channel_closed))?
+                channel::SESSION
+            };
+            Some(
+                s.channel(label)
+                    .context(t().features.host_file_channel_closed)?,
+            )
+        } else {
+            None
+        };
+        (channel, s.peers.clone())
     };
-    let permitted = || lease.requested() && (lease.file_access() || rejection);
-    // Both channels go through their outboxes: file data shares the bulk
-    // one with clipboard, drag and diagnostics data.
+    // A permission refusal can still go out after file access was withdrawn.
+    let rejection = !packet.bulk && executor::is_failure(&packet);
     let current = || {
-        permitted() && !cancel.is_cancelled() && lock(&receiver.0).generation == generation
+        !cancel.is_cancelled()
+            && lock(&receiver.state).generation == generation
+            && if rejection {
+                lease.requested()
+            } else {
+                lease.file_access()
+            }
     };
     if !current() {
         return Ok(());
     }
-    crate::transport::outbox::send_while(&channel, bytes::Bytes::from(packet.data), current).await
+    peers
+        .send(
+            paths,
+            packet.lane(),
+            desktop.as_ref(),
+            packet.data.into(),
+            current,
+        )
+        .await
 }

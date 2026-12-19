@@ -10,7 +10,7 @@ use farwing_net::nat::{Config, Discovery};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-static DISCOVERY: LazyLock<Arc<Discovery>> =
+pub(crate) static DISCOVERY: LazyLock<Arc<Discovery>> =
     LazyLock::new(|| Arc::new(Discovery::new(network::current)));
 
 pub(crate) fn config() -> Config {

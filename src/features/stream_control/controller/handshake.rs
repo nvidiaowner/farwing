@@ -97,7 +97,7 @@ impl StreamControlHandle {
                 && !state.annotation.toggling();
             self.endpoints.microphone.disconnect();
             self.endpoints.clipboard.suspend();
-            self.endpoints.files.capabilities(false);
+            self.endpoints.files.capabilities(&peer::Hello::default());
             state.annotation.disconnect();
             for (id, waiting) in state.requests.drain() {
                 self.settle(
@@ -379,7 +379,7 @@ impl StreamControlHandle {
         };
         let hello = &received.hello;
         let mut state = lock(&self.shared);
-        self.endpoints.files.capabilities(hello.has(feature::FILES));
+        self.endpoints.files.capabilities(hello);
         if !received.response {
             tracing::debug!(
                 features = ?hello.features.keys().collect::<Vec<_>>(),

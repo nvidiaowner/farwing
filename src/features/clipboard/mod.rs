@@ -3,8 +3,8 @@
 //!
 //! Contents are rendered on demand: an `Offer` lists formats, and the peer
 //! fetches a format or reads files only when a local application pastes.
-//! Contents above [`wire::INLINE`] stream as `TRANSFER` chunks on the bulk
-//! channel, paced by the requester's `FLOW` credits (§8).
+//! Contents above [`wire::INLINE`] stream as `TRANSFER` chunks, paced by the
+//! requester's `FLOW` credits (§8). Large file reads can use the file peers.
 mod formats;
 pub(crate) mod memory;
 mod native;
@@ -13,6 +13,8 @@ pub(crate) use farwing_client_core::features::clipboard::{MAX_FILES, wire};
 use farwing_client_core::features::clipboard::exchange::{
     self, Access, Expect, FILE_BLOCK, MAX_DATA, MAX_PENDING, Progress, Push, Value,
 };
+use crate::features::file_transfer;
+use farwing_client_core::features::file_transfer::state::{Direction, Record};
 use crate::protocol::peer::{self, FrameType};
 use crate::i18n::t;
 use crate::transport::transfer::{self, Chunk, Credit, Flow};
@@ -90,7 +92,10 @@ enum Backend {
     Native,
     Memory(Arc<memory::Store>),
 }
+type LargePaste = Box<dyn Fn(Record) -> bool + Send + Sync>;
+
 struct Inner {
+    large_paste: Mutex<Option<LargePaste>>,
     id: u64,
     /// `TRANSFER` kind of this exchange: CLIPBOARD, or DRAG for a drag's
     /// private file exchange.
@@ -112,6 +117,7 @@ struct Inner {
     allowed_files: AtomicBool,
     /// This side is the host: it answers `Pull`.
     host_role: AtomicBool,
+    file_access: AtomicBool,
     epoch: AtomicU64,
     requests: AtomicU32,
     streams: AtomicU32,
@@ -144,13 +150,13 @@ enum Outbound {
     /// so the peer never waits for an answer that will not come.
     Cleanup(Vec<u8>),
     /// Contents of a stream the peer requested, paced by its credit.
-    Stream(u64, u32, Bytes),
+    Stream { epoch: u64, stream: u32, data: Bytes, independent: bool },
 }
 /// Epoch passed to the transport for [`Outbound::Cleanup`] frames.
 const CLEANUP: u64 = 0;
 /// A remote clipboard request without any progress for this long is given
 /// up, so a synchronous paste in a local application never hangs forever.
-const REQUEST_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const REQUEST_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Waiter {
     value: Mutex<Option<Result<Value, String>>>,
@@ -247,6 +253,7 @@ impl Clipboard {
             auto: AtomicBool::new(false),
             allowed_files: AtomicBool::new(true),
             host_role: AtomicBool::new(false),
+            file_access: AtomicBool::new(false),
             epoch: AtomicU64::new(1),
             requests: AtomicU32::new(0),
             streams: AtomicU32::new(0),
@@ -258,6 +265,7 @@ impl Clipboard {
             last_read: Mutex::new(None),
             reassembly: Mutex::new(peer::Reassembly::new(wire::MAX_MESSAGE)),
             error: Mutex::new(None),
+            large_paste: Mutex::new(None),
             file_offers,
         }))
     }
@@ -299,6 +307,14 @@ impl Clipboard {
     pub(crate) fn delivery_allowed(&self, epoch: u64) -> bool {
         epoch == CLEANUP || (epoch == self.epoch() && self.0.valid(epoch))
     }
+    pub(crate) fn set_file_access(&self, allowed: bool) {
+        self.0.file_access.store(allowed, Ordering::Release);
+    }
+
+    pub(crate) fn on_large_paste(&self, open: impl Fn(Record) -> bool + Send + Sync + 'static) {
+        *lock(&self.0.large_paste) = Some(Box::new(open));
+    }
+
     pub(crate) fn reading(&self) -> bool {
         // Cover the ICE loss window after the last block, including inline reads.
         lock(&self.0.last_read).is_some_and(|at| at.elapsed() < Duration::from_secs(10))
@@ -391,6 +407,41 @@ impl Clipboard {
                 let _ = native::post(native::Command::Remove(self.0.id));
             }
         }
+    }
+    /// The controller negotiates both directions, before requesting a large
+    /// block from the host or sending its first chunk to the host.
+    #[cfg(feature = "controller")]
+    pub(crate) async fn run_sender(
+        &self,
+        session: farwing_net::channel::Channel,
+        bulk: farwing_net::channel::Channel,
+        files: Arc<file_transfer::Transport>,
+    ) {
+        let owner = self.clone();
+        self.sender(move |epoch, data| {
+            let session = session.clone();
+            let bulk = bulk.clone();
+            let files = files.clone();
+            let owner = owner.clone();
+            async move {
+                let frame = Bytes::from(data);
+                let current = || owner.delivery_allowed(epoch);
+                if let Some(sequence) = transfer::clipboard_sequence(&frame) {
+                    if sequence == 1 {
+                        files.prepare_paste(&owner).await;
+                    }
+                    return files.paste_peers().send_clipboard(sequence, &bulk, frame, current).await;
+                }
+                if is_bulk(&frame) {
+                    return crate::transport::outbox::send_while(&bulk, frame, current).await;
+                }
+                if wire::independent_read(&frame) {
+                    files.prepare_paste(&owner).await;
+                }
+                crate::transport::outbox::send_while(&session, frame, current).await
+            }
+        })
+        .await;
     }
     /// The sending task: hands frames to `send(epoch, frame)` in order and
     /// paces streams by the peer's credit. The transport chooses the
@@ -516,6 +567,7 @@ struct SendStream {
     epoch: u64,
     stream: u32,
     data: Bytes,
+    independent: bool,
     offset: usize,
     _budget: SendBudget,
 }
@@ -579,7 +631,7 @@ impl Inner {
         let size = match &item {
             Outbound::Frames(_, frames) => frames.iter().map(Vec::len).sum(),
             Outbound::Cleanup(frame) => frame.len(),
-            Outbound::Stream(_, _, data) => data.len(),
+            Outbound::Stream { data, .. } => data.len(),
         };
         SEND_BYTES
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -611,27 +663,27 @@ impl Inner {
         Ok(offer)
     }
     /// Answer `request` with `data`: inline, or as a stream.
-    fn respond_data(&self, epoch: u64, request: u32, stream: u32, data: Vec<u8>) -> Result<()> {
+    fn respond_data(
+        &self,
+        epoch: u64,
+        request: u32,
+        stream: u32,
+        data: Vec<u8>,
+        independent: bool,
+    ) -> Result<()> {
         let size = data.len() as u64;
         if data.len() <= wire::INLINE {
-            return self.emit(
-                epoch,
-                wire::response(request, Body::Data(wire::Data { size, inline: data })),
-            );
+            return self.emit(epoch, wire::response(request, Body::Data(wire::Data { size, inline: data })));
         }
         ensure!(stream != 0, "{}", t().features.clipboard_no_stream);
         lock(&self.credit).insert(stream, Credit::new(transfer::INITIAL_WINDOW));
-        self.emit(
+        self.emit(epoch, wire::response(request, Body::Data(wire::Data { size, inline: Vec::new() })))?;
+        self.enqueue(Outbound::Stream {
             epoch,
-            wire::response(
-                request,
-                Body::Data(wire::Data {
-                    size,
-                    inline: Vec::new(),
-                }),
-            ),
-        )?;
-        self.enqueue(Outbound::Stream(epoch, stream, Bytes::from(data)))
+            stream,
+            data: Bytes::from(data),
+            independent: independent && self.kind == transfer::kind::CLIPBOARD,
+        })
     }
     fn respond(&self, epoch: u64, request: u32, body: Body) -> Result<()> {
         self.emit(epoch, wire::response(request, body))
@@ -661,12 +713,13 @@ impl Inner {
                 }
             }
             Outbound::Cleanup(frame) => send(CLEANUP, frame).await?,
-            Outbound::Stream(epoch, stream, data) => {
+            Outbound::Stream { epoch, stream, data, independent } => {
                 if self.valid(epoch) {
                     streams.push_back(SendStream {
                         epoch,
                         stream,
                         data,
+                        independent,
                         offset: 0,
                         _budget: budget,
                     });
@@ -709,6 +762,7 @@ impl Inner {
             while sent < BURST && self.can_send(&stream) {
                 let end = (stream.offset + transfer::CHUNK).min(stream.data.len());
                 let chunk = Chunk {
+                    sequence: if stream.independent { (stream.offset / transfer::CHUNK + 1) as u64 } else { 0 },
                     stream: stream.stream,
                     kind: self.kind,
                     offset: stream.offset as u64,
@@ -782,7 +836,11 @@ impl Inner {
                         lock(&self.credit).remove(&stream);
                     }
                     tracing::debug!(id, code, reason = %message, "remote clipboard request failed");
-                    p.waiter.finish(Err(wire::reason_text(&message).into()));
+                    if message == wire::reason::FILE_TRANSFER {
+                        p.waiter.finish(Ok(Value::Redirected));
+                    } else {
+                        p.waiter.finish(Err(wire::reason_text(&message).into()));
+                    }
                 }
             }
         }
@@ -842,6 +900,20 @@ impl Inner {
         }
         Ok(true)
     }
+    fn redirect_paste(&self, direction: Direction, source: &str, destination: &str) -> bool {
+        let Some(name) = std::path::Path::new(source).file_name() else { return false };
+        let drive_path = |value: &str| {
+            value.as_bytes().get(1) == Some(&b':') && std::path::Path::new(value).is_absolute()
+        };
+        if !drive_path(source) || !drive_path(destination) || !exchange::safe_name(&name.to_string_lossy())
+        {
+            return false;
+        }
+        lock(&self.large_paste).as_ref().is_some_and(|open| {
+            open(Record::new(direction, source.into(), destination.into(), file_transfer::wire::conflict::RENAME))
+        })
+    }
+
     fn note_read(&self, body: &Body) {
         if matches!(body, Body::ReadFile(_) | Body::Fetch(_)) {
             *lock(&self.last_read) = Some(std::time::Instant::now());
@@ -924,12 +996,15 @@ impl Inner {
         }
     }
     /// The file list of the peer's offer `offer`.
-    fn descriptors(&self, epoch: u64, offer: u32) -> Result<Vec<FileItem>> {
+    fn descriptors(&self, epoch: u64, offer: u32) -> Result<wire::Files> {
         ensure!(self.file_allowed(), "{}", t().features.clipboard_files_off);
         let (id, w) = self.begin(
             epoch,
             Expect::Files,
-            Body::ListFiles(wire::ListFiles { offer }),
+            Body::ListFiles(wire::ListFiles {
+                offer,
+                handoff: lock(&self.large_paste).is_some(),
+            }),
         )?;
         match self.wait(epoch, id, w)? {
             Value::Files(v) => Ok(v),
@@ -941,8 +1016,10 @@ impl Inner {
         epoch: u64,
         offer: u32,
         index: u32,
+        size: u64,
         offset: u64,
         length: usize,
+        destination: Option<&str>,
     ) -> Result<Vec<u8>> {
         ensure!(self.file_allowed(), "{}", t().features.clipboard_files_off);
         ensure!(length <= FILE_BLOCK, "{}", t().features.clipboard_read_too_large);
@@ -956,10 +1033,15 @@ impl Inner {
                 offset,
                 length: length as u32,
                 stream,
+                destination: destination.map(str::to_owned),
+                independent: self.kind == transfer::kind::CLIPBOARD
+                    && file_transfer::multipath::large(size)
+                    && length > wire::INLINE,
             }),
         )?;
         match self.wait(epoch, id, w)? {
             Value::Data(v) => Ok(v),
+            Value::Redirected => Err(native::paste_cancelled().into()),
             _ => bail!("{}", t().features.clipboard_wrong_file_response),
         }
     }

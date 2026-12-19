@@ -237,6 +237,27 @@ pub(crate) async fn run_viewer_connection_owner<P: Presentation>(
                 cancel.clone(),
             );
             let session_control = controller.stream_control_handle();
+            #[cfg(feature = "desktop")]
+            if let Some(device) = resolved.file_device.clone() {
+                let client = resolved.client.clone();
+                let runtime = tokio::runtime::Handle::current();
+                let files = Arc::downgrade(session_control.file_transfer());
+                session_control.clipboard().on_large_paste(move |record| {
+                    if !files.upgrade().is_some_and(|f| f.allowed() && f.supported()) {
+                        return false;
+                    }
+                    let _enter = runtime.enter();
+                    match crate::features::file_transfer::ui::open_for_paste(
+                        client.clone(), device.clone(), options, Some(record),
+                    ) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            tracing::warn!(%error, "cannot open file transfer; keeping clipboard paste");
+                            false
+                        }
+                    }
+                });
+            }
             record.connected(&session_control);
             if let Some((on, off)) = crate::features::stream_control::take_dev_audio_switch() {
                 let control = session_control.clone();

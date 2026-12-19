@@ -21,6 +21,7 @@ pub(super) struct ResolvedConnection {
     /// sessions, reconnections included, make one.
     pub(super) visit: String,
     pub(super) target_device_id: String,
+    pub(super) file_device: Option<crate::account::api::DeviceInfo>,
     pub(super) controller_device_id: String,
     pub(super) profile: ConnectionMediaProfile,
     pub(super) default_codec: crate::media::CodecPreference,
@@ -363,6 +364,8 @@ pub(super) async fn resolve_connection_with_client(
         client,
         visit: super::record::new_visit(),
         target_device_id,
+        file_device: (!device.is_shared() || device.granted(farwing_protocol::caps::FILES))
+            .then(|| device.clone()),
         controller_device_id,
         profile,
         default_codec: profile.codec,

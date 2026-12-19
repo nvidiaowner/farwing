@@ -356,7 +356,7 @@ impl Discovery {
     }
 
     /// A fresh result for the current network, without waiting.
-    pub(super) fn cached(&self) -> Option<LocalNat> {
+    pub fn cached(&self) -> Option<LocalNat> {
         let network = (self.route)()?;
         self.state().fresh(&network)
     }

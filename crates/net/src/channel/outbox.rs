@@ -86,11 +86,11 @@ impl Outbox {
     }
 
     /// Wait for room for `len` bytes (a frame larger than the queue goes
-    /// once the queue is empty), then enqueue. The caller holds the writer.
-    async fn enqueue(
+    /// once the queue is empty). The caller holds the writer through enqueue.
+    async fn wait_for_room(
         &self,
         channel: &RTCDataChannel,
-        frame: &Bytes,
+        len: usize,
         alive: &impl Fn() -> bool,
     ) -> Result<(), SendError> {
         loop {
@@ -101,7 +101,7 @@ impl Outbox {
                 return Err(SendError::Closed);
             }
             let queued = channel.buffered_amount().await;
-            if queued == 0 || queued + frame.len() <= self.queue {
+            if queued == 0 || queued + len <= self.queue {
                 break;
             }
             // Above the low-water mark the callback wakes us; below it (a
@@ -116,9 +116,49 @@ impl Outbox {
                 _ = tokio::time::sleep(fallback) => {}
             }
         }
-        channel.send(frame).await?;
         Ok(())
     }
+
+    async fn reserve(
+        &self,
+        channel: &RTCDataChannel,
+        len: usize,
+        alive: &impl Fn() -> bool,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, SendError> {
+        let writer = self.writer.lock().await;
+        self.wait_for_room(channel, len, alive).await?;
+        Ok(writer)
+    }
+}
+
+/// Queue one frame on the first path with space. Waiting for both outboxes
+/// avoids blocking a writable link behind a full one. Never race two sends.
+pub(super) async fn send_either(
+    first: &Arc<RTCDataChannel>,
+    second: &Arc<RTCDataChannel>,
+    frame: Bytes,
+    alive: impl Fn() -> bool,
+) -> Result<(), SendError> {
+    let first_out = outbox(first);
+    let second_out = outbox(second);
+    tokio::join!(first_out.install(first), second_out.install(second));
+    tokio::time::timeout(SEND_TIMEOUT, async {
+        // Race reservations, never sends. Releasing a busy writer wakes the
+        // next sender even when no buffered-amount threshold was crossed.
+        let open = |ch: &RTCDataChannel| ch.ready_state() == RTCDataChannelState::Open;
+        let (channel, _writer) = tokio::select! {
+            biased;
+            ready = first_out.reserve(first, frame.len(), &alive) => (first, ready?),
+            ready = second_out.reserve(second, frame.len(), &alive) => (second, ready?),
+        };
+        if !open(first) || !open(second) || !alive() {
+            return Err(SendError::Closed);
+        }
+        channel.send(&frame).await?;
+        Ok(())
+    })
+    .await
+    .map_err(SendError::Timeout)?
 }
 
 /// Send `frames` back to back (the fragments of one message), no other
@@ -133,7 +173,8 @@ pub(super) async fn send_all(
     tokio::time::timeout(SEND_TIMEOUT, async {
         let _writer = outbox.writer.lock().await;
         for frame in frames {
-            outbox.enqueue(channel, &frame, &alive).await?;
+            outbox.wait_for_room(channel, frame.len(), &alive).await?;
+            channel.send(&frame).await?;
         }
         Ok(())
     })

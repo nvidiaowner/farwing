@@ -1,8 +1,9 @@
 //! CLIPBOARD and DRAG messages shared by native and in-memory exchanges.
 use super::MAX_FILES;
-use super::wire::{self, Body, FileItem, Format, reason};
+use super::wire::{self, Body, Format, reason};
+use crate::features::file_transfer::multipath::ReceiveWindow;
 use crate::i18n::t;
-use crate::transport::transfer::{Chunk, Window};
+use crate::transport::transfer::Chunk;
 use anyhow::{Result, bail, ensure};
 use farwing_protocol::peer::error_code;
 
@@ -110,7 +111,8 @@ impl Access {
 
 pub enum Value {
     Data(Vec<u8>),
-    Files(Vec<FileItem>),
+    Files(wire::Files),
+    Redirected,
     Offer(u32, Vec<Format>),
 }
 
@@ -128,7 +130,7 @@ impl Expect {
                 maximum,
                 size: None,
                 buffer: Vec::new(),
-                window: Window::new(),
+                window: ReceiveWindow::default(),
                 last: false,
             },
         }
@@ -160,7 +162,7 @@ impl Expect {
                 if files.items.len() <= MAX_FILES
                     && files.items.iter().all(|f| safe_name(&f.path)) =>
             {
-                Ok(Value::Files(files.items))
+                Ok(Value::Files(files))
             }
             (Self::Files, Body::Files(_)) => Err(text.clipboard_invalid_file_list.into()),
             _ => Err(text.clipboard_wrong_response.into()),
@@ -172,7 +174,7 @@ pub struct Incoming {
     maximum: usize,
     size: Option<u64>,
     buffer: Vec<u8>,
-    window: Window,
+    window: ReceiveWindow,
     last: bool,
 }
 
@@ -195,21 +197,40 @@ impl Incoming {
     }
 
     fn append(&mut self, chunk: &Chunk) -> Result<Option<u64>> {
-        ensure!(
-            !self.last && chunk.entry == 0,
-            "{}",
-            t().features.clipboard_stream_ended
-        );
-        self.window.receive(chunk.offset, chunk.data.len())?;
-        let length = self.buffer.len() + chunk.data.len();
-        ensure!(
-            length <= self.maximum && self.size.is_none_or(|size| length as u64 <= size),
-            "{}",
-            t().features.clipboard_data_too_long
-        );
-        self.buffer.extend_from_slice(&chunk.data);
-        self.last = chunk.last;
-        Ok(self.window.deliver(chunk.data.len()))
+        if chunk.sequence != 0 {
+            ensure!(
+                chunk.kind == crate::transport::transfer::kind::CLIPBOARD
+                    && self.maximum <= FILE_BLOCK
+                    && chunk.offset < self.maximum as u64
+                    && chunk.sequence
+                        == chunk.offset / crate::transport::transfer::CHUNK as u64 + 1,
+                "{}",
+                t().session.transfer_not_contiguous
+            );
+        }
+        let before = self.buffer.len();
+        self.window.receive(chunk.clone(), |chunk| {
+            ensure!(
+                !self.last && chunk.entry == 0,
+                "{}",
+                t().features.clipboard_stream_ended
+            );
+            ensure!(
+                chunk.offset == self.buffer.len() as u64,
+                "{}",
+                t().session.transfer_not_contiguous
+            );
+            let length = self.buffer.len() + chunk.data.len();
+            ensure!(
+                length <= self.maximum && self.size.is_none_or(|size| length as u64 <= size),
+                "{}",
+                t().features.clipboard_data_too_long
+            );
+            self.buffer.extend_from_slice(&chunk.data);
+            self.last = chunk.last;
+            Ok(())
+        })?;
+        Ok(self.window.deliver(self.buffer.len() - before))
     }
 
     fn complete(&mut self) -> Option<Result<Value, String>> {
@@ -237,7 +258,10 @@ mod tests {
             files: true,
             files_only: true,
         };
-        let files = Body::ListFiles(wire::ListFiles { offer: 7 });
+        let files = Body::ListFiles(wire::ListFiles {
+            offer: 7,
+            handoff: false,
+        });
         assert_eq!(
             access.admit(&files),
             Err((error_code::UNAVAILABLE, reason::PAUSED))
@@ -305,7 +329,8 @@ mod tests {
             ("COM1.txt", false),
         ] {
             let files = wire::Files {
-                items: vec![FileItem {
+                source: None,
+                items: vec![wire::FileItem {
                     path: path.into(),
                     ..Default::default()
                 }],

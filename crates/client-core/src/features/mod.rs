@@ -39,8 +39,8 @@ pub mod clipboard {
 
 pub mod file_transfer {
     pub mod model;
+    pub mod multipath;
     pub mod plan;
-    #[cfg(feature = "controller")]
     pub mod state;
     pub mod wire;
 }

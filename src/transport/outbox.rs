@@ -24,12 +24,26 @@ pub(crate) async fn send_all(
     frames: impl IntoIterator<Item = Bytes>,
     alive: impl Fn() -> bool,
 ) -> Result<()> {
-    channel.send_all(frames, alive).await.map_err(|error| {
-        let text = &crate::i18n::t().session;
-        match error {
-            SendError::Closed => anyhow::anyhow!("{}", text.data_channel_closed),
-            SendError::Timeout(e) => anyhow::Error::new(e).context(text.data_channel_send_timeout),
-            SendError::Transport(e) => anyhow::Error::new(e),
-        }
-    })
+    channel.send_all(frames, alive).await.map_err(send_error)
+}
+
+pub(crate) async fn send_either(
+    first: &Channel,
+    second: &Channel,
+    frame: Bytes,
+    alive: impl Fn() -> bool,
+) -> Result<()> {
+    first
+        .send_either(second, frame, alive)
+        .await
+        .map_err(send_error)
+}
+
+fn send_error(error: SendError) -> anyhow::Error {
+    let text = &crate::i18n::t().session;
+    match error {
+        SendError::Closed => anyhow::anyhow!("{}", text.data_channel_closed),
+        SendError::Timeout(e) => anyhow::Error::new(e).context(text.data_channel_send_timeout),
+        SendError::Transport(e) => anyhow::Error::new(e),
+    }
 }

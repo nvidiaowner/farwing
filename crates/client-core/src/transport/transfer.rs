@@ -42,6 +42,9 @@ pub struct Chunk {
     /// sent one after another.
     #[prost(uint32, tag = "6")]
     pub entry: u32,
+    /// One-based for striped transfers, zero for an ordered channel.
+    #[prost(uint64, tag = "7")]
+    pub sequence: u64,
 }
 
 /// Body of a `FLOW` frame: the receiver allows the sender to have sent up to
@@ -63,6 +66,18 @@ pub struct Flow {
 pub mod channel {
     pub const BULK: i32 = 1;
     pub const TUNNEL: i32 = 2;
+}
+
+/// A sequenced clipboard file chunk. Decode the payload from Bytes to share
+/// storage with the frame rather than copying file data just for routing.
+pub fn clipboard_sequence(frame: &bytes::Bytes) -> Option<u64> {
+    use farwing_protocol::peer::{self, FrameType};
+    use prost::Message as _;
+    if peer::decode(frame).ok()?.0.frame_type()? != FrameType::Transfer {
+        return None;
+    }
+    let chunk = Chunk::decode(frame.slice(peer::HEADER_LEN..)).ok()?;
+    (chunk.kind == kind::CLIPBOARD && chunk.sequence != 0).then_some(chunk.sequence)
 }
 
 /// The stream kind of a `TRANSFER` or `FLOW` frame; `None` for other frames.
@@ -223,6 +238,7 @@ pub fn chunks(
             data,
             last,
             entry,
+            sequence: 0,
         }];
     }
     let count = data.len().div_ceil(CHUNK);
@@ -237,6 +253,7 @@ pub fn chunks(
                 data: data.slice(start..end),
                 last: last && index + 1 == count,
                 entry,
+                sequence: 0,
             }
         })
         .collect()

@@ -4,6 +4,7 @@
 use super::formats::{self, Format};
 use farwing_client_core::features::clipboard::exchange::safe_name;
 use super::*;
+use anyhow::Context;
 use std::{
     cell::{Cell, RefCell},
     io::{Read, Seek, SeekFrom},
@@ -364,6 +365,8 @@ fn process(command: Command) {
                 let links = formats::outgoing(&ids, true);
                 let source = Arc::new(LocalSource {
                     object: None,
+                    bitmap_dib: false,
+                    webp_source: None,
                     files: true,
                     prepared: Some(Arc::new(LocalFiles {
                         items: files.items,
@@ -464,6 +467,17 @@ fn set_offer(s: Arc<Inner>, epoch: u64, offer: u32, formats: Vec<wire::Format>) 
         .into_iter()
         .filter_map(|f| formats::incoming(f, s.file_allowed()))
         .collect();
+    if let Some(webp) = links.iter().find(|f| formats::webp(&f.wire.name)).cloned() {
+        // A bitmap consumer (including Chromium) need not understand WebP.
+        // Keep the wire request compressed, converting only at paste time.
+        for local in [8, 17, formats::register("PNG")] {
+            if let Some(existing) = links.iter_mut().find(|f| f.local == local) {
+                if local == 8 || local == 17 { existing.wire = webp.wire.clone(); }
+            } else {
+                links.push(Format { local, wire: webp.wire.clone() });
+            }
+        }
+    }
     let descriptor = formats::register("FileGroupDescriptorW");
     let is_files = links.iter().any(|f| f.local == descriptor);
     if is_files && s.file_allowed() {
@@ -616,12 +630,24 @@ fn local_change() -> Result<()> {
     }
     Ok(())
 }
-/// The offerable formats of a clipboard data object: a file list as
-/// `FileGroupDescriptorW` + `FileContents`, otherwise every supported format.
+
+/// Enumeration and GetData must agree on the media we can read.
+fn clipboard_media(id: u32, name: &str) -> u32 {
+    if matches!(id, 14 | 0x8e) {
+        TYMED_ENHMF.0 as u32
+    } else if formats::image(id, name) || formats::rich_text(name) {
+        (TYMED_HGLOBAL.0 | TYMED_ISTREAM.0) as u32
+    } else {
+        TYMED_HGLOBAL.0 as u32
+    }
+}
+
+/// Describe the native formats and any bitmap or WebP we can synthesize.
 fn describe(object: IDataObject) -> Result<(Arc<LocalSource>, Vec<(u32, String)>)> {
     let enumeration = clipboard_retry(|| unsafe { object.EnumFormatEtc(DATADIR_GET.0 as u32) })?;
     let mut ids = Vec::new();
     let mut has_files = false;
+    let mut bitmap = false;
     for _ in 0..256 {
         let mut f = [FORMATETC::default()];
         let mut got = 0;
@@ -633,27 +659,42 @@ fn describe(object: IDataObject) -> Result<(Arc<LocalSource>, Vec<(u32, String)>
         }
         let id = f[0].cfFormat as u32;
         let name = formats::name(id);
-        if id == 15 || name == "FileGroupDescriptorW" {
-            has_files = true;
-        }
-        if f[0].tymed & (TYMED_HGLOBAL.0 | TYMED_ENHMF.0) as u32 != 0
+        bitmap |= id == 2 && f[0].tymed & TYMED_GDI.0 as u32 != 0;
+        has_files |= id == 15 || name == "FileGroupDescriptorW";
+        if f[0].tymed & clipboard_media(id, &name) != 0
             && formats::supported(id, &name, false)
             && !ids.iter().any(|(i, _)| *i == id)
         {
             ids.push((id, name));
         }
     }
+    // A GDI bitmap handle is process-local. Offer a device-independent bitmap
+    // when the OLE source doesn't already advertise CF_DIB.
+    let bitmap_dib = bitmap && !ids.iter().any(|(id, _)| *id == 8);
+    if bitmap_dib { ids.push((8, String::new())); }
     if has_files {
-        ids = vec![
-            (
-                formats::register("FileGroupDescriptorW"),
-                "FileGroupDescriptorW".into(),
-            ),
-            (formats::register("FileContents"), "FileContents".into()),
-        ];
+        // Some editors advertise a file representation alongside formatted text.
+        // Do not publish shell-private formats or path-only text from Explorer.
+        let rich = ids.iter().any(|(_, name)| formats::rich_text(name));
+        ids.retain(|(id, name)| {
+            formats::image(*id, name) || rich && (matches!(id, 1 | 7 | 13 | 16) || formats::rich_text(name))
+        });
+        for name in ["FileGroupDescriptorW", "FileContents"] {
+            ids.push((formats::register(name), name.into()));
+        }
+    }
+    let webp_source = if ids.iter().any(|(_, name)| formats::webp(name)) { None } else {
+        ids.iter().filter(|(id, name)| formats::image(*id, name))
+            .min_by_key(|(id, _)| match id { 17 => 1, 8 => 2, _ => 0 })
+            .cloned()
+    };
+    if webp_source.is_some() {
+        ids.push((formats::register("image/webp"), "image/webp".into()));
     }
     let source = Arc::new(LocalSource {
+        webp_source,
         object: Some(object),
+        bitmap_dib,
         files: has_files,
         prepared: None,
     });
@@ -762,28 +803,105 @@ fn memory_medium(bytes: &[u8]) -> windows::core::Result<STGMEDIUM> {
         })
     }
 }
+#[path = "image.rs"]
+mod clipboard_image;
+
+fn bitmap_dib_bytes(bitmap: HBITMAP) -> Result<Vec<u8>> {
+    let mut source = BITMAP::default();
+    ensure!(unsafe { GetObjectW(bitmap.into(), size_of::<BITMAP>() as i32,
+        Some((&raw mut source).cast())) } != 0, "invalid clipboard bitmap");
+    let (width, height) = (usize::try_from(source.bmWidth)?, usize::try_from(source.bmHeight)?);
+    // Opaque 24-bit BGR, rows aligned to DWORD boundaries.
+    let stride = (width * 3).next_multiple_of(4);
+    let header = size_of::<BITMAPINFOHEADER>();
+    ensure!(width > 0 && height > 0 && stride <= (MAX_DATA - header) / height,
+        "{}", t().features.clipboard_over_budget);
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader.biSize = header as u32;
+    info.bmiHeader.biWidth = source.bmWidth;
+    info.bmiHeader.biHeight = source.bmHeight;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 24;
+    let mut bytes = vec![0; header + stride * height];
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        ensure!(!dc.is_invalid(), "create clipboard bitmap DC");
+        let rows = GetDIBits(dc, bitmap, 0, height as u32,
+            Some(bytes.as_mut_ptr().add(header).cast()), &mut info, DIB_RGB_COLORS);
+        let _ = DeleteDC(dc);
+        ensure!(rows == height as i32, "incomplete clipboard bitmap");
+        std::ptr::copy_nonoverlapping((&raw const info.bmiHeader).cast::<u8>(), bytes.as_mut_ptr(), header);
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn clipboard_bitmap_is_a_pasteable_padded_dib() {
+    let pixels = [0u8, 0, 255, 0];
+    unsafe {
+        let h = CreateBitmap(1, 1, 1, 32, Some(pixels.as_ptr().cast()));
+        assert!(!h.is_invalid());
+        let dib = bitmap_dib_bytes(h).unwrap();
+        let _ = DeleteObject(h.into());
+        assert_eq!(&dib[0..4], &40u32.to_le_bytes());
+        assert_eq!(&dib[14..16], &24u16.to_le_bytes());
+        assert_eq!(dib.len(), 44);
+        assert_eq!(&dib[40..43], &[0, 0, 255]);
+    }
+}
+
+fn rich_stream_bytes(stream: &IStream) -> Result<Vec<u8>> {
+    unsafe { stream.Seek(0, STREAM_SEEK_SET, None)?; }
+    let mut data = Vec::new();
+    let mut block = [0u8; 16 * 1024];
+    loop {
+        let mut got = 0;
+        let status = unsafe { stream.Read(block.as_mut_ptr().cast(), block.len() as u32, Some(&mut got)) };
+        status.ok()?;
+        ensure!(data.len() + got as usize <= MAX_DATA, "{}", t().features.clipboard_over_budget);
+        data.extend_from_slice(&block[..got as usize]);
+        if got == 0 || status == S_FALSE { return Ok(data); }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rich_stream_keeps_every_byte_after_source_position_changes() {
+    let bytes = [br"{\rtf1 ".as_slice(), &vec![b'x'; 32769], b"}"].concat();
+    let stream = unsafe { SHCreateMemStream(Some(&bytes)) }.unwrap();
+    unsafe { stream.Seek(47, STREAM_SEEK_SET, None) }.unwrap();
+    assert_eq!(rich_stream_bytes(&stream).unwrap(), bytes);
+}
+
 struct LocalSource {
+    webp_source: Option<(u32, String)>,
+    bitmap_dib: bool,
     object: Option<IDataObject>,
     files: bool,
     prepared: Option<Arc<LocalFiles>>,
 }
 impl LocalSource {
     fn data(&self, format: &Format) -> Result<Vec<u8>> {
-        ensure!(!self.files, "{}", t().features.clipboard_files_need_request);
-        let kind = if matches!(format.local, 14 | 0x8e) {
-            TYMED_ENHMF
-        } else {
-            TYMED_HGLOBAL
-        };
-        let medium = get_medium(
-            self.object
-                .as_ref()
-                .ok_or_else(|| anyhow!("{}", t().features.clipboard_source_no_text))?,
-            format.local,
-            -1,
-            kind.0 as u32,
-        )?;
-        Ok(if kind == TYMED_ENHMF {
+        ensure!(!formats::file_format(format.local, &format.wire.name), "{}", t().features.clipboard_files_need_request);
+        if formats::webp(&format.wire.name) && let Some((id, name)) = &self.webp_source {
+            return clipboard_image::to_webp(&self.native_data(*id, name)?, *id);
+        }
+        self.native_data(format.local, &format.wire.name)
+    }
+    fn native_data(&self, id: u32, name: &str) -> Result<Vec<u8>> {
+        let object = self.object.as_ref().context(t().features.clipboard_source_no_text)?;
+        if self.bitmap_dib && id == 8 {
+            let medium = get_medium(object, 2, -1, TYMED_GDI.0 as u32)?;
+            return bitmap_dib_bytes(unsafe { medium.0.u.hBitmap });
+        }
+        let medium = get_medium(object, id, -1, clipboard_media(id, name))?;
+        if medium.0.tymed == TYMED_ISTREAM.0 as u32 {
+            let stream = unsafe { medium.0.u.pstm.as_ref() }
+                .ok_or_else(|| anyhow!("{}", t().features.clipboard_no_file_stream))?;
+            return rich_stream_bytes(stream);
+        }
+        Ok(if medium.0.tymed == TYMED_ENHMF.0 as u32 {
             unsafe {
                 let h = medium.0.u.hEnhMetaFile;
                 let n = GetEnhMetaFileBits(h, None);
@@ -1004,7 +1122,8 @@ fn collect_file_guarded(
     Ok(())
 }
 impl LocalFiles {
-    fn read(&self, r: &wire::ReadFile) -> Result<Vec<u8>> {
+    /// None means the viewer handed this paste to the file manager.
+    fn read(&self, s: &Inner, r: &wire::ReadFile) -> Result<Option<Vec<u8>>> {
         let f = self
             .items
             .get(r.index as usize)
@@ -1018,6 +1137,14 @@ impl LocalFiles {
                 "{}",
                 t().features.clipboard_outside_original
             );
+            if n > 0 && r.offset == 0 && self.items.len() == 1
+                && file_transfer::multipath::large(f.desc.size)
+                && let Some(destination) = &r.destination
+                && let Some(source) = path.to_str()
+                && s.redirect_paste(Direction::Upload, source, destination)
+            {
+                return Ok(None);
+            }
             let mut file = std::fs::OpenOptions::new()
                 .read(true)
                 .share_mode(7)
@@ -1061,7 +1188,7 @@ impl LocalFiles {
                 done += got;
             }
             data.truncate(done);
-            return Ok(data);
+            return Ok(Some(data));
         }
         let source = self
             .object
@@ -1076,7 +1203,7 @@ impl LocalFiles {
         if medium.0.tymed == TYMED_HGLOBAL.0 as u32 {
             let bytes = global_bytes(unsafe { medium.0.u.hGlobal })?;
             let start = usize::try_from(r.offset)?.min(bytes.len());
-            return Ok(bytes[start..(start + n).min(bytes.len())].to_vec());
+            return Ok(Some(bytes[start..(start + n).min(bytes.len())].to_vec()));
         }
         let stream =
             unsafe { medium.0.u.pstm.as_ref().cloned() }.ok_or_else(|| anyhow!("{}", t().features.clipboard_no_file_stream))?;
@@ -1088,10 +1215,36 @@ impl LocalFiles {
                 .Read(bytes.as_mut_ptr().cast(), n as u32, Some(&mut got))
                 .ok()?;
             bytes.truncate(got as usize);
-            Ok(bytes)
+            Ok(Some(bytes))
         }
     }
 }
+#[test]
+fn large_file_read_uses_the_offered_file_or_returns_its_bytes_without_a_target() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("farwing-{}.bin", uuid::Uuid::new_v4()));
+    std::fs::File::create_new(&path)?.set_len(10 * 1024 * 1024 + 1)?;
+    let source = dunce::canonicalize(&path)?;
+    let mut items = Vec::new();
+    collect_file(&source, &source, source.file_name().unwrap().to_str().unwrap(), &mut items)?;
+    let files = LocalFiles { items, object: None };
+    let clipboard = Clipboard::memory(transfer::kind::CLIPBOARD);
+    let (tx, rx) = std::sync::mpsc::channel();
+    clipboard.on_large_paste(move |record| tx.send(record).is_ok());
+    let mut read = wire::ReadFile { length: 4, ..Default::default() };
+    let native = files.read(&clipboard.0, &read)?;
+    read.destination = Some(r"D:\粘贴目录".into());
+    let handed_off = files.read(&clipboard.0, &read)?;
+    std::fs::remove_file(path)?;
+    assert_eq!(native, Some(vec![0; 4]));
+    assert!(handed_off.is_none());
+    let record = rx.try_recv()?;
+    assert!(record.direction == Direction::Upload);
+    assert_eq!(Path::new(&record.source), source);
+    assert_eq!(record.destination, read.destination.unwrap());
+    assert!(rx.try_recv().is_err());
+    Ok(())
+}
+
 /// Answer a peer request from our current offer (on the clipboard STA).
 fn serve(s: &Arc<Inner>, epoch: u64, id: u32, body: Body) -> Result<()> {
     use farwing_protocol::peer::error_code;
@@ -1117,7 +1270,7 @@ fn serve(s: &Arc<Inner>, epoch: u64, id: u32, body: Body) -> Result<()> {
                 source.data(format)
             })();
             match result {
-                Ok(data) if !data.is_empty() => s.respond_data(epoch, id, fetch.stream, data),
+                Ok(data) if !data.is_empty() => s.respond_data(epoch, id, fetch.stream, data, false),
                 Ok(_) => {
                     s.refuse(id, error_code::NOT_FOUND, super::wire::reason::EMPTY);
                     Ok(())
@@ -1163,6 +1316,14 @@ fn serve(s: &Arc<Inner>, epoch: u64, id: u32, body: Body) -> Result<()> {
                     epoch,
                     id,
                     Body::Files(wire::Files {
+                        source: match files.items.as_slice() {
+                            [file] if list.handoff && s.file_access.load(Ordering::Acquire)
+                                && file_transfer::multipath::large(file.desc.size) =>
+                            {
+                                file.path.as_deref().and_then(Path::to_str).map(str::to_owned)
+                            }
+                            _ => None,
+                        },
                         items: files.items.iter().map(|f| f.desc.clone()).collect(),
                     }),
                 ),
@@ -1183,12 +1344,16 @@ fn serve(s: &Arc<Inner>, epoch: u64, id: u32, body: Body) -> Result<()> {
             let result = if s.file_allowed() {
                 files
                     .ok_or_else(|| anyhow!("{}", t().features.clipboard_file_task_expired))
-                    .and_then(|f| f.read(&read))
+                    .and_then(|f| f.read(s, &read))
             } else {
                 Err(anyhow!("{}", t().features.clipboard_files_off))
             };
             match result {
-                Ok(data) => s.respond_data(epoch, id, read.stream, data),
+                Ok(Some(data)) => s.respond_data(epoch, id, read.stream, data, read.independent),
+                Ok(None) => {
+                    s.refuse(id, error_code::UNAVAILABLE, wire::reason::FILE_TRANSFER);
+                    Ok(())
+                }
                 Err(error) => {
                     tracing::debug!(%error, "clipboard file read rejected");
                     tracing::debug!(error = %format!("{error:#}"), "clipboard request refused");
@@ -1262,7 +1427,7 @@ pub(super) struct RemoteOffer {
     formats: Vec<Format>,
     /// The file list was requested; the peer keeps it until `Release`.
     listed: AtomicBool,
-    descriptors: Mutex<Option<Vec<FileItem>>>,
+    descriptors: Mutex<Option<Arc<wire::Files>>>,
     reading: Mutex<()>,
     cached: Mutex<HashMap<u32, Vec<u8>>>,
     dragging: AtomicBool,
@@ -1282,7 +1447,7 @@ pub(crate) struct FileOfferStatus {
 }
 impl FileOffer {
     pub fn prepare(&self) -> Result<FileSummary> {
-        file_summary(self.0.list()?.iter())
+        file_summary(self.0.list()?.items.iter())
     }
     pub fn object(&self) -> Result<IDataObject> {
         self.0.valid()?;
@@ -1328,6 +1493,7 @@ fn data_object(offer: Arc<RemoteOffer>) -> IDataObject {
         offer,
         async_mode: AtomicBool::new(true),
         in_operation: AtomicBool::new(false),
+        paste_target: Mutex::new(None),
         shell: Mutex::new(HashMap::new()),
     }
     .into()
@@ -1351,7 +1517,7 @@ impl RemoteOffer {
         );
         Ok(())
     }
-    fn list(&self) -> Result<Vec<FileItem>> {
+    fn list(&self) -> Result<Arc<wire::Files>> {
         self.valid()?;
         let existing = lock(&self.descriptors).clone();
         if let Some(v) = existing {
@@ -1359,7 +1525,7 @@ impl RemoteOffer {
         }
         let _busy = self.enter_read()?;
         self.listed.store(true, Ordering::Release);
-        let list = self.session.descriptors(self.epoch, self.offer)?;
+        let list = Arc::new(self.session.descriptors(self.epoch, self.offer)?);
         self.valid()?;
         *lock(&self.descriptors) = Some(list.clone());
         Ok(list)
@@ -1375,6 +1541,54 @@ impl Drop for RemoteOffer {
         self.cancel();
     }
 }
+// OLE supplies a file index but no destination. Match the visible folder
+// view, not just its top-level HWND: Explorer tabs share the same window.
+fn paste_folder() -> Option<String> {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.0.is_null() {
+            return None;
+        }
+        let folder = if foreground == GetShellWindow() {
+            file_transfer::known_folder(&FOLDERID_Desktop)?
+        } else {
+            let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).ok()?;
+            let mut matches = (0..windows.Count().ok()?).filter_map(|index| {
+                let item = windows.Item(&index.into()).ok()?;
+                let provider: IServiceProvider = item.cast().ok()?;
+                let browser: IShellBrowser = provider.QueryService(&SID_STopLevelBrowser).ok()?;
+                let view = browser.QueryActiveShellView().ok()?;
+                let hwnd = view.GetWindow().ok()?;
+                if GetAncestor(hwnd, GA_ROOT) != foreground || !IsWindowVisible(hwnd).as_bool() {
+                    return None;
+                }
+                let folder: IPersistFolder2 = view.cast::<IFolderView>().ok()?.GetFolder().ok()?;
+                let pidl = folder.GetCurFolder().ok()?;
+                let mut path = vec![0u16; 32768];
+                let ok = SHGetPathFromIDListEx(pidl, &mut path, GPFIDL_DEFAULT);
+                CoTaskMemFree(Some(pidl.cast()));
+                if !ok.as_bool() {
+                    return None;
+                }
+                Some(PathBuf::from(String::from_utf16(&path[..path.iter().position(|&c| c == 0)?]).ok()?))
+            });
+            let path = matches.next()?;
+            if matches.any(|other| other != path) {
+                return None;
+            }
+            path
+        };
+        if GetForegroundWindow() != foreground || folder.to_str()?.as_bytes().get(1) != Some(&b':') || !folder.is_dir() {
+            return None;
+        }
+        folder.into_os_string().into_string().ok()
+    }
+}
+
+pub(super) fn paste_cancelled() -> windows::core::Error {
+    windows::core::Error::from(ERROR_CANCELLED.to_hresult())
+}
+
 fn com_error(e: anyhow::Error) -> windows::core::Error {
     windows::core::Error::new(E_FAIL, e.to_string())
 }
@@ -1401,6 +1615,7 @@ struct RemoteData {
     offer: Arc<RemoteOffer>,
     async_mode: AtomicBool,
     in_operation: AtomicBool,
+    paste_target: Mutex<Option<String>>,
     shell: Mutex<HashMap<u32, Arc<ShellMedium>>>,
 }
 impl Drop for RemoteData {
@@ -1418,6 +1633,11 @@ impl IDataObjectAsyncCapability_Impl for RemoteData_Impl {
     }
     fn StartOperation(&self, _: Ref<IBindCtx>) -> windows::core::Result<()> {
         self.offer.valid().map_err(com_error)?;
+        // Explorer can put its progress window in front before FileContents.
+        if self.offer.session.kind == transfer::kind::CLIPBOARD && self.offer.session.file_allowed() {
+            let target = paste_folder();
+            *lock(&self.paste_target) = target;
+        }
         self.in_operation.store(true, Ordering::Release);
         self.offer.async_started.store(true, Ordering::Release);
         Ok(())
@@ -1427,6 +1647,7 @@ impl IDataObjectAsyncCapability_Impl for RemoteData_Impl {
     }
     fn EndOperation(&self, result: HRESULT, _: Ref<IBindCtx>, _: u32) -> windows::core::Result<()> {
         self.in_operation.store(false, Ordering::Release);
+        *lock(&self.paste_target) = None;
         self.offer.async_result.store(result.0, Ordering::Release);
         self.offer.async_done.store(true, Ordering::Release);
         if result.is_err() {
@@ -1479,14 +1700,36 @@ impl IDataObject_Impl for RemoteData_Impl {
         }
         if id == formats::register("FileContents") {
             let list = self.offer.list().map_err(com_error)?;
-            let d = list
+            let d = list.items
                 .get(f.lindex as usize)
                 .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
+            let session = &self.offer.session;
+            let mut destination = None;
+            if session.kind == transfer::kind::CLIPBOARD && list.items.len() == 1
+                && file_transfer::multipath::large(d.size)
+                && let Some(folder) = (if self.in_operation.load(Ordering::Acquire) {
+                    lock(&self.paste_target).clone()
+                } else {
+                    paste_folder()
+                })
+            {
+                if session.host_role.load(Ordering::Acquire) {
+                    if session.file_access.load(Ordering::Acquire) {
+                        destination = Some(folder);
+                    }
+                } else if let Some(source) = &list.source
+                    && Path::new(source).file_name().and_then(|name| name.to_str()) == Some(&d.path)
+                    && session.redirect_paste(Direction::Download, source, &folder)
+                {
+                    return Err(paste_cancelled());
+                }
+            }
             self.offer.streams.fetch_add(1, Ordering::AcqRel);
             let stream: IStream = RemoteStream {
                 offer: self.offer.clone(),
                 index: f.lindex as u32,
                 size: d.size,
+                destination,
                 position: Mutex::new(0),
                 cache: Mutex::new(None),
             }
@@ -1500,7 +1743,7 @@ impl IDataObject_Impl for RemoteData_Impl {
             });
         }
         let data = if id == formats::register("FileGroupDescriptorW") {
-            descriptor_bytes(&self.offer.list().map_err(com_error)?).map_err(com_error)?
+            descriptor_bytes(&self.offer.list().map_err(com_error)?.items).map_err(com_error)?
         } else {
             let cache = lock(&self.offer.cached).get(&id).cloned();
             if let Some(v) = cache {
@@ -1518,6 +1761,11 @@ impl IDataObject_Impl for RemoteData_Impl {
                     .data(self.offer.epoch, self.offer.offer, &f.wire)
                     .map_err(com_error)?;
                 self.offer.valid().map_err(com_error)?;
+                let data = if formats::webp(&f.wire.name) && !formats::webp(&formats::name(id)) {
+                    clipboard_image::from_webp(&data, id).map_err(com_error)?
+                } else {
+                    data
+                };
                 {
                     let mut cache = lock(&self.offer.cached);
                     if cache.values().map(Vec::len).sum::<usize>() + data.len() <= MAX_DATA {
@@ -1736,6 +1984,7 @@ struct RemoteStream {
     offer: Arc<RemoteOffer>,
     index: u32,
     size: u64,
+    destination: Option<String>,
     position: Mutex<u64>,
     cache: Mutex<Option<ReadCache>>,
 }
@@ -1813,8 +2062,10 @@ impl ISequentialStream_Impl for RemoteStream_Impl {
                         self.offer.epoch,
                         self.offer.offer,
                         self.index,
+                        self.size,
                         offset,
                         length,
+                        self.destination.as_deref().filter(|_| offset == 0),
                     )?;
                     self.offer.valid()?;
                     if data.is_empty() {
@@ -1862,6 +2113,11 @@ impl ISequentialStream_Impl for RemoteStream_Impl {
                     }
                 }
                 if done == length { S_OK } else { S_FALSE }
+            }
+            Err(e) if e.downcast_ref::<windows::core::Error>()
+                .is_some_and(|error| error.code() == ERROR_CANCELLED.to_hresult()) =>
+            {
+                ERROR_CANCELLED.to_hresult()
             }
             Err(e) => {
                 *lock(&self.offer.failure) = Some(e.to_string());
@@ -1980,6 +2236,7 @@ impl IStream_Impl for RemoteStream_Impl {
             offer: self.offer.clone(),
             index: self.index,
             size: self.size,
+            destination: self.destination.clone(),
             position: Mutex::new(*lock(&self.position)),
             cache: Mutex::new(None),
         }

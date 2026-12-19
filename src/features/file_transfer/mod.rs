@@ -1,12 +1,14 @@
 //! File management and transfer, FILE v2 (`docs/protocol/v2-design.md` §8.1):
-//! typed requests on the session channel, file data as `TRANSFER`/`FLOW` on
-//! the bulk channel.
+//! typed requests on the session channel; large transfers negotiate their own peers.
 #[cfg(feature = "host")]
 pub(crate) mod host;
 pub(crate) use farwing_client_core::features::file_transfer::{model, wire};
+pub(crate) mod multipath;
+pub(crate) use multipath::Paths;
 mod storage;
 #[cfg(feature = "controller")]
 pub(crate) use storage::Store;
+pub(crate) use storage::known_folder;
 #[cfg(feature = "controller")]
 pub(crate) mod service;
 #[cfg(feature = "controller")]

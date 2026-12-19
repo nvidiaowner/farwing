@@ -104,7 +104,7 @@ pub(crate) struct NatInfo {
 /// Only annotate addresses the ICE agent actually publishes. Discovery may
 /// have observed other public IPs that do not belong in this session's SDP.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LocalNat {
+pub struct LocalNat {
     info: NatInfo,
     steps: BTreeMap<Ipv4Addr, i32>,
 }
@@ -122,7 +122,7 @@ impl LocalNat {
         }
     }
 
-    pub(crate) fn advertise(&self, sdp: &mut String, enabled: bool) {
+    pub fn advertise(&self, sdp: &mut String, enabled: bool) {
         let mut info = self.info;
         if !enabled {
             info.port_delta = 0;
@@ -143,6 +143,17 @@ impl LocalNat {
             *sdp = wire;
         }
         insert_attribute(sdp, &format!("a={ATTRIBUTE}:{}", info.encode()));
+    }
+    /// No attribute means a legacy file peer. Only the direct lane can opt in.
+    pub fn file_predictions(&self, sdp: &str) -> Option<Vec<RTCIceCandidateInit>> {
+        let remote = NatInfo::decode(attribute_value(sdp)?);
+        if remote.punching_disabled {
+            return None;
+        }
+        if remote.mapping == Behavior::EndpointIndependent || self.info.admits_new_peer_ports() {
+            return Some(Vec::new());
+        }
+        Some(candidates::sdp_predictions(sdp, remote, true))
     }
 }
 
@@ -216,10 +227,7 @@ fn attribute_value(sdp: &str) -> Option<&str> {
 
 /// Predictions are optional. The original remote description is installed
 /// first; ICE checks these on its own UDP sockets with the same credentials.
-pub(crate) async fn add_predictions(
-    connection: &RTCPeerConnection,
-    predicted: Vec<RTCIceCandidateInit>,
-) {
+pub async fn add_predictions(connection: &RTCPeerConnection, predicted: Vec<RTCIceCandidateInit>) {
     if !predicted.is_empty() {
         tracing::debug!(
             count = predicted.len(),
@@ -362,7 +370,7 @@ impl Traversal {
     }
 
     pub(crate) fn sdp_predictions(&self, sdp: &str) -> Vec<RTCIceCandidateInit> {
-        self.predict(|remote| candidates::sdp_predictions(sdp, remote.port_delta))
+        self.predict(|remote| candidates::sdp_predictions(sdp, remote, false))
     }
 
     /// Observe a local candidate the role is about to publish: a host UDP
@@ -540,6 +548,43 @@ mod tests {
         // No consistent step, or nothing known about the peer.
         assert!(!should_predict(&cone_restricted, &random));
         assert!(!should_predict(&cone_restricted, &NatInfo::default()));
+    }
+
+    #[test]
+    fn unordered_stun_samples_require_one_socket_and_one_egress() {
+        let local = LocalNat::default();
+        let mut wire = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n".to_owned();
+        local.advertise(&mut wire, true);
+        for port in [42004, 42000, 42002] {
+            wire.push_str(&format!(
+                "a=candidate:1 1 udp 65536 203.0.113.7 {port} typ srflx raddr 10.1.1.2 rport 32768\r\n"
+            ));
+        }
+        let checks = local.file_predictions(&wire).unwrap();
+        assert_eq!(checks.len(), 8);
+        // The server may advertise more regular STUN endpoints than RFC 5780 ones.
+        assert_eq!(
+            local
+                .file_predictions(&wire.replace("mapping=unknown", "mapping=apdm"))
+                .unwrap(),
+            checks
+        );
+        assert_eq!(
+            candidates::udp_v4(&checks[0], "srflx").unwrap().port(),
+            42006
+        );
+        assert_eq!(
+            candidates::udp_v4(&checks[1], "srflx").unwrap().port(),
+            41998
+        );
+        for broken in [
+            wire.replacen("32768", "32769", 1),
+            wire.replacen("203.0.113.7", "203.0.113.8", 1),
+            wire.replace("42004", "42005"),
+            wire.replace("raddr 10.1.1.2 rport 32768", "raddr 0.0.0.0 rport 0"),
+        ] {
+            assert!(local.file_predictions(&broken).unwrap().is_empty());
+        }
     }
 
     #[tokio::test]

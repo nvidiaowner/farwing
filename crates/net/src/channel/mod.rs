@@ -34,6 +34,19 @@ impl WeakChannel {
 }
 
 impl Channel {
+    pub fn new(channel: Arc<RTCDataChannel>) -> Self {
+        Self(channel)
+    }
+
+    pub async fn send_either(
+        &self,
+        other: &Self,
+        frame: Bytes,
+        alive: impl Fn() -> bool,
+    ) -> Result<(), SendError> {
+        outbox::send_either(&self.0, &other.0, frame, alive).await
+    }
+
     pub fn downgrade(&self) -> WeakChannel {
         WeakChannel(Arc::downgrade(&self.0))
     }

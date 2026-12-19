@@ -58,7 +58,7 @@ pub struct ControllerPeer {
     state_listener: Arc<OnceLock<StateListener>>,
     local_candidate_tx: broadcast::Sender<Option<Candidate>>,
     p2p_only: AtomicBool,
-    ice_servers: StdMutex<Vec<IceServer>>,
+    ice_servers: Arc<StdMutex<Vec<IceServer>>>,
 }
 
 impl ControllerPeer {
@@ -179,7 +179,7 @@ impl ControllerPeer {
             state_listener,
             local_candidate_tx,
             p2p_only: AtomicBool::new(policy == IcePolicy::P2p),
-            ice_servers: StdMutex::new(servers),
+            ice_servers: Arc::new(StdMutex::new(servers)),
         })
     }
 
@@ -198,6 +198,12 @@ impl ControllerPeer {
 
     pub fn local_ice_candidates(&self) -> broadcast::Receiver<Option<Candidate>> {
         self.local_candidate_tx.subscribe()
+    }
+
+    /// A file peer uses the latest credentials, not the desktop's filtered ICE policy.
+    pub fn file_ice_servers(&self) -> impl Fn() -> Vec<RTCIceServer> + Send + Sync + use<> {
+        let servers = Arc::clone(&self.ice_servers);
+        move || rtc_ice_servers(&servers.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn ice_servers(&self) -> Vec<IceServer> {
@@ -442,7 +448,9 @@ mod tests {
         let config = pc.get_configuration().await;
         assert_eq!(config.ice_servers[0].urls, ["stun:127.0.0.1:3478"]);
         assert!(peer.has_relay());
+        let file_servers = peer.file_ice_servers();
         peer.renew_ice_servers(vec![server(3479)], false).await?;
+        assert_eq!(file_servers()[0].urls, server(3479).urls);
         assert_eq!(
             pc.get_configuration().await.ice_servers[0].urls,
             config.ice_servers[0].urls

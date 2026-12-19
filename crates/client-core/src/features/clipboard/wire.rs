@@ -81,12 +81,17 @@ pub struct Data {
 pub struct ListFiles {
     #[prost(uint32, tag = "1")]
     pub offer: u32,
+    #[prost(bool, tag = "2")]
+    pub handoff: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Files {
     #[prost(message, repeated, tag = "1")]
     pub items: Vec<FileItem>,
+    /// Host-only path of a single copied file, for an authorized download.
+    #[prost(string, optional, tag = "2")]
+    pub source: Option<String>,
 }
 
 /// Request: `length` bytes of file `index` (of the offer's list) from
@@ -103,6 +108,12 @@ pub struct ReadFile {
     pub length: u32,
     #[prost(uint32, tag = "5")]
     pub stream: u32,
+    /// The requester accepts sequenced chunks on the independent file peers.
+    #[prost(bool, tag = "6")]
+    pub independent: bool,
+    /// Host Explorer folder for an upload, only on the first read.
+    #[prost(string, optional, tag = "7")]
+    pub destination: Option<String>,
 }
 
 /// Push: the receiver no longer reads the files of `offer`.
@@ -192,6 +203,7 @@ pub mod reason {
     pub const FORMAT_UNAVAILABLE: &str = "format_unavailable";
     /// The offered files are gone or can no longer be read.
     pub const FILES_UNAVAILABLE: &str = "files_unavailable";
+    pub const FILE_TRANSFER: &str = "file_transfer";
     pub const FAILED: &str = "failed";
 }
 
@@ -247,6 +259,20 @@ pub fn decode(header: &Header, body: &[u8]) -> Result<Received> {
         (id, false) => Received::Request(id, message),
         (id, true) => Received::Response(id, message),
     })
+}
+
+/// A ReadFile request fits one session frame. Only the controller can
+/// negotiate file peers, before it asks the host for the first large block.
+pub fn independent_read(bytes: &[u8]) -> bool {
+    let Ok((header, body)) = peer::decode(bytes) else {
+        return false;
+    };
+    header.flags == 0
+        && header.request_id != 0
+        && matches!(
+            decode(&header, body),
+            Ok(Received::Request(_, Body::ReadFile(read))) if read.independent
+        )
 }
 
 /// Whether `bytes` is a `CLIPBOARD` frame.
@@ -320,13 +346,20 @@ mod tests {
             8,
             Body::Files(Files {
                 items: items.clone(),
+                source: None,
             }),
         );
         assert!(frames.len() > 1);
         assert!(frames.iter().all(|f| f.len() <= 64 * 1024));
         assert_eq!(
             one(frames),
-            Received::Response(8, Body::Files(Files { items }))
+            Received::Response(
+                8,
+                Body::Files(Files {
+                    items,
+                    source: None
+                })
+            )
         );
     }
 }

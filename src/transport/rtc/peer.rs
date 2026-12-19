@@ -59,6 +59,9 @@ impl NativePeer {
             core, desktop_tracks::AUDIO, desktop_tracks::VIDEO.len(),
         ).await?;
         let data_channels = bind(core, performance.clone()).await?;
+        let files = data_channels.stream_control.file_transfer();
+        files.bind_desktop(connection);
+        files.set_ice_servers(rtc.file_ice_servers());
         let stream_control = data_channels.stream_control.clone();
         rtc.on_state(move |state| stream_control.set_transport_connected(state == PeerState::Connected));
         let video_tracks = VideoTrackRegistry::default();

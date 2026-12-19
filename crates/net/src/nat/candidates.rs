@@ -1,8 +1,8 @@
 //! ICE candidate lines derived from real ones: predicted remote srflx ports
 //! and the srflx candidate of a gateway port mapping. Both keep the source
 //! candidate's foundation, generation, network-id/cost and ufrag fields.
-use super::{PREDICTED_PORTS, parse_delta};
-use std::collections::HashSet;
+use super::{NatInfo, NatMapping, PREDICTED_PORTS, parse_delta};
+use std::collections::{BTreeMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 
@@ -54,6 +54,12 @@ impl<'a> Fields<'a> {
             .iter()
             .find(|(key, _)| *key == name)
             .map(|(_, value)| *value)
+    }
+
+    fn base(&self) -> Option<SocketAddrV4> {
+        let ip: Ipv4Addr = self.extension("raddr")?.parse().ok()?;
+        let port = self.extension("rport")?.parse().ok()?;
+        (!ip.is_unspecified() && port != 0).then_some(SocketAddrV4::new(ip, port))
     }
 
     fn step(&self, default: i32) -> Option<i32> {
@@ -143,9 +149,10 @@ pub(super) fn srflx_ip(candidate: &str) -> Option<Ipv4Addr> {
 
 /// Check the nearest successor of each mapping before trying the next
 /// distance. Repeated SDP sections and already gathered ports cost no checks.
-pub(super) fn sdp_predictions(sdp: &str, delta: i32) -> Vec<RTCIceCandidateInit> {
+pub(super) fn sdp_predictions(sdp: &str, remote: NatInfo, file: bool) -> Vec<RTCIceCandidateInit> {
     let mut seen = HashSet::new();
     let mut sources = Vec::new();
+    let mut samples = BTreeMap::<_, Vec<Fields<'_>>>::new();
     for line in sdp.lines().filter(|line| line.starts_with("a=candidate:")) {
         let Some(fields) = Fields::parse(line) else {
             continue;
@@ -154,8 +161,25 @@ pub(super) fn sdp_predictions(sdp: &str, delta: i32) -> Vec<RTCIceCandidateInit>
         if fields.component != "1" || !seen.insert((ip, fields.port)) || fields.kind != "srflx" {
             continue;
         }
-        if let Some(step) = fields.step(delta) {
+        if remote.mapping.dependent()
+            && let Some(step) = fields.step(remote.port_delta)
+        {
             sources.push((ip, fields, step));
+        } else if file
+            && fields.extension("fw-step").is_none()
+            && let Some(base) = fields.base()
+        {
+            samples.entry((ip, base)).or_default().push(fields);
+        }
+    }
+    // Without a measured step, three mappings of the same file socket can
+    // show a stride. STUN replies race, so budget equally for both directions.
+    for ((ip, _), mut group) in samples {
+        group.sort_unstable_by_key(|fields| fields.port);
+        let ports: Vec<_> = group.iter().map(|fields| fields.port).collect();
+        if let Some(step) = NatMapping::port_step(&ports) {
+            sources.push((ip, group.pop().unwrap(), step));
+            sources.push((ip, group.swap_remove(0), -step));
         }
     }
     let mut predictions = Vec::new();
