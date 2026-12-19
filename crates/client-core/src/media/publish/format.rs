@@ -236,14 +236,13 @@ impl Negotiated {
         } else {
             &[Color::Sdr]
         };
-        let desired = match config.quality {
-            super::parameters::Quality::Tier(tier) => {
-                crate::media::geometry::output_size(source.0, source.1, tier)
-            }
-            super::parameters::Quality::Auto
-            | super::parameters::Quality::Custom
-            | super::parameters::Quality::Lossless => source,
-        };
+        let resolution = config.resolution.or(match config.quality {
+            super::parameters::Quality::Tier(tier) => Some(tier),
+            _ => None,
+        });
+        let desired = resolution.map_or(source, |tier| {
+            crate::media::geometry::output_size(source.0, source.1, tier)
+        });
         let mut selected = None;
         'color: for &color in colors {
             let samplings: &[u8] = if color.is_lossless() {
@@ -302,7 +301,11 @@ impl Negotiated {
         config.maximum = choice.maximum;
         config.maximum_fps = fps;
         config.fps = fps.min(config.fps_limit);
-        config.maximum_tier = self.maximum_tier(source, config.maximum);
+        config.maximum_tier = if config.resolution.is_some() {
+            crate::media::geometry::Tier::P2160
+        } else {
+            self.maximum_tier(source, config.maximum)
+        };
         config.auto_tier = config.auto_tier.min(config.maximum_tier);
         if let super::parameters::Quality::Tier(tier) = config.quality {
             config.quality = super::parameters::Quality::Tier(tier.min(config.maximum_tier));
@@ -354,7 +357,7 @@ impl Negotiated {
                 let desired = crate::media::geometry::output_size(
                     source.0,
                     source.1,
-                    wanted.quality.tier(wanted.auto_tier),
+                    wanted.resolution.unwrap_or_else(|| wanted.quality.tier(wanted.auto_tier)),
                 );
                 let fitted = crate::media::geometry::fit_size(desired.0, desired.1, c.maximum);
                 crate::media::selection::candidate_rank(

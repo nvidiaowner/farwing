@@ -793,7 +793,7 @@ impl WindowMouse {
             drag: control.drag_drop().clone(),
             owner,
             _session_notifications: super::windows_keyboard::SessionNotifications::new(
-                owner, control,
+                owner, control.mouse(),
             ),
             input: control.mouse().clone(),
             grabbed: false,
@@ -835,14 +835,16 @@ impl WindowMouse {
     fn release_capture(&mut self, window: &Window) -> bool {
         if self.grabbed {
             if let Err(error) = window.set_cursor_grab(CursorGrabMode::None) {
-                self.input
-                    .fail((t().viewer.mouse_release_failed)(&error.to_string()));
-                return false;
+                // Windows may already have revoked the grab during a desktop switch.
+                if unsafe { GetForegroundWindow() } == HWND(self.owner as _) {
+                    self.input.fail((t().viewer.mouse_release_failed)(&error.to_string()));
+                    return false;
+                }
             }
             self.grabbed = false;
             self.capture_center = None;
             window.set_cursor_visible(true);
-            if window.has_focus()
+            if unsafe { GetForegroundWindow() } == HWND(self.owner as _)
                 && let Some(position) = self.restore_position.take()
                 && let Err(error) = window.set_cursor_position(position)
             {
@@ -869,7 +871,7 @@ impl WindowMouse {
         let mode = self.input.mode();
         let relative = self.input.relative_mode();
         let frame_size = *video_size.lock().unwrap_or_else(|p| p.into_inner());
-        if !window.has_focus()
+        if unsafe { GetForegroundWindow() } != HWND(self.owner as _)
             || window.is_minimized().unwrap_or(false)
             || mode == MouseMode::View
             || control.drag_drop().interactive()

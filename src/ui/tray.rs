@@ -192,8 +192,13 @@ fn data(window: HWND, icon: HICON) -> NOTIFYICONDATAW {
 
 /// Add (or update) the icon for the current state and taskbar colour.
 fn show(window: HWND, message: NOTIFY_ICON_MESSAGE) -> bool {
-    let mut icon = icon(STATE.load(Ordering::Relaxed));
-    if VOICE.load(Ordering::Relaxed) & 1 != 0 && !icon.is_invalid() {
+    let state = STATE.load(Ordering::Relaxed);
+    let mut icon = icon(state);
+    // The voice badge must not cover the red remote-access indicator.
+    if state != TrayState::Controlled as u8
+        && VOICE.load(Ordering::Relaxed) & 1 != 0
+        && !icon.is_invalid()
+    {
         icon = with_dot(icon);
     }
     let shown = unsafe { Shell_NotifyIconW(message, &data(window, icon)).as_bool() };
@@ -241,7 +246,8 @@ impl Tray {
     pub fn set_state(&self, state: TrayState, full_exit: bool) {
         FULL_EXIT.store(full_exit, Ordering::Relaxed);
         if STATE.swap(state as u8, Ordering::Relaxed) != state as u8 {
-            show(self.window, NIM_MODIFY);
+            let updated = show(self.window, NIM_MODIFY);
+            tracing::debug!(?state, updated, "tray status changed");
         }
     }
 }
@@ -269,9 +275,10 @@ unsafe extern "system" fn procedure(
         show(window, NIM_MODIFY);
     }
     if message == CALLBACK {
+        use super::window_manager::{MainWindowSource, Request, send};
         match lparam.0 as u32 {
             WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                let _ = super::window_manager::send(super::window_manager::Request::ShowMain);
+                let _ = send(Request::ShowMain(MainWindowSource::Tray));
             }
             WM_RBUTTONUP | WM_CONTEXTMENU => unsafe {
                 if let Ok(menu) = CreatePopupMenu() {
@@ -318,13 +325,13 @@ unsafe extern "system" fn procedure(
                         VOICE_ACTION.store((selected - 10) as u8, Ordering::Relaxed);
                     }
                     let request = match selected {
-                        1 => Some(super::window_manager::Request::ShowMain),
-                        2 => Some(super::window_manager::Request::Exit),
-                        3 => Some(super::window_manager::Request::Leave),
+                        1 => Some(Request::ShowMain(MainWindowSource::Tray)),
+                        2 => Some(Request::Exit),
+                        3 => Some(Request::Leave),
                         _ => None,
                     };
                     if let Some(request) = request {
-                        let _ = super::window_manager::send(request);
+                        let _ = send(request);
                     }
                 }
             },

@@ -160,7 +160,7 @@ struct Router {
     scope: u64,
     scope_started: u32,
     pending: VecDeque<PendingKey>,
-    windows: BTreeMap<u64, crate::features::stream_control::StreamControlHandle>,
+    windows: BTreeMap<u64, RemoteInput>,
 }
 
 impl Default for Router {
@@ -246,12 +246,12 @@ pub(super) struct SessionNotifications {
 }
 
 impl SessionNotifications {
-    pub fn new(owner: u64, control: &crate::features::stream_control::StreamControlHandle) -> Self {
+    pub fn new(owner: u64, input: &RemoteInput) -> Self {
         use windows::Win32::System::RemoteDesktop::{
             NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
         };
         with_router(|r| {
-            r.windows.insert(owner, control.clone());
+            r.windows.insert(owner, input.clone());
         });
         let registered =
             unsafe { WTSRegisterSessionNotification(HWND(owner as _), NOTIFY_FOR_THIS_SESSION) }
@@ -571,23 +571,20 @@ impl Router {
     }
 
     fn suspend_desktop(&mut self) {
-        // This is a control revocation, not a synthetic remote lock command.
-        // Release obligations already handed to transport remain in its queue.
-        for control in self.windows.values() {
-            let state = control.snapshot();
-            if state.mouse_mode != MouseMode::View || state.mouse_pending {
-                let _ = control.suspend_mouse_control();
-            }
-            control.mouse().reconcile_keyboard_releases();
-        }
+        // Retire held input on the old desktop without surrendering the remote turn.
         self.clear();
+        for (&owner, input) in &self.windows {
+            super::windows_mouse::router().clear(owner);
+            input.pause_owner(owner);
+            input.reconcile_keyboard_releases();
+        }
         self.dispatch_down = [false; 256];
         self.sampled = [false; 256];
         self.isolated = [false; 256];
         self.native = NativeKeys::default();
         self.blocked = [false; 256];
         self.consumed = [false; 256];
-        tracing::debug!("local desktop transition revoked remote input");
+        tracing::debug!("local desktop transition cleared native input routing");
     }
     // One observation per stage/source/activation. No per-event keys or text.
     fn diagnostic(&mut self, stage: u8, injected: bool, reason: &'static str) {
@@ -1250,4 +1247,21 @@ pub(super) fn finish_lock_releases(owner: u64) {
             target.input.sync_locks(owner, local);
         }
     });
+}
+
+#[test]
+fn desktop_switch_retires_held_keys_without_revoking_control() {
+    let mut router = Router::default();
+    let input = RemoteInput::default();
+    input.set_keyboard_platform(farwing_protocol::Platform::Windows);
+    input.set_ready(true);
+    input.enable(MouseMode::Smart, false).unwrap();
+    input.confirm_neutral(input.activation_generation());
+    router.windows.insert(1, input.clone());
+    let key = crate::platform::windows::input::keyboard::KEYBOARD | 0x04;
+    assert!(input.key(1, key, true));
+    router.suspend_desktop();
+    assert_eq!(input.mode(), MouseMode::Smart);
+    assert!(!input.owner_holds_key(1, key));
+    assert!(input.key(1, key + 1, true));
 }

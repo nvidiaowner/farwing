@@ -56,6 +56,11 @@ impl Target {
     }
 }
 
+pub fn bitrate_size(source: (u32, u32), maximum: (u32, u32), resolution: Option<Tier>) -> (u32, u32) {
+    let size = crate::media::geometry::fit_size(source.0, source.1, maximum);
+    resolution.map_or(size, |tier| crate::media::geometry::output_size(size.0, size.1, tier))
+}
+
 fn video_bounds(maximum: u32) -> Bounds {
     Bounds {
         reservation: NETWORK_FLOOR.min(maximum),

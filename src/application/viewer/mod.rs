@@ -586,8 +586,6 @@ impl Drop for NativeViewerSession {
 }
 
 const COMPACT_HUD_WIDTH: f32 = 140.0;
-const COMPACT_METER_WIDTH: f32 = 37.0;
-const COMPACT_COLUMN_GAP: f32 = 8.0;
 
 fn mutex_lock<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     lock.lock()

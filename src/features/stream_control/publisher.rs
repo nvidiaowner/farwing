@@ -94,6 +94,7 @@ fn clipboard_level(features: &peer::Hello) -> i32 {
 fn host_hello() -> peer::Hello {
     let mut hello = peer::hello(&[
         feature::DISPLAY_CONFIG,
+        feature::STREAM_RESOLUTION,
         feature::DISPLAY_VIRTUAL,
         feature::CLIPBOARD,
         feature::CLIPBOARD_FILES,
@@ -166,6 +167,7 @@ const BITRATE_KBPS: std::ops::RangeInclusive<u32> = 1_000..=MAX_CUSTOM_BITRATE_M
 /// Whether the host takes `settings`.
 pub(crate) fn valid(settings: &farwing_protocol::session::StreamSettings) -> bool {
     FPS.contains(&settings.fps)
+        && settings.resolution_height.is_none_or(|height| crate::media::geometry::Tier::from_height(height).is_some())
         && (settings.quality != farwing_protocol::session::Quality::Custom
             || BITRATE_KBPS.contains(&settings.bitrate_kbps))
 }
@@ -183,6 +185,12 @@ pub(crate) fn config_of(
     config.requested_fps = fps;
     config.fps_limit = fps;
     config.quality = quality_of(settings.quality);
+    // Lossless keeps the source pixels; switching back restores the chosen tier.
+    config.resolution = if settings.quality == farwing_protocol::session::Quality::Lossless {
+        None
+    } else {
+        settings.resolution_height.and_then(crate::media::geometry::Tier::from_height)
+    };
     config.auto_tier = auto_start;
     config.bitrate = if settings.quality == farwing_protocol::session::Quality::Custom {
         settings
@@ -264,4 +272,29 @@ pub(crate) fn clipboard_permission(enabled: bool) -> Vec<u8> {
     super::wire::push(SessionBody::ClipboardFiles(super::wire::ClipboardPermission {
         enabled,
     }))
+}
+
+#[test]
+fn stream_resolution_validates_tiers_and_keeps_lossless_native() {
+    use crate::media::geometry::Tier;
+    use farwing_protocol::session::{Quality, StreamSettings};
+    assert!(host_hello().has(feature::STREAM_RESOLUTION));
+    let mut stream = StreamSettings {
+        fps: 60,
+        quality: Quality::Low,
+        resolution_height: Some(1440),
+        ..Default::default()
+    };
+    assert!(valid(&stream));
+    let config = config_of(&stream, Tier::P1080, VideoConfig::default());
+    assert_eq!(config.quality, parameters::Quality::Tier(Tier::P720));
+    assert_eq!(config.resolution, Some(Tier::P1440));
+    stream.quality = Quality::Lossless;
+    let exact = config_of(&stream, Tier::P1080, config);
+    assert_eq!(exact.quality, parameters::Quality::Lossless);
+    assert_eq!(exact.resolution, None);
+    stream.quality = Quality::Auto;
+    assert_eq!(config_of(&stream, Tier::P1080, exact).resolution, Some(Tier::P1440));
+    stream.resolution_height = Some(900);
+    assert!(!valid(&stream));
 }

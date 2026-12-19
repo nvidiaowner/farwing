@@ -23,6 +23,7 @@ pub struct Key {
     pub cinema: bool,
     /// The tier (automatic resolved) or the custom bitrate.
     pub target: Target,
+    pub resolution: Option<crate::media::geometry::Tier>,
     /// Non-zero: this member encodes alone for now (a lossy keyframe-only
     /// viewer), each isolated member with its own number.
     pub isolated: u64,
@@ -32,6 +33,11 @@ pub struct Key {
 }
 
 impl Key {
+    pub fn output_tier(&self) -> crate::media::geometry::Tier {
+        self.resolution.unwrap_or_else(|| self.target.tier())
+    }
+
+
     /// Lossless coding is fixed when the encoder is created.
     pub fn can_retune_to(&self, next: &Self) -> bool {
         self.source == next.source

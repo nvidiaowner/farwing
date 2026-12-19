@@ -16,6 +16,7 @@ pub fn default_settings(profile: ConnectionMediaProfile) -> StreamControlSetting
         true_color: false,
         hdr: false,
         quality: StreamQuality::Auto,
+        resolution: Default::default(),
         frame_rate: frame_rate_choice(profile.stream_fps),
         custom_bitrate_mbps: DEFAULT_CUSTOM_BITRATE_MBPS,
     }
@@ -48,7 +49,7 @@ pub enum StreamQuality {
 impl StreamQuality {
     /// The tier's bitrate ceiling (bps) for `screen` at `fps` (the host
     /// caps it at the screen's refresh rate); `None` for 自动 and 自定义.
-    pub fn ceiling(self, screen: &RemoteScreen, fps: u32, true_color: bool) -> Option<u32> {
+    pub fn ceiling(self, screen: &RemoteScreen, fps: u32, true_color: bool, resolution: Option<crate::media::geometry::Tier>) -> Option<u32> {
         use crate::media::geometry::Tier;
         let tier = match self {
             Self::Fast => Tier::P720,
@@ -67,7 +68,7 @@ impl StreamQuality {
         };
         Some(crate::media::bitrate::tier_rate(
             tier,
-            (screen.width, screen.height),
+            resolution.map_or((screen.width, screen.height), |tier| crate::media::geometry::output_size(screen.width, screen.height, tier)),
             fps.max(1),
             true_color,
         ))
@@ -93,6 +94,8 @@ pub struct StreamControlSettings {
     pub true_color: bool,
     pub frame_rate: FrameRateChoice,
     pub quality: StreamQuality,
+    #[serde(default)]
+    pub resolution: crate::media::geometry::Tier,
     pub custom_bitrate_mbps: u32,
 }
 
@@ -161,7 +164,7 @@ impl Wanted {
                 StreamQuality::Custom => session::Quality::Custom,
                 StreamQuality::Lossless => session::Quality::Lossless,
             },
-            resolution_height: None,
+            resolution_height: Some(settings.resolution.size().1),
             bitrate_kbps: if settings.quality == StreamQuality::Custom {
                 settings.custom_bitrate_mbps * 1_000
             } else {
@@ -234,6 +237,7 @@ mod tests {
         let mut preferences = StreamControlPreferences::from_saved(StreamControlSettings {
             hdr: true,
             custom_bitrate_mbps: 48,
+            resolution: crate::media::geometry::Tier::P1440,
             quality: StreamQuality::Custom,
             ..default_settings(profile)
         });
@@ -256,6 +260,7 @@ mod tests {
         let stream = offer.stream.unwrap();
         assert!(offer.e2ee_only && stream.hdr && stream.cinema && !stream.cursor);
         assert_eq!(stream.bitrate_kbps, 45_000);
+        assert_eq!(stream.resolution_height, Some(1440));
         assert_eq!(offer.display.unwrap().width, profile.local_display.width);
         let sdr = connect_options(&[decoder], profile, preferences, false, false);
         assert!(!sdr.e2ee_only && !sdr.stream.unwrap().hdr);

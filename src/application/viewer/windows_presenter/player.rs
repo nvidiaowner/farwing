@@ -467,7 +467,9 @@ impl ThreadedWindowsApp {
             && !window.is_minimized().unwrap_or(false);
         // ...and the keyboard and pointer are the picture's.
         let attentive = unobstructed
-            && window.has_focus()
+            && window_hwnd(window).is_ok_and(|hwnd| {
+                hwnd == unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+            })
             && !self.egui_context.any_popup_open()
             && !self.egui_context.text_edit_focused();
         if let Some(drag) = &self.drag {
@@ -690,7 +692,6 @@ impl ThreadedWindowsApp {
                 crate::application::viewer::show_performance_overlay(
                     &ctx,
                     &self.performance,
-                    &self.stream_control.audio(),
                     view.performance_mode,
                     view.performance_always_visible,
                     annotation_rect.unwrap_or_else(|| ui.available_rect_before_wrap()),

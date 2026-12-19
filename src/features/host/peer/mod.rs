@@ -186,7 +186,7 @@ impl Peer {
             super::parameters::automatic(
                 initial.format,
                 initial.auto_tier,
-                crate::media::geometry::fit_size(size.0, size.1, initial.maximum),
+                super::parameters::bitrate_size(size, initial.maximum, initial.resolution),
                 initial_fps,
                 true,
                 crate::media::geometry::Tier::P2160,
@@ -195,7 +195,7 @@ impl Peer {
             super::parameters::fixed(
                 initial.format,
                 initial_target,
-                crate::media::geometry::fit_size(size.0, size.1, initial.maximum),
+                super::parameters::bitrate_size(size, initial.maximum, initial.resolution),
                 initial_fps,
             )
         };

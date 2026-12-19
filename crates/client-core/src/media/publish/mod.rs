@@ -22,6 +22,7 @@ pub struct VideoConfig {
     /// The custom quality's bitrate (bps).
     pub bitrate: u32,
     pub quality: parameters::Quality,
+    pub resolution: Option<Tier>,
     /// Where automatic quality starts.
     pub auto_tier: Tier,
     pub revision: u64,
@@ -52,6 +53,7 @@ impl Default for VideoConfig {
             fps_limit: 144,
             bitrate: 8_000_000,
             quality: parameters::Quality::Tier(Tier::P1080),
+            resolution: None,
             auto_tier: Tier::P1080,
             revision: 0,
             format: format::Format::AVC,

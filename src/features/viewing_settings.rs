@@ -279,3 +279,20 @@ impl Drop for PreferenceWriter {
         self.stop.cancel();
     }
 }
+
+#[test]
+fn viewing_settings_preserve_resolution_independently_of_quality() -> Result<()> {
+    use crate::features::stream_control::{default_settings, StreamQuality};
+    use crate::media::{ConnectionMediaOptions, LocalDisplayInfo, geometry::Tier};
+    let profile = ConnectionMediaOptions::default().resolve(LocalDisplayInfo::FALLBACK)?;
+    let mut stream = default_settings(profile);
+    stream.resolution = Tier::P1440;
+    stream.quality = StreamQuality::Fast;
+    let mut saved = serde_json::to_value(Saved { stream: Some(stream), ..Default::default() })?;
+    assert_eq!(serde_json::from_value::<Saved>(saved.clone())?.stream, Some(stream));
+    saved["stream"].as_object_mut().unwrap().remove("resolution");
+    let previous = serde_json::from_value::<Saved>(saved)?.stream.unwrap();
+    assert_eq!(previous.quality, StreamQuality::Fast);
+    assert_eq!(previous.resolution, Tier::P1080);
+    Ok(())
+}

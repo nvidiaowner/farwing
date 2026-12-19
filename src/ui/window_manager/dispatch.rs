@@ -6,8 +6,15 @@ use anyhow::{Context, Result};
 use std::sync::{Mutex, OnceLock};
 use winit::event_loop::EventLoopProxy;
 
+#[derive(Debug)]
+pub(crate) enum MainWindowSource {
+    Launcher,
+    Tray,
+    Notification,
+    ExitFailed,
+}
 pub(crate) enum Request {
-    ShowMain,
+    ShowMain(MainWindowSource),
     Exit,
     /// Close the main window and its tray icon; the process keeps working
     /// in the background until it is opened again.

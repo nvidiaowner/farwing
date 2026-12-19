@@ -113,6 +113,10 @@ pub enum Tier {
 }
 
 impl Tier {
+    pub fn from_height(height: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|tier| tier.size().1 == height)
+    }
+
     pub const ALL: [Self; 4] = [Self::P720, Self::P1080, Self::P1440, Self::P2160];
 
     pub fn size(self) -> (u32, u32) {

@@ -136,11 +136,8 @@ impl Worker {
                             Toast {
                                 progress: c.transfer.as_ref().and_then(|t| t.progress),
                                 key: c.ticket.clone(),
-                                title: if c.connected {
-                                    t().app.remote_connection_established.into()
-                                } else {
-                                    c.title.clone()
-                                },
+                                body_action: c.body_action(),
+                                title: c.title.clone(),
                                 body: if (c.expires_at == 0 && c.transfer.is_none())
                                     || c.detail.is_empty()
                                 {

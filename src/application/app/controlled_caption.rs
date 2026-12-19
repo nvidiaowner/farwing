@@ -77,18 +77,6 @@ pub(super) fn caption(
     })
 }
 
-/// The status of one participant on its own, for per-participant captions.
-pub(super) fn participant_status(status: &Status, index: usize) -> Option<Status> {
-    let connection = status.connections.get(index)?;
-    Some(Status {
-        connected: status.connected,
-        session_active: status.session_active,
-        assistance: connection.assistance,
-        connection: Some(connection.clone()),
-        ..Default::default()
-    })
-}
-
 /// A remote participant's name.
 fn name(
     device_id: &str,
@@ -444,8 +432,5 @@ mod tests {
         let alert = caption(&several, None, None).unwrap();
         assert_eq!(alert.source, "3 人正在访问 · Alice、Bob 等");
         assert_eq!(alert.duration, "已连接 01:30");
-        let one = participant_status(&several, 1).unwrap();
-        assert_eq!(caption(&one, None, None).unwrap().source, "好友设备 · Bob");
-        assert!(participant_status(&several, 3).is_none());
     }
 }

@@ -18,7 +18,7 @@ use farwing_protocol::session::{self, StreamSettings};
 const STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn wanted(state: &StreamControlState) -> StreamSettings {
-    Wanted {
+    let mut wanted = Wanted {
         settings: state.settings,
         display: state.local_display,
         codec: state.codec_preference,
@@ -26,7 +26,11 @@ fn wanted(state: &StreamControlState) -> StreamSettings {
         weak_network: state.device_preferences.weak_network,
         cinema: state.device_preferences.cinema,
     }
-    .stream()
+    .stream();
+    if !state.peer_supports(crate::protocol::peer::feature::STREAM_RESOLUTION) {
+        wanted.resolution_height = None;
+    }
+    wanted
 }
 
 impl StreamControlHandle {
@@ -478,4 +482,28 @@ fn viewed_track_quality(state: &StreamControlState) -> Option<wire::Quality> {
         .find(|t| t.track as i32 == state.active_video_track_index)
         .or(tracks.first())
         .map(|t| t.quality())
+}
+
+#[test]
+fn stream_height_requires_the_peer_feature_not_display_config() -> Result<()> {
+    use super::ControlEndpoints;
+    use crate::diagnostics::performance::PerformanceMonitor;
+    use crate::media::{ConnectionMediaOptions, LocalDisplayInfo, geometry::Tier};
+    use crate::protocol::peer::{self, feature};
+    let profile = ConnectionMediaOptions::default().resolve(LocalDisplayInfo::FALLBACK)?;
+    for (capability, expected) in [
+        (feature::DISPLAY_CONFIG, None),
+        (feature::STREAM_RESOLUTION, Some(1440)),
+    ] {
+        let (control, _, _) = StreamControlHandle::new(
+            profile, PerformanceMonitor::new(""), ControlEndpoints::native(), peer::hello(&[]),
+        );
+        control.set_data_channel_open(peer::channel::CONTROL, true);
+        control.set_data_channel_open(peer::channel::SESSION, true);
+        control.handle_protocol_message(&peer::hello_response(&peer::hello(&[capability]), 1))?;
+        let mut state = lock(&control.shared);
+        state.settings.resolution = Tier::P1440;
+        assert_eq!(wanted(&state).resolution_height, expected);
+    }
+    Ok(())
 }

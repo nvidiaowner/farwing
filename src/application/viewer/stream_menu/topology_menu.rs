@@ -134,6 +134,8 @@ pub(super) fn show(
     let Some(pending) = pending else { return };
     let snapshot = handle.snapshot();
     let valid = snapshot.ready
+        && (!matches!(pending.action, Action::Resolution { .. })
+            || super::display_menu::can_change_resolution(&snapshot.screens))
         && pending.handle.mouse().same_session(handle.mouse())
         && pending.generation == handle.handshake_status().generation
         && snapshot.screens.iter().any(|s| {

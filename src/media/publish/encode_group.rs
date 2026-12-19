@@ -642,6 +642,7 @@ mod tests {
             cursor: true,
             cinema: false,
             target: target(quality),
+            resolution: None,
             isolated: 0,
             low: false,
         }
@@ -649,6 +650,23 @@ mod tests {
 
     fn vote(peak: u32, ratio: f64, fps: u32) -> Vote {
         Vote { peak, ratio, fps }
+    }
+
+    #[test]
+    fn fixed_stream_resolution_does_not_follow_quality_tier() {
+        use crate::media::publish::parameters;
+        use crate::media::geometry::Tier;
+        let mut stream = key("screen", 1);
+        assert_eq!(stream.output_tier(), Tier::P720);
+        stream.resolution = Some(Tier::P1440);
+        let size = parameters::bitrate_size(stream.maximum, stream.maximum, stream.resolution);
+        let fast = parameters::fixed(stream.format, stream.target, size, 60);
+        assert_eq!(stream.output_tier(), Tier::P1440);
+        stream.target = target(4);
+        let maximum = parameters::fixed(stream.format, stream.target, size, 60);
+        assert_eq!(stream.output_tier(), Tier::P1440);
+        assert_eq!(size, (2560, 1440));
+        assert!(maximum.maximum > fast.maximum);
     }
 
     const SDR: crate::media::video_color::VideoColorSpace = crate::media::video_color::VideoColorSpace {

@@ -823,6 +823,34 @@ mod stream_tests {
     use farwing_protocol::session;
 
     #[test]
+    fn resolution_and_quality_are_independent_wire_changes() {
+        let starting = session::StreamSettings {
+            fps: 60,
+            resolution_height: Some(1440),
+            ..Default::default()
+        };
+        let lower_quality = session::StreamSettings {
+            quality: session::Quality::Lossless,
+            ..starting
+        };
+        let smaller = session::StreamSettings {
+            resolution_height: Some(720),
+            ..lower_quality
+        };
+        let quality = StreamRequest::between(starting.into(), lower_quality.into());
+        assert!(quality.quality.is_some());
+        assert_eq!(quality.resolution_height, None);
+        assert_eq!(session::StreamSettings::from(quality.apply(starting.into())), lower_quality);
+
+        let resolution = StreamRequest::between(lower_quality.into(), smaller.into());
+        assert_eq!(resolution.resolution_height, Some(720));
+        assert_eq!(resolution.quality, None);
+        let bytes = resolution.encode_to_vec();
+        let decoded = StreamRequest::decode(bytes.as_slice()).unwrap();
+        assert_eq!(session::StreamSettings::from(decoded.apply(lower_quality.into())), smaller);
+    }
+
+    #[test]
     fn a_request_carries_what_changed_and_applies_back() {
         let before = session::StreamSettings {
             quality: session::Quality::Auto,

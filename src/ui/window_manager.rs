@@ -5,7 +5,7 @@ use winit::window::WindowId;
 #[cfg(feature = "desktop")]
 mod dispatch;
 #[cfg(feature = "desktop")]
-pub(crate) use dispatch::{Request, install, send, viewer};
+pub(crate) use dispatch::{MainWindowSource, Request, install, send, viewer};
 
 pub(crate) struct Repaint {
     pub window: WindowId,

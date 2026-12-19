@@ -357,6 +357,12 @@ impl Prepared {
             screen.render_adapter.unwrap_or(screen.adapter),
             crate::media::selection::resolve_gpu,
         )?);
+        if let Some(height) = options.stream.resolution_height {
+            anyhow::ensure!(
+                crate::media::geometry::Tier::from_height(height).is_some(),
+                "unsupported stream resolution height: {height}"
+            );
+        }
         let auto_start = super::bandwidth::remembered_tier(&options.device_id)
             .unwrap_or(crate::media::geometry::Tier::P1080);
         let mut config = publisher::config_of(&options.stream, auto_start, VideoConfig::default());

@@ -186,6 +186,9 @@ pub(super) fn capture_loop(
             was_shared = Some(shared);
             tracing::info!(shared, format = ?wanted.format, "participant stream policy");
         }
+        if source.camera().is_some() {
+            wanted.resolution = None;
+        }
         let requested_hdr = wanted.color.is_hdr();
         if let Some(screen) = source.screen() {
             virtual_hdr.follow(screen, requested_hdr);
@@ -239,9 +242,13 @@ pub(super) fn capture_loop(
         if wanted.receiver_fps > 0 {
             wanted.fps = wanted.fps.min(wanted.receiver_fps);
         }
-        let maximum_tier = negotiated.maximum_tier(source_size, wanted.maximum);
+        let maximum_tier = if wanted.resolution.is_some() {
+            Tier::P2160
+        } else {
+            negotiated.maximum_tier(source_size, wanted.maximum)
+        };
         let budget_size =
-            crate::media::geometry::fit_size(source_size.0, source_size.1, wanted.maximum);
+            crate::features::host::parameters::bitrate_size(source_size, wanted.maximum, wanted.resolution);
         // Automatic quality judges the link only while frames flow.
         let flowing = wanted.sending
             && wanted.capturing
@@ -305,6 +312,7 @@ pub(super) fn capture_loop(
             format: candidate.capability.format,
             hdr: requested_hdr,
             maximum: wanted.maximum,
+            resolution: if low { None } else { wanted.resolution },
             fps: tier_fps,
             cursor: wanted.cursor_capture,
             cinema: wanted.cinema,
@@ -329,7 +337,7 @@ pub(super) fn capture_loop(
         if regroup {
             // Leave first: the old pipeline must not count against the limit.
             drop(membership.take());
-            let size = output_size(budget_size.0, budget_size.1, target.tier());
+            let size = output_size(budget_size.0, budget_size.1, key.output_tier());
             let joining = encode_group::Joining {
                 frames: sender.clone(),
                 clock: started,
