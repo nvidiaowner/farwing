@@ -1,0 +1,404 @@
+//! `farwing-linux-host`: RK3588 Hardware-Accelerated Farwing v3 Linux Host.
+//!
+//! Pipeline: Headless Wayland (`labwc` on Panthor Mali-G610) → `wlr-screencopy` DMA-BUF
+//! → Rockchip RGA3 (BGRA/XRGB → NV12 + scale) → Rockchip MPP (`rkvenc2` H.265/H.264)
+//! → WebRTC (`farwing-rtc-wire` + FCT v1 for Windows / SCTP for Web) + Wayland Virtual Input.
+
+mod direct;
+mod hid_evdev;
+mod identity;
+mod rkmpp;
+mod rtc_session;
+mod server_link;
+mod transport;
+mod wayland;
+mod wire;
+
+use crate::direct::DirectEndpoint;
+use crate::identity::HostIdentity;
+use crate::rkmpp::HwCodec;
+use crate::rtc_session::HostMediaConfig;
+use crate::server_link::{ServerApi, spawn_server_presence};
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+use std::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Parser)]
+#[command(
+    name = "farwing-linux-host",
+    version,
+    about = "Farwing v3 Linux ARM64 RK3588 Hardware-Accelerated Remote Desktop Host"
+)]
+struct Cli {
+    /// Custom path to persistent state JSON (default: ~/.config/farwing-linux-host/state.json)
+    #[arg(long, global = true)]
+    state: Option<PathBuf>,
+
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CodecArg {
+    Auto,
+    Hevc,
+    H264,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Register & log this Linux host into your existing Farwing server
+    Login {
+        /// Farwing server URL, e.g. https://farwing.example.com:8443
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        username: String,
+        /// Account password (or pass FARWING_PASSWORD env var)
+        #[arg(long)]
+        password: Option<String>,
+        /// Optional leaf certificate SHA-256 hex fingerprint for self-signed server
+        #[arg(long)]
+        pin: Option<String>,
+        /// Optional custom device name shown in Farwing
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Start the RK3588 hardware-accelerated Farwing host daemon
+    Run {
+        /// LAN Direct TLS port (default: 28890)
+        #[arg(long, default_value_t = farwing_protocol::direct::DEFAULT_PORT)]
+        port: u16,
+        /// Headless Wayland resolution width
+        #[arg(long, default_value_t = 1920)]
+        width: u32,
+        /// Headless Wayland resolution height
+        #[arg(long, default_value_t = 1080)]
+        height: u32,
+        /// Target frame rate
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
+        /// Default bitrate in kbps (when quality=Auto)
+        #[arg(long, default_value_t = 10000)]
+        bitrate_kbps: u32,
+        /// Preferred hardware codec (auto = HEVC preferred, H.264 fallback)
+        #[arg(long, value_enum, default_value_t = CodecArg::Auto)]
+        codec: CodecArg,
+        /// Optional temporary/fixed LAN direct access code (PAKE)
+        #[arg(long)]
+        code: Option<String>,
+        /// Disable connecting to the configured Farwing server (LAN direct only)
+        #[arg(long)]
+        lan_only: bool,
+        /// Reuse an already-running WAYLAND_DISPLAY instead of spawning a headless compositor
+        #[arg(long)]
+        existing_wayland: bool,
+        /// Headless Wayland compositor binary to spawn (e.g. wayfire or labwc)
+        #[arg(long, default_value = "labwc")]
+        compositor: String,
+        /// Explicit DRM render node (auto-detects Panthor renderD130 by default)
+        #[arg(long)]
+        render_node: Option<String>,
+    },
+    /// Set or clear the LAN direct access code
+    SetCode {
+        /// Access code (empty string to disable)
+        code: String,
+    },
+    /// Trust a controller device key for passwordless LAN direct connections
+    Trust {
+        #[arg(long)]
+        device_id: String,
+        #[arg(long)]
+        public_key: String,
+        #[arg(long, default_value = "Trusted Controller")]
+        name: String,
+    },
+    /// Print device ID, public key, server login status, and trusted devices
+    Status,
+    /// Run hardware pipeline self-test on RK3588 (Wayland headless -> RGA3 -> RKMPP HEVC & H.264)
+    Selftest {
+        #[arg(long, default_value_t = 1920)]
+        width: u32,
+        #[arg(long, default_value_t = 1080)]
+        height: u32,
+        #[arg(long, default_value_t = 30)]
+        frames: u32,
+        #[arg(long, default_value = "labwc")]
+        compositor: String,
+        #[arg(long)]
+        render_node: Option<String>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    transport::init_rustls_provider();
+    let cli = Cli::parse();
+    let host = HostIdentity::load_or_create(cli.state)?;
+
+    match cli.cmd {
+        Command::Login {
+            server,
+            username,
+            password,
+            pin,
+            name,
+        } => {
+            if let Some(n) = name {
+                host.update(|s| s.device_name = n)?;
+            }
+            let pwd = match password.or_else(|| std::env::var("FARWING_PASSWORD").ok()) {
+                Some(p) if !p.is_empty() => p,
+                _ => bail!("pass --password <PASS> or set FARWING_PASSWORD"),
+            };
+            let api = ServerApi::new(&server, pin, host.clone())?;
+            let acc = api.login(&username, &pwd).await?;
+            println!("Login OK!");
+            println!("  Server:    {}", acc.url);
+            println!("  Account:   {} ({})", acc.username, acc.user_id);
+            println!("  Device ID: {}", host.device_id);
+            println!("  Name:      {}", host.device_name());
+        }
+        Command::SetCode { code } => {
+            host.update(|s| {
+                s.assist_code = if code.trim().is_empty() {
+                    None
+                } else {
+                    Some(code.trim().to_owned())
+                };
+            })?;
+            println!("Updated assist code.");
+        }
+        Command::Trust {
+            device_id,
+            public_key,
+            name,
+        } => {
+            host.add_trusted(device_id.clone(), public_key, name)?;
+            println!("Trusted controller device {device_id}");
+        }
+        Command::Status => {
+            let st = host.snapshot();
+            println!("Device Name: {}", st.device_name);
+            println!("Device ID:   {}", host.device_id);
+            println!("Public Key:  {}", host.public_key);
+            println!(
+                "Assist Code: {}",
+                st.assist_code.as_deref().unwrap_or("<disabled>")
+            );
+            match st.server {
+                Some(s) => println!("Server:      {} (user: {})", s.url, s.username),
+                None => println!("Server:      <not logged in>"),
+            }
+            println!(
+                "Caches:      own={} friend={} trusted={}",
+                st.own_devices.len(),
+                st.friend_devices.len(),
+                st.trusted_devices.len()
+            );
+        }
+        Command::Selftest {
+            width,
+            height,
+            frames,
+            compositor,
+            render_node,
+        } => {
+            run_selftest(&compositor, width, height, frames, render_node)?;
+        }
+        Command::Run {
+            port,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            codec,
+            code,
+            lan_only,
+            existing_wayland,
+            compositor,
+            render_node,
+        } => {
+            if let Some(c) = code {
+                host.update(|s| s.assist_code = Some(c))?;
+            }
+            let render_node =
+                render_node.unwrap_or_else(wayland::detect_panthor_render_node);
+
+            // Spawn headless Wayland compositor on Panthor GPU unless user provides WAYLAND_DISPLAY.
+            let _compositor = if existing_wayland {
+                None
+            } else {
+                let comp = wayland::HeadlessCompositor::spawn(
+                    &compositor,
+                    width,
+                    height,
+                    fps,
+                    &render_node,
+                )?;
+                unsafe {
+                    std::env::set_var("XDG_RUNTIME_DIR", &comp.runtime_dir);
+                    std::env::set_var("WAYLAND_DISPLAY", &comp.wayland_display);
+                }
+                Some(comp)
+            };
+
+            let preferred_codec = match codec {
+                CodecArg::Auto | CodecArg::Hevc => Some(HwCodec::Hevc),
+                CodecArg::H264 => Some(HwCodec::H264),
+            };
+            let media_cfg = HostMediaConfig {
+                headless: !existing_wayland,
+                render_node: render_node.clone(),
+                preferred_codec,
+                default_fps: fps,
+                default_bitrate_kbps: bitrate_kbps,
+            };
+
+            let cancel = CancellationToken::new();
+
+            // 1. Always start LAN Direct TLS 1.3 + LAN Multicast Discovery.
+            let direct = DirectEndpoint::start(host.clone(), media_cfg.clone(), port).await?;
+
+            // 2. If logged into user's Farwing server (and not --lan-only), maintain WSS presence.
+            if !lan_only {
+                if let Some(account) = host.server_account() {
+                    spawn_server_presence(
+                        host.clone(),
+                        account,
+                        media_cfg.clone(),
+                        cancel.child_token(),
+                    );
+                } else {
+                    tracing::info!(
+                        "no Farwing server login configured (run `farwing-linux-host login ...` to connect to your server); LAN direct is active on TCP {}",
+                        direct.port
+                    );
+                }
+            }
+
+            tracing::info!(
+                device_id = %host.device_id,
+                direct_port = direct.port,
+                %render_node,
+                "farwing-linux-host running; press Ctrl-C to stop"
+            );
+
+            tokio::signal::ctrl_c().await?;
+            tracing::info!("shutting down farwing-linux-host...");
+            cancel.cancel();
+            drop(direct);
+        }
+    }
+
+    Ok(())
+}
+
+fn run_selftest(
+    compositor: &str,
+    width: u32,
+    height: u32,
+    frames: u32,
+    render_node: Option<String>,
+) -> Result<()> {
+    let render_node = render_node.unwrap_or_else(wayland::detect_panthor_render_node);
+    println!("=== RK3588 Farwing Hardware Pipeline Selftest ===");
+    println!("Render node: {render_node} (compositor: {compositor})");
+    let comp = wayland::HeadlessCompositor::spawn(compositor, width, height, 60, &render_node)?;
+    unsafe {
+        std::env::set_var("XDG_RUNTIME_DIR", &comp.runtime_dir);
+        std::env::set_var("WAYLAND_DISPLAY", &comp.wayland_display);
+    }
+
+    let mut wl = wayland::WaylandBackend::connect(&render_node)?;
+    let (ow, oh, ohz) = wl.output_size();
+    println!(
+        "Wayland headless output: {ow}x{oh}@{ohz}Hz (dmabuf={})",
+        wl.using_dmabuf()
+    );
+
+    for codec in [HwCodec::Hevc, HwCodec::H264] {
+        let mut enc = rkmpp::RkmppEncoder::new(ow, oh, 60, 10_000_000, codec)
+            .with_context(|| format!("create {:?}", codec))?;
+        let t0 = Instant::now();
+        let mut total_bytes = 0usize;
+        let mut idr_count = 0u32;
+        let mut dmabuf_frames = 0u32;
+        let mut shm_frames = 0u32;
+        let mut rtp_pkts_total = 0usize;
+        let mut h264_payloader = webrtc::rtp::codecs::h264::H264Payloader::default();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+
+        for i in 0..frames {
+            let force_idr = i == 0;
+            let frame = wl.capture_frame(true, &cancel)?;
+            let encoded = match frame {
+                wayland::CapturedFrame::DmaBuf {
+                    fd,
+                    width,
+                    height,
+                    stride,
+                    format,
+                    y_invert,
+                } => {
+                    dmabuf_frames += 1;
+                    enc.encode_dmabuf(fd, width, height, stride, format, y_invert, force_idr)?
+                }
+                wayland::CapturedFrame::Shm {
+                    data,
+                    width,
+                    height,
+                    stride,
+                    format,
+                    y_invert,
+                } => {
+                    shm_frames += 1;
+                    enc.encode_shm(data, width, height, stride, format, y_invert, force_idr)?
+                }
+            };
+            total_bytes += encoded.data.len();
+            if encoded.is_idr {
+                idr_count += 1;
+            }
+            let pkts = match codec {
+                HwCodec::Hevc => wire::hevc_rtp_payloads(1160, &encoded.data)?,
+                HwCodec::H264 => {
+                    use webrtc::rtp::packetizer::Payloader;
+                    h264_payloader.payload(1160, &bytes::Bytes::from(encoded.data))?
+                }
+            };
+            rtp_pkts_total += pkts.len();
+        }
+        let elapsed = t0.elapsed().as_secs_f64();
+        let fps = f64::from(frames) / elapsed.max(0.001);
+        println!(
+            "  [{:<10}] {frames} frames in {:.2}s ({:.1} fps) | total={} KiB | idr={} | rtp_pkts={} | dmabuf_frames={} | shm_frames={}",
+            codec.name(),
+            elapsed,
+            fps,
+            total_bytes / 1024,
+            idr_count,
+            rtp_pkts_total,
+            dmabuf_frames,
+            shm_frames
+        );
+    }
+
+    // Verify virtual input injection flushes cleanly.
+    wl.apply_input(wayland::InputCommand::MouseAbsolute { x: 0.5, y: 0.5 });
+    wl.apply_input(wayland::InputCommand::ReleaseAll);
+    wl.flush()?;
+    println!("Wayland virtual pointer/keyboard smoke check: OK");
+    println!("=== SELFTEST PASSED ===");
+    Ok(())
+}

@@ -395,19 +395,26 @@ impl RemoteInput {
         Arc::ptr_eq(&self.state, &other.state)
     }
 
-    pub fn keyboard_supported(&self) -> bool {
-        self.lock().keyboard_platform == farwing_protocol::Platform::Windows
+    fn supports_keyboard_platform(platform: farwing_protocol::Platform) -> bool {
+        matches!(
+            platform,
+            farwing_protocol::Platform::Windows | farwing_protocol::Platform::Linux
+        )
     }
 
-    /// System commands (Ctrl+Alt+Del, lock, ...) target Windows hosts.
+    pub fn keyboard_supported(&self) -> bool {
+        Self::supports_keyboard_platform(self.lock().keyboard_platform)
+    }
+
+    /// System commands (Ctrl+Alt+Del, lock, ...) target desktop hosts that handle them.
     pub fn supports_system_commands(&self) -> bool {
-        self.lock().keyboard_platform == farwing_protocol::Platform::Windows
+        Self::supports_keyboard_platform(self.lock().keyboard_platform)
     }
 
     /// Explicit viewer command, never injected into the local Windows desktop.
     pub fn system_command(&self, owner: u64, command: SystemCommand) -> Result<()> {
         let mut s = self.lock();
-        if s.keyboard_platform != farwing_protocol::Platform::Windows {
+        if !Self::supports_keyboard_platform(s.keyboard_platform) {
             bail!("{}", t().features.remote_input_system_command_windows_only);
         }
         if !s.ready || s.stopping || s.mode == MouseMode::View {
@@ -431,14 +438,13 @@ impl RemoteInput {
         Ok(())
     }
 
-    /// Native adapters supply the HID usage of the physical key, and only for
-    /// a verified Windows peer.
+    /// Native adapters supply the HID usage of the physical key for supported desktop peers.
     pub fn key(&self, owner: u64, usage: u32, down: bool) -> bool {
         if keyboard::scan(usage).is_none() {
             return false;
         }
         let mut s = self.lock();
-        if s.keyboard_platform != farwing_protocol::Platform::Windows {
+        if !Self::supports_keyboard_platform(s.keyboard_platform) {
             return false;
         }
         if down {
@@ -475,7 +481,7 @@ impl RemoteInput {
     /// state changed other than through a forwarded lock key.
     pub fn sync_locks(&self, owner: u64, local: [bool; 3]) {
         let mut s = self.lock();
-        if s.keyboard_platform != farwing_protocol::Platform::Windows
+        if !Self::supports_keyboard_platform(s.keyboard_platform)
             || s.lock_model == Some(local)
             || !Self::claim(&mut s, owner)
         {
@@ -1717,6 +1723,21 @@ mod tests {
         };
         input.complete(&event, Ok(()));
         event.event
+    }
+
+    #[test]
+    fn linux_host_accepts_keyboard_locks_and_system_commands() {
+        let input = RemoteInput::default();
+        input.set_keyboard_platform(farwing_protocol::Platform::Linux);
+        input.set_ready(true);
+        input.enable(MouseMode::Remote, false).unwrap();
+        assert!(input.keyboard_supported());
+        assert!(input.supports_system_commands());
+        assert!(input.key(OWNER, A, true));
+        assert!(input.key(OWNER, A, false));
+        input.sync_locks(OWNER, [true, false, false]);
+        assert_eq!(lock_states(&input), [[true, false, false]]);
+        assert!(input.system_command(OWNER, SystemCommand::ShowDesktop).is_ok());
     }
 
     #[test]

@@ -1,0 +1,14 @@
+[Unit]
+Description=Farwing Linux Host (RK3588 Hardware-Accelerated)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/farwing-linux-host run --compositor wayfire --width 2560 --height 1440 --fps 60 --bitrate-kbps 16000
+Restart=on-failure
+RestartSec=3
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target
