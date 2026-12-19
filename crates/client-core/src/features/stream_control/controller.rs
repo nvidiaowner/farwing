@@ -161,6 +161,7 @@ impl Wanted {
                 StreamQuality::Custom => session::Quality::Custom,
                 StreamQuality::Lossless => session::Quality::Lossless,
             },
+            resolution_height: None,
             bitrate_kbps: if settings.quality == StreamQuality::Custom {
                 settings.custom_bitrate_mbps * 1_000
             } else {

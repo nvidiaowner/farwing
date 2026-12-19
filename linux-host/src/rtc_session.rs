@@ -1,0 +1,2220 @@
+//! Farwing v3 WebRTC Host Session:
+//! - Strict admission (`Purpose::Desktop` + `caps::VIEW`), live `VIEW` revocation handling
+//! - Non-empty `HELLO.features` (`stream.resolution=1`) so Windows `PeerFeatures::known()` passes
+//! - Supports BOTH Windows FCT v1 (`a=x-farwing-fct:1`, FIFO-ordered ingress) and Browser plain SCTP
+//! - Negotiates HEVC (PT 96, preferred) with H.264 (PT 98) fallback strictly within decoder∩SDP intersection
+//! - Shared MediaTimeline across RTP & RTCP SR, negotiated MID + BT.709 color extension (`range << 4`)
+//! - Global exclusive control token across LAN + Server sessions + full key/button watchdog release
+
+mod clipboard;
+
+use crate::identity::{DtlsBinding, HostIdentity};
+use crate::rkmpp::{HwCodec, RkmppEncoder};
+use crate::transport::fct::{ControlReceiver, FctControl};
+use crate::transport::{
+    MAX_DATA_CHANNEL_MESSAGE_SIZE, apply_application_attributes, insert_session_attributes,
+    negotiated_mixed_kcp_version,
+};
+use crate::wayland::{CapturedFrame, InputCommand, WaylandBackend, spawn_input_worker};
+use crate::wire::{
+    self, CaptureControl, Codec as WireCodec, Display, DisplayKind, Displays, InputKind,
+    InputMessage, Participant, Participants, Permissions, Quality, SessionBody, SessionMessage,
+    Size, StreamLimits, StreamSettings, StreamState, TrackState, WeakNetwork,
+};
+use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
+use farwing_protocol::api::{Purpose, Relation};
+use farwing_protocol::caps;
+use farwing_protocol::peer::{self, FrameType, Hello, error_code};
+use farwing_protocol::realtime::{Candidate, IceServer, SessionIncoming};
+use farwing_protocol::session::{Codec as SessionCodec, Quality as SessionQuality};
+use farwing_rtc_wire::{
+    CAPTURE_INDEX_URI, COLOR_SPACE_URI, DEPENDENCY_DESCRIPTOR_URI, MID_URI, NEW_FRAME_URI,
+};
+use prost::Message as _;
+use std::any::Any;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc as std_mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use webrtc::api::APIBuilder;
+use webrtc::api::interceptor_registry::{
+    configure_nack, configure_twcc_receiver_only, configure_twcc_sender_only,
+};
+use webrtc::api::media_engine::{MIME_TYPE_H264, MIME_TYPE_HEVC, MIME_TYPE_OPUS, MediaEngine};
+use webrtc::api::setting_engine::{SctpMaxMessageSize, SettingEngine};
+use webrtc::data_channel::RTCDataChannel;
+use webrtc::data_channel::data_channel_message::DataChannelMessage;
+use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+use webrtc::ice::network_type::NetworkType;
+use webrtc::ice::udp_network::{EphemeralUDP, UDPNetwork};
+use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::interceptor::registry::Registry;
+use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
+use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
+use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use webrtc::rtcp::sender_report::SenderReport;
+use webrtc::rtcp::source_description::{
+    SdesType, SourceDescription, SourceDescriptionChunk, SourceDescriptionItem,
+};
+use webrtc::rtp::codecs::h264::H264Payloader;
+use webrtc::rtp::header::Header as RtpHeader;
+use webrtc::rtp::packet::Packet as RtpPacket;
+use webrtc::rtp::packetizer::Payloader;
+use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecParameters, RTPCodecType};
+use webrtc::rtp_transceiver::rtp_sender::RTCRtpSender;
+use webrtc::track::track_local::{TrackLocal, TrackLocalContext, TrackLocalWriter};
+
+const MAX_INPUT_FRAME: usize = 4096;
+const VIDEO_TRACK_SLOTS: usize = 5;
+const HOST_MSID_STREAMS: &str = "audio_0 video_0 video_1 video_2 video_3 video_4";
+
+/// Global exclusive control token across ALL sessions (LAN Direct + Server WSS).
+/// 0 = nobody currently controls the Wayland desktop.
+static ACTIVE_CONTROLLER_ID: AtomicU64 = AtomicU64::new(0);
+static NEXT_PARTICIPANT_NUM: AtomicU64 = AtomicU64::new(1);
+
+/// Real features supported by `farwing-linux-host`. Must be non-empty so Windows
+/// `PeerFeatures::known()` (`!self.0.is_empty()`) transitions to business-ready.
+fn host_features(headless: bool) -> BTreeMap<String, u32> {
+    [peer::feature::STREAM_RESOLUTION, peer::feature::DISPLAY_CONFIG, peer::feature::CLIPBOARD]
+        .into_iter()
+        .filter(|name| headless || *name != peer::feature::DISPLAY_CONFIG)
+        .map(|name| (name.to_owned(), 1))
+        .collect()
+}
+
+/// Outbound signaling messages emitted by a host RTC session back to direct TLS or WSS.
+#[derive(Debug, Clone)]
+pub enum SignalOut {
+    Answer {
+        session_id: String,
+        attempt_id: String,
+        generation: u64,
+        restart: bool,
+        sdp: String,
+    },
+    Candidate {
+        session_id: String,
+        attempt_id: String,
+        candidate: Candidate,
+    },
+    Ended {
+        session_id: String,
+        reason: String,
+    },
+}
+
+/// Runtime options passed from CLI into each session.
+#[derive(Clone, Debug)]
+pub struct HostMediaConfig {
+    pub headless: bool,
+    pub render_node: String,
+    pub preferred_codec: Option<HwCodec>,
+    pub default_fps: u32,
+    pub default_bitrate_kbps: u32,
+}
+
+/// Shared timeline between RTP video sender and RTCP Sender Report task.
+struct MediaTimeline {
+    started: Instant,
+    anchor: SystemTime,
+    rtp_origin: u32,
+    packets: AtomicU64,
+    octets: AtomicU64,
+}
+
+impl MediaTimeline {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            started: Instant::now(),
+            anchor: SystemTime::now(),
+            rtp_origin: rand::random(),
+            packets: AtomicU64::new(0),
+            octets: AtomicU64::new(0),
+        })
+    }
+
+    fn rtp_timestamp(&self) -> u32 {
+        let elapsed_90k = ((self.started.elapsed().as_nanos() * 90_000) / 1_000_000_000) as u32;
+        self.rtp_origin.wrapping_add(elapsed_90k)
+    }
+}
+
+// ====================================================== DYNAMIC VIDEO TRACK
+
+struct BoundVideoTrack {
+    ssrc: u32,
+    mid: String,
+    codecs: Vec<RTCRtpCodecParameters>,
+    writer: Arc<dyn TrackLocalWriter + Send + Sync>,
+}
+
+/// `TrackLocal` that dynamically chooses the negotiated RTP payload type & MID
+/// for HEVC or H.264 from the bound peer codec parameters.
+struct DynamicVideoTrack {
+    id: String,
+    stream_id: String,
+    bound: RwLock<Option<BoundVideoTrack>>,
+}
+
+impl DynamicVideoTrack {
+    fn new(index: usize) -> Arc<Self> {
+        let name = format!("video_{index}");
+        Arc::new(Self {
+            id: name.clone(),
+            stream_id: name,
+            bound: RwLock::new(None),
+        })
+    }
+
+    fn bound_mid(&self) -> Option<String> {
+        self.bound
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|b| b.mid.clone())
+            .filter(|m| !m.is_empty())
+    }
+
+    fn supports(&self, codec: HwCodec) -> bool {
+        let want = match codec {
+            HwCodec::Hevc => MIME_TYPE_HEVC,
+            HwCodec::H264 => MIME_TYPE_H264,
+        };
+        self.bound.read().unwrap().as_ref().is_some_and(|bound| {
+            bound.codecs.iter().any(|c| c.capability.mime_type.eq_ignore_ascii_case(want))
+        })
+    }
+
+    /// Write one RTP packet using the bound codec's negotiated PT & SSRC.
+    /// Returns `Ok(bytes_written)` (0 if track is unbound or codec not negotiated).
+    async fn write_rtp_for(&self, codec: HwCodec, mut packet: RtpPacket) -> Result<usize> {
+        let (writer, pt, ssrc) = {
+            let guard = self.bound.read().unwrap();
+            let Some(b) = guard.as_ref() else {
+                return Ok(0);
+            };
+            let want = match codec {
+                HwCodec::Hevc => MIME_TYPE_HEVC,
+                HwCodec::H264 => MIME_TYPE_H264,
+            };
+            let Some(pt) = b
+                .codecs
+                .iter()
+                .find(|c| c.capability.mime_type.eq_ignore_ascii_case(want))
+                .map(|c| c.payload_type)
+            else {
+                return Ok(0);
+            };
+            (Arc::clone(&b.writer), pt, b.ssrc)
+        };
+        packet.header.payload_type = pt;
+        packet.header.ssrc = ssrc;
+        let written = writer.write_rtp(&packet).await?;
+        Ok(written)
+    }
+}
+
+#[async_trait::async_trait]
+impl TrackLocal for DynamicVideoTrack {
+    async fn bind(&self, t: &TrackLocalContext) -> webrtc::error::Result<RTCRtpCodecParameters> {
+        let codecs = t.codec_parameters().to_vec();
+        let chosen = codecs
+            .iter()
+            .find(|c| c.capability.mime_type.eq_ignore_ascii_case(MIME_TYPE_HEVC))
+            .or_else(|| {
+                codecs
+                    .iter()
+                    .find(|c| c.capability.mime_type.eq_ignore_ascii_case(MIME_TYPE_H264))
+            })
+            .or_else(|| codecs.first())
+            .cloned()
+            .ok_or(webrtc::Error::ErrUnsupportedCodec)?;
+
+        *self.bound.write().unwrap() = Some(BoundVideoTrack {
+            ssrc: t.ssrc(),
+            mid: t.mid().map(|m| m.to_string()).unwrap_or_default(),
+            codecs,
+            writer: t.write_stream(),
+        });
+        Ok(chosen)
+    }
+
+    async fn unbind(&self, _t: &TrackLocalContext) -> webrtc::error::Result<()> {
+        *self.bound.write().unwrap() = None;
+        Ok(())
+    }
+
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn rid(&self) -> Option<&str> {
+        None
+    }
+    fn stream_id(&self) -> &str {
+        &self.stream_id
+    }
+    fn kind(&self) -> RTPCodecType {
+        RTPCodecType::Video
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Minimal silent Opus track so `audio_0` negotiates cleanly.
+struct SilentAudioTrack {
+    id: String,
+    stream_id: String,
+}
+
+impl SilentAudioTrack {
+    fn new(name: &str) -> Arc<Self> {
+        Arc::new(Self {
+            id: name.to_owned(),
+            stream_id: name.to_owned(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl TrackLocal for SilentAudioTrack {
+    async fn bind(&self, t: &TrackLocalContext) -> webrtc::error::Result<RTCRtpCodecParameters> {
+        t.codec_parameters()
+            .iter()
+            .find(|c| c.capability.mime_type.eq_ignore_ascii_case(MIME_TYPE_OPUS))
+            .or_else(|| t.codec_parameters().first())
+            .cloned()
+            .ok_or(webrtc::Error::ErrUnsupportedCodec)
+    }
+
+    async fn unbind(&self, _t: &TrackLocalContext) -> webrtc::error::Result<()> {
+        Ok(())
+    }
+
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn rid(&self) -> Option<&str> {
+        None
+    }
+    fn stream_id(&self) -> &str {
+        &self.stream_id
+    }
+    fn kind(&self) -> RTPCodecType {
+        RTPCodecType::Audio
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+// =========================================================== CODEC SELECTION
+
+#[derive(Clone, Copy, Debug)]
+struct CodecChoice {
+    codec: HwCodec,
+    max_size: (u32, u32),
+}
+
+fn find_decoder_choice(
+    controller_decoders: &[farwing_protocol::session::Decoder],
+    codec: HwCodec,
+    sdp_ok: bool,
+) -> Option<CodecChoice> {
+    if !sdp_ok {
+        return None;
+    }
+    let host_max = (3840u32, 2160u32);
+    if controller_decoders.is_empty() {
+        // Browsers may omit explicit decoder table; rely on SDP negotiation.
+        return Some(CodecChoice {
+            codec,
+            max_size: host_max,
+        });
+    }
+    let target = match codec {
+        HwCodec::Hevc => SessionCodec::Hevc,
+        HwCodec::H264 => SessionCodec::H264,
+    };
+    controller_decoders
+        .iter()
+        .filter(|d| {
+            d.codec == target && !d.chroma444 && !d.bit10 && d.width >= 64 && d.height >= 64
+        })
+        .max_by_key(|d| (d.hardware, u64::from(d.width) * u64::from(d.height)))
+        .map(|d| CodecChoice {
+            codec,
+            max_size: (d.width.min(host_max.0), d.height.min(host_max.1)),
+        })
+}
+
+fn requested_codec(codec: WireCodec) -> Option<SessionCodec> {
+    match codec {
+        WireCodec::H264 => Some(SessionCodec::H264),
+        WireCodec::Hevc => Some(SessionCodec::Hevc),
+        WireCodec::Av1 => Some(SessionCodec::Av1),
+        WireCodec::Unspecified => None,
+    }
+}
+
+fn pick_codec(
+    controller_decoders: &[farwing_protocol::session::Decoder],
+    requested: Option<SessionCodec>,
+    host_preferred: Option<HwCodec>,
+    negotiated_hevc: bool,
+    negotiated_h264: bool,
+) -> Option<CodecChoice> {
+    let first = match requested {
+        Some(SessionCodec::H264) => HwCodec::H264,
+        Some(SessionCodec::Hevc) => HwCodec::Hevc,
+        Some(SessionCodec::Av1) | None => host_preferred.unwrap_or(HwCodec::Hevc),
+    };
+    let hevc = || find_decoder_choice(controller_decoders, HwCodec::Hevc, negotiated_hevc);
+    let h264 = || find_decoder_choice(controller_decoders, HwCodec::H264, negotiated_h264);
+    match first {
+        HwCodec::Hevc => hevc().or_else(h264),
+        HwCodec::H264 => h264().or_else(hevc),
+    }
+}
+
+fn bitrate_for_quality(quality: Quality, custom_kbps: u32, default_kbps: u32) -> u32 {
+    match quality {
+        Quality::Low => 2_500,
+        Quality::Standard => 6_000,
+        Quality::High => 12_000,
+        Quality::Ultra | Quality::Lossless => 20_000,
+        Quality::Custom => custom_kbps.clamp(1_000, 100_000),
+        Quality::Auto => default_kbps.clamp(2_000, 30_000),
+    }
+}
+
+fn target_size_for_settings(
+    src: (u32, u32),
+    max_dec: (u32, u32),
+    settings: &StreamSettings,
+) -> (u32, u32) {
+    let desired_h = settings.resolution_height.or(match settings.quality() {
+        Quality::Low => Some(720),
+        Quality::Standard => Some(1080),
+        Quality::High => Some(1440),
+        Quality::Ultra | Quality::Lossless => Some(2160),
+        Quality::Auto | Quality::Custom => None,
+    });
+    let mut w = src.0;
+    let mut h = src.1;
+    if let Some(max_h) = desired_h && h > max_h {
+        w = (((w as u64) * (max_h as u64)) / (h as u64)) as u32;
+        h = max_h;
+    }
+    // Constrain to controller's declared decoder maximum dimensions.
+    if w > max_dec.0 {
+        h = (((h as u64) * (max_dec.0 as u64)) / (w as u64)) as u32;
+        w = max_dec.0;
+    }
+    if h > max_dec.1 {
+        w = (((w as u64) * (max_dec.1 as u64)) / (h as u64)) as u32;
+        h = max_dec.1;
+    }
+    ((w & !1).max(64), (h & !1).max(64))
+}
+
+const HEIGHTS: [u32; 4] = [720, 1080, 1440, 2160];
+
+fn widescreen(height: u32) -> Size {
+    Size { width: height * 16 / 9, height }
+}
+
+type Refusal = (&'static str, &'static str);
+
+// =========================================================== HOST SESSION
+
+struct StreamRuntimeState {
+    settings: StreamSettings,
+    active_codec: HwCodec,
+    max_decoder_size: (u32, u32),
+    active_bitrate_kbps: u32,
+    active_fps: u32,
+    capture_label: String,
+    screen_width: u32,
+    screen_height: u32,
+    screen_refresh: u32,
+    resize: Option<(Size, tokio::sync::oneshot::Sender<Result<()>>)>,
+    capturing: bool,
+    displays_rev: u64,
+    stream_rev: u64,
+    controlling: bool,
+    grants: Vec<String>,
+    lock_presses: u32,
+    peer_clipboard: bool,
+    host_hello_req_id: Option<u32>,
+    controller_hello_answered: bool,
+    host_hello_acked: bool,
+    initial_published: bool,
+    last_input_at: Option<Instant>,
+    held_keys: HashSet<u32>,
+    held_buttons: HashSet<u32>,
+}
+
+impl StreamRuntimeState {
+    fn set_output(&mut self, (width, height, refresh): (u32, u32, u32)) {
+        self.screen_width = width;
+        self.screen_height = height;
+        self.screen_refresh = refresh;
+    }
+
+    fn can_resize(&self) -> bool {
+        self.host_hello_acked && self.controller_hello_answered
+            && self.grants.iter().any(|g| g == caps::DISPLAY)
+            && self.grants.iter().any(|g| g == caps::CONTROL)
+    }
+}
+
+pub struct HostSession {
+    pub session_id: String,
+    pub attempt_id: String,
+    pc: Arc<RTCPeerConnection>,
+    fct: FctControl,
+    binding: DtlsBinding,
+    host: Arc<HostIdentity>,
+    incoming: SessionIncoming,
+    media_cfg: HostMediaConfig,
+    signal_tx: mpsc::UnboundedSender<SignalOut>,
+    cancel: CancellationToken,
+    capture_cancel: Arc<AtomicBool>,
+    media_started: AtomicBool,
+    last_offer_gen: AtomicU64,
+    pending_candidates: Mutex<Vec<RTCIceCandidateInit>>,
+    remote_set: AtomicBool,
+    video_track0: Arc<DynamicVideoTrack>,
+    video_sender0: Arc<RTCRtpSender>,
+    timeline: Arc<MediaTimeline>,
+    control_dc: RwLock<Option<Arc<RTCDataChannel>>>,
+    clipboard_tx: mpsc::Sender<Bytes>,
+    bulk_dc: RwLock<Option<Arc<RTCDataChannel>>>,
+    session_dc: RwLock<Option<Arc<RTCDataChannel>>>,
+    state: Mutex<StreamRuntimeState>,
+    publish_initial: tokio::sync::Mutex<()>,
+    force_idr: Arc<AtomicBool>,
+    streaming_enabled: Arc<AtomicBool>,
+    input_ready: Arc<AtomicBool>,
+    input_tx: std_mpsc::Sender<InputCommand>,
+    next_req_id: AtomicU32,
+    participant_num_id: u64,
+    joined_ms: i64,
+    color: AtomicU32,
+}
+
+/// Filter incoming grants to real capabilities supported by `farwing-linux-host`.
+fn compute_effective_grants(incoming: &SessionIncoming, grants: &[String]) -> Vec<String> {
+    crate::identity::default_full_grants()
+        .into_iter()
+        .filter(|g| grants.contains(g))
+        .filter(|g| incoming.controller.caps_limit.as_ref().is_none_or(|limit| limit.contains(g)))
+        .collect()
+}
+
+/// Strict admission check shared by Direct LAN and Farwing Server entries.
+pub fn check_session_admission(incoming: &SessionIncoming) -> Result<()> {
+    ensure!(
+        incoming.purpose == Purpose::Desktop,
+        "only desktop sessions are supported by farwing-linux-host (got {:?})",
+        incoming.purpose
+    );
+    let grants = compute_effective_grants(incoming, &incoming.grants);
+    ensure!(
+        grants.iter().any(|g| g == caps::VIEW),
+        "session lacks effective VIEW grant"
+    );
+    Ok(())
+}
+
+impl HostSession {
+    pub async fn create(
+        host: Arc<HostIdentity>,
+        session_id: String,
+        incoming: SessionIncoming,
+        pake_key: Option<[u8; 32]>,
+        media_cfg: HostMediaConfig,
+        signal_tx: mpsc::UnboundedSender<SignalOut>,
+        direct_udp_port: Option<u16>,
+    ) -> Result<Arc<Self>> {
+        check_session_admission(&incoming)?;
+
+        let binding = DtlsBinding {
+            host: Arc::clone(&host),
+            peer_device_id: incoming.controller.device_id.clone(),
+            peer_public_key: incoming.controller.public_key.clone(),
+            session_id: session_id.clone(),
+            attempt_id: incoming.attempt_id.clone(),
+            pake_key,
+        };
+        binding.check_peer()?;
+
+        let mut media_engine = MediaEngine::default();
+        farwing_rtc_wire::register_codecs_where(&mut media_engine, |codec| {
+            codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_HEVC)
+                || codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_H264)
+        })
+        .context("register farwing-rtc-wire codecs")?;
+        farwing_rtc_wire::register_header_extensions(
+            &mut media_engine,
+            &[DEPENDENCY_DESCRIPTOR_URI],
+        )
+        .context("register farwing-rtc-wire header extensions")?;
+
+        let mut registry = Registry::new();
+        registry = configure_nack(registry, &mut media_engine);
+        registry = configure_twcc_receiver_only(registry, &mut media_engine)?;
+        registry = configure_twcc_sender_only(registry, &mut media_engine)?;
+
+        let mut settings = SettingEngine::default();
+        settings.set_sctp_max_message_size_can_send(SctpMaxMessageSize::Bounded(
+            MAX_DATA_CHANNEL_MESSAGE_SIZE,
+        ));
+        settings.set_data_channel_receive_limit(MAX_DATA_CHANNEL_MESSAGE_SIZE as usize);
+        settings.set_receive_mtu(2048);
+        settings.set_srtp_replay_protection_window(1024);
+        settings.set_srtcp_replay_protection_window(128);
+        settings.set_continual_gathering(true);
+
+        if let Some(port) = direct_udp_port {
+            match EphemeralUDP::shared(port) {
+                Ok(range) => {
+                    settings.set_udp_network(UDPNetwork::Ephemeral(range));
+                    settings.set_network_types(vec![NetworkType::Udp4, NetworkType::Udp6]);
+                    tracing::debug!(port, "direct session bound to shared ICE UDP port");
+                }
+                Err(e) => {
+                    tracing::warn!(port, error = %e, "failed to configure shared direct ICE UDP port");
+                }
+            }
+        }
+
+        let api = APIBuilder::new()
+            .with_media_engine(media_engine)
+            .with_interceptor_registry(registry)
+            .with_setting_engine(settings)
+            .build();
+
+        let ice_servers: Vec<RTCIceServer> = incoming
+            .ice_servers
+            .iter()
+            .map(convert_ice_server)
+            .collect();
+        let policy = if incoming.force_relay {
+            RTCIceTransportPolicy::Relay
+        } else {
+            RTCIceTransportPolicy::All
+        };
+
+        let pc = Arc::new(
+            api.new_peer_connection(RTCConfiguration {
+                ice_servers,
+                ice_transport_policy: policy,
+                ..Default::default()
+            })
+            .await
+            .context("create RTCPeerConnection")?,
+        );
+
+        let audio0 = SilentAudioTrack::new("audio_0");
+        pc.add_track(audio0 as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+            .context("add audio_0 track")?;
+
+        let mut video_tracks = Vec::with_capacity(VIDEO_TRACK_SLOTS);
+        let mut video_senders = Vec::with_capacity(VIDEO_TRACK_SLOTS);
+        for i in 0..VIDEO_TRACK_SLOTS {
+            let track = DynamicVideoTrack::new(i);
+            let sender = pc
+                .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
+                .await
+                .with_context(|| format!("add video_{i} track"))?;
+            video_tracks.push(track);
+            video_senders.push(sender);
+        }
+
+        let input_ready = Arc::new(AtomicBool::new(false));
+        let (input_tx, input_rx) = std_mpsc::channel();
+        let _input_thread =
+            spawn_input_worker(media_cfg.render_node.clone(), input_rx, Arc::clone(&input_ready));
+
+        let effective_grants = compute_effective_grants(&incoming, &incoming.grants);
+
+        let initial_stream = incoming
+            .options
+            .stream
+            .clone()
+            .unwrap_or(farwing_protocol::session::StreamSettings {
+                fps: media_cfg.default_fps,
+                cursor: true,
+                ..Default::default()
+            });
+        let wire_settings = StreamSettings {
+            quality: match initial_stream.quality {
+                SessionQuality::Auto => Quality::Auto,
+                SessionQuality::Low => Quality::Low,
+                SessionQuality::Standard => Quality::Standard,
+                SessionQuality::High => Quality::High,
+                // RKMPP encodes NV12, so report the lossy tier actually sent.
+                SessionQuality::Ultra | SessionQuality::Lossless => Quality::Ultra,
+                SessionQuality::Custom => Quality::Custom,
+            } as i32,
+            bitrate_kbps: initial_stream.bitrate_kbps,
+            fps: (if initial_stream.fps == 0 {
+                media_cfg.default_fps
+            } else {
+                initial_stream.fps
+            }).clamp(15, 60),
+            chroma444: false,
+            hdr: false,
+            codec: match initial_stream.codec {
+                None => WireCodec::Unspecified,
+                Some(SessionCodec::H264) => WireCodec::H264,
+                Some(SessionCodec::Hevc) => WireCodec::Hevc,
+                Some(SessionCodec::Av1) => WireCodec::Av1,
+            } as i32,
+            cursor: initial_stream.cursor,
+            weak_network: match initial_stream.weak_network {
+                farwing_protocol::session::WeakNetwork::Bitrate => WeakNetwork::Bitrate,
+                farwing_protocol::session::WeakNetwork::FrameRate => WeakNetwork::FrameRate,
+            } as i32,
+            cinema: initial_stream.cinema,
+            resolution_height: initial_stream
+                .resolution_height
+                .filter(|h| HEIGHTS.contains(h)),
+        };
+
+        let initial_choice = pick_codec(
+            &incoming.options.decoders,
+            initial_stream.codec,
+            media_cfg.preferred_codec,
+            true,
+            true,
+        )
+        .context("no common video codec between RK3588 host and controller decoders")?;
+        let initial_bitrate = bitrate_for_quality(
+            wire_settings.quality(),
+            wire_settings.bitrate_kbps,
+            media_cfg.default_bitrate_kbps,
+        );
+
+        let participant_num_id = NEXT_PARTICIPANT_NUM.fetch_add(1, Ordering::Relaxed);
+        let joined_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        let (clipboard_tx, clipboard_rx) = mpsc::channel(16);
+        let session = Arc::new(Self {
+            session_id,
+            attempt_id: incoming.attempt_id.clone(),
+            pc: Arc::clone(&pc),
+            fct: FctControl::default(),
+            binding,
+            host,
+            incoming,
+            media_cfg,
+            signal_tx,
+            cancel: CancellationToken::new(),
+            capture_cancel: Arc::new(AtomicBool::new(false)),
+            media_started: AtomicBool::new(false),
+            last_offer_gen: AtomicU64::new(0),
+            pending_candidates: Mutex::new(Vec::new()),
+            remote_set: AtomicBool::new(false),
+            video_track0: Arc::clone(&video_tracks[0]),
+            video_sender0: Arc::clone(&video_senders[0]),
+            timeline: MediaTimeline::new(),
+            control_dc: RwLock::new(None),
+            clipboard_tx,
+            bulk_dc: RwLock::new(None),
+            session_dc: RwLock::new(None),
+            publish_initial: tokio::sync::Mutex::new(()),
+            state: Mutex::new(StreamRuntimeState {
+                settings: wire_settings,
+                active_codec: initial_choice.codec,
+                max_decoder_size: initial_choice.max_size,
+                active_bitrate_kbps: initial_bitrate,
+                active_fps: wire_settings.fps,
+                capture_label: "wayland-screencopy".to_owned(),
+                screen_width: 0,
+                screen_height: 0,
+                screen_refresh: 0,
+                resize: None,
+                capturing: true,
+                displays_rev: 0,
+                stream_rev: 0,
+                controlling: false,
+                grants: effective_grants,
+                lock_presses: 0,
+                peer_clipboard: false,
+                host_hello_req_id: None,
+                controller_hello_answered: false,
+                host_hello_acked: false,
+                initial_published: false,
+                last_input_at: None,
+                held_keys: HashSet::new(),
+                held_buttons: HashSet::new(),
+            }),
+            force_idr: Arc::new(AtomicBool::new(true)),
+            streaming_enabled: Arc::new(AtomicBool::new(false)),
+            input_ready,
+            input_tx,
+            next_req_id: AtomicU32::new(1),
+            participant_num_id,
+            joined_ms,
+            color: AtomicU32::new(0x3B82F6),
+        });
+
+        session.install_callbacks();
+        session.spawn_key_watchdog();
+        clipboard::spawn(&session, clipboard_rx);
+        Ok(session)
+    }
+
+    fn install_callbacks(self: &Arc<Self>) {
+        let s = Arc::downgrade(self);
+        self.pc.on_ice_candidate(Box::new(move |cand| {
+            let s = s.clone();
+            Box::pin(async move {
+                let (Some(cand), Some(s)) = (cand, s.upgrade()) else {
+                    return;
+                };
+                if let Ok(init) = cand.to_json() {
+                    let _ = s.signal_tx.send(SignalOut::Candidate {
+                        session_id: s.session_id.clone(),
+                        attempt_id: s.attempt_id.clone(),
+                        candidate: Candidate {
+                            candidate: init.candidate,
+                            sdp_mid: init.sdp_mid,
+                            sdp_mline_index: init.sdp_mline_index,
+                            username_fragment: init.username_fragment,
+                        },
+                    });
+                }
+            })
+        }));
+
+        let s = Arc::downgrade(self);
+        self.pc
+            .on_peer_connection_state_change(Box::new(move |state| {
+                let s = s.clone();
+                Box::pin(async move {
+                    let Some(s) = s.upgrade() else { return };
+                    tracing::info!(session = %s.session_id, ?state, "PeerConnection state changed");
+                    match state {
+                        RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                            s.release_control_and_input();
+                            s.capture_cancel.store(true, Ordering::Release);
+                            s.cancel.cancel();
+                            let _ = s.signal_tx.send(SignalOut::Ended {
+                                session_id: s.session_id.clone(),
+                                reason: "media_failed".to_owned(),
+                            });
+                        }
+                        RTCPeerConnectionState::Disconnected => {
+                            s.release_all_input();
+                        }
+                        _ => {}
+                    }
+                })
+            }));
+
+        let s = Arc::downgrade(self);
+        self.pc.on_data_channel(Box::new(move |dc| {
+            let s = s.clone();
+            Box::pin(async move {
+                let Some(s) = s.upgrade() else { return };
+                let label = dc.label().to_owned();
+                tracing::info!(session = %s.session_id, %label, id = dc.id(), "data channel accepted");
+                match label.as_str() {
+                    peer::channel::CONTROL => s.attach_control_channel(dc),
+                    peer::channel::SESSION => s.attach_session_channel(dc),
+                    peer::channel::BULK => {
+                        let tx = s.clipboard_tx.clone();
+                        dc.on_message(Box::new(move |msg: DataChannelMessage| {
+                            let tx = tx.clone();
+                            Box::pin(async move {
+                                if matches!(peer::decode(&msg.data), Ok((h, _)) if h.frame_type() == Some(FrameType::Transfer)) {
+                                    let _ = tx.send(msg.data).await;
+                                }
+                            })
+                        }));
+                        *s.bulk_dc.write().unwrap() = Some(dc);
+                    }
+                    _ => {
+                        tracing::debug!(session = %s.session_id, %label, "ignoring unimplemented data channel");
+                    }
+                }
+            })
+        }));
+    }
+
+    fn attach_control_channel(self: &Arc<Self>, dc: Arc<RTCDataChannel>) {
+        *self.control_dc.write().unwrap() = Some(Arc::clone(&dc));
+        self.fct.bind_stream(dc.id(), true);
+
+        let s_open = Arc::downgrade(self);
+        let dc_open = Arc::clone(&dc);
+        dc.on_open(Box::new(move || {
+            let s = s_open.clone();
+            let dc = Arc::clone(&dc_open);
+            Box::pin(async move {
+                let Some(s) = s.upgrade() else { return };
+                s.fct.set_control_stream(dc.id(), true);
+                let req_id = s.next_req_id.fetch_add(1, Ordering::Relaxed);
+                s.state.lock().unwrap().host_hello_req_id = Some(req_id);
+                let hello = Hello::new(env!("CARGO_PKG_VERSION"), host_features(s.media_cfg.headless));
+                let frame = peer::encode(FrameType::Hello, 0, req_id, &hello.encode_to_vec());
+                tracing::info!(
+                    session = %s.session_id,
+                    fct = s.fct.is_negotiated(),
+                    req_id,
+                    "control channel open; sending host HELLO"
+                );
+                if let Err(e) = s.send_control_frame(frame).await {
+                    tracing::warn!(error = %e, "failed to send host HELLO");
+                }
+            })
+        }));
+
+        // Ordered FIFO channel for plain SCTP control frames (Web browsers).
+        let (sctp_tx, mut sctp_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let s_loop = Arc::downgrade(self);
+        let cancel = self.cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    msg = sctp_rx.recv() => {
+                        let Some(bytes) = msg else { break };
+                        let Some(s) = s_loop.upgrade() else { break };
+                        s.handle_control_bytes(&bytes).await;
+                    }
+                }
+            }
+        });
+
+        dc.on_message(Box::new(move |msg: DataChannelMessage| {
+            let tx = sctp_tx.clone();
+            Box::pin(async move {
+                let _ = tx.send(msg.data.to_vec());
+            })
+        }));
+
+        let s_close = Arc::downgrade(self);
+        let id = dc.id();
+        dc.on_close(Box::new(move || {
+            let s = s_close.clone();
+            Box::pin(async move {
+                if let Some(s) = s.upgrade() {
+                    s.fct.set_control_stream(id, false);
+                    {
+                        let mut st = s.state.lock().unwrap();
+                        st.host_hello_req_id = None;
+                        st.host_hello_acked = false;
+                        st.controller_hello_answered = false;
+                    }
+                    s.release_control_and_input();
+                    s.push_participants().await;
+                }
+            })
+        }));
+    }
+
+    fn attach_session_channel(self: &Arc<Self>, dc: Arc<RTCDataChannel>) {
+        *self.session_dc.write().unwrap() = Some(Arc::clone(&dc));
+
+        let s_open = Arc::downgrade(self);
+        dc.on_open(Box::new(move || {
+            let s = s_open.clone();
+            Box::pin(async move {
+                if let Some(s) = s.upgrade() {
+                    tracing::info!(session = %s.session_id, "session channel open");
+                    s.maybe_publish_initial().await;
+                }
+            })
+        }));
+
+        // Ordered FIFO channel for session frames.
+        let (sess_tx, mut sess_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let s_loop = Arc::downgrade(self);
+        let cancel = self.cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    msg = sess_rx.recv() => {
+                        let Some(bytes) = msg else { break };
+                        let Some(s) = s_loop.upgrade() else { break };
+                        s.handle_session_bytes(&bytes).await;
+                    }
+                }
+            }
+        });
+
+        dc.on_message(Box::new(move |msg: DataChannelMessage| {
+            let tx = sess_tx.clone();
+            Box::pin(async move {
+                let _ = tx.send(msg.data.to_vec());
+            })
+        }));
+    }
+
+    async fn send_control_frame(&self, bytes: Vec<u8>) -> Result<()> {
+        let dc = self.control_dc.read().unwrap().clone().context("control data channel missing")?;
+        self.fct.send_control(&crate::channel::Channel(dc), bytes).await?;
+        Ok(())
+    }
+
+    async fn send_session_frame(&self, bytes: Vec<u8>) -> Result<()> {
+        let dc = self.session_dc.read().unwrap().clone().context("session data channel missing")?;
+        ensure!(
+            dc.ready_state() == RTCDataChannelState::Open,
+            "session data channel not open"
+        );
+        dc.send(&Bytes::from(bytes)).await?;
+        Ok(())
+    }
+
+    /// Handle incoming `rtc.offer` from Windows Farwing.exe or Web browser.
+    pub async fn handle_offer(
+        self: &Arc<Self>,
+        generation: u64,
+        restart: bool,
+        sdp: String,
+    ) -> Result<()> {
+        let prev = self.last_offer_gen.load(Ordering::Acquire);
+        if generation != 0 && generation <= prev {
+            tracing::debug!(session = %self.session_id, generation, prev, "ignoring stale rtc.offer");
+            return Ok(());
+        }
+
+        // 1. Verify controller DTLS identity signature (& PAKE binding if any).
+        if let Err(e) = self.binding.verify_controller_offer(&sdp) {
+            tracing::warn!(session = %self.session_id, error = %e, "controller offer identity verification failed");
+            let _ = self.signal_tx.send(SignalOut::Ended {
+                session_id: self.session_id.clone(),
+                reason: "identity_mismatch".to_owned(),
+            });
+            self.close().await;
+            return Err(e);
+        }
+
+        // 2. Check if controller offered FCT v1 (Windows=Some(1), Browser=None).
+        let mixed_kcp = negotiated_mixed_kcp_version(&sdp)?;
+        tracing::info!(session = %self.session_id, generation, restart, ?mixed_kcp, "accepted verified rtc.offer");
+
+        // 3. Install remote description.
+        self.pc
+            .set_remote_description(RTCSessionDescription::offer(sdp)?)
+            .await
+            .context("set_remote_description(offer)")?;
+        self.remote_set.store(true, Ordering::Release);
+        if generation != 0 {
+            self.last_offer_gen.store(generation, Ordering::Release);
+        }
+
+        // Drain any early ICE candidates queued before offer arrived.
+        let queued: Vec<_> = self.pending_candidates.lock().unwrap().drain(..).collect();
+        for cand in queued {
+            if let Err(e) = self.pc.add_ice_candidate(cand).await {
+                tracing::debug!(error = %e, "failed to add queued ICE candidate");
+            }
+        }
+
+        // 4. Create & install local answer, then add Farwing SDP attributes + signature.
+        let answer = self.pc.create_answer(None).await.context("create_answer")?;
+        self.pc
+            .set_local_description(answer)
+            .await
+            .context("set_local_description(answer)")?;
+        let mut wire_sdp = self
+            .pc
+            .local_description()
+            .await
+            .context("missing local_description")?
+            .sdp;
+
+        apply_application_attributes(&mut wire_sdp, HOST_MSID_STREAMS, mixed_kcp)?;
+        wire_sdp = insert_session_attributes(
+            &wire_sdp,
+            &["a=x-farwing-nat:mapping=unknown;filtering=unknown;delta=0;punch=off".to_owned()],
+        );
+        wire_sdp = self.binding.sign_host_answer(wire_sdp)?;
+
+        // 5. Activate strictly FIFO-ordered FCT receiver if Windows negotiated FCT v1.
+        if let Some(ver) = mixed_kcp
+            && !self.fct.is_negotiated()
+        {
+            let (fct_tx, mut fct_rx) = mpsc::unbounded_channel::<(u16, Vec<u8>)>();
+            let s_loop = Arc::downgrade(self);
+            let cancel = self.cancel.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        item = fct_rx.recv() => {
+                            let Some((stream_id, bytes)) = item else { break };
+                            let Some(s) = s_loop.upgrade() else { break };
+                            let expected = s.control_dc.read().unwrap().as_ref().map(|d| d.id());
+                            if expected.is_none_or(|id| id == stream_id) {
+                                s.handle_control_bytes(&bytes).await;
+                            }
+                        }
+                    }
+                }
+            });
+            let receiver: ControlReceiver = Arc::new(move |stream_id, data| {
+                let _ = fct_tx.send((stream_id, data.to_vec()));
+                Ok(())
+            });
+            self.fct.start_receiver(self.pc.sctp(), ver, receiver)?;
+        }
+
+        // 6. Resolve actual negotiated codecs on video_0 after binding.
+        let has_hevc = self.video_track0.supports(HwCodec::Hevc);
+        let has_h264 = self.video_track0.supports(HwCodec::H264);
+        let req_codec = requested_codec(self.state.lock().unwrap().settings.codec());
+        let Some(chosen) = pick_codec(
+            &self.incoming.options.decoders,
+            req_codec,
+            self.media_cfg.preferred_codec,
+            has_hevc,
+            has_h264,
+        ) else {
+            tracing::error!(session = %self.session_id, has_hevc, has_h264, "no common video codec after SDP bind");
+            let _ = self.signal_tx.send(SignalOut::Ended {
+                session_id: self.session_id.clone(),
+                reason: "media_failed".to_owned(),
+            });
+            self.close().await;
+            anyhow::bail!("no common video codec after SDP bind");
+        };
+        {
+            let mut st = self.state.lock().unwrap();
+            st.active_codec = chosen.codec;
+            st.max_decoder_size = chosen.max_size;
+            tracing::info!(
+                session = %self.session_id,
+                has_hevc,
+                has_h264,
+                chosen = ?st.active_codec,
+                max_dec = ?st.max_decoder_size,
+                "negotiated video_0 codec"
+            );
+        }
+
+        // 7. Send signed rtc.answer back via signaling.
+        let _ = self.signal_tx.send(SignalOut::Answer {
+            session_id: self.session_id.clone(),
+            attempt_id: self.attempt_id.clone(),
+            generation,
+            restart,
+            sdp: wire_sdp,
+        });
+
+        // Start RTCP feedback/SR + media capture pipeline ONCE per session.
+        if !self.media_started.swap(true, Ordering::AcqRel) {
+            self.spawn_rtcp_tasks();
+            self.spawn_media_pipeline();
+        } else {
+            self.force_idr.store(true, Ordering::Release);
+        }
+
+        Ok(())
+    }
+
+    pub async fn add_remote_candidate(&self, attempt_id: &str, cand: Candidate) -> Result<()> {
+        if !attempt_id.is_empty() && attempt_id != self.attempt_id {
+            return Ok(());
+        }
+        let init = RTCIceCandidateInit {
+            candidate: cand.candidate,
+            sdp_mid: cand.sdp_mid,
+            sdp_mline_index: cand.sdp_mline_index,
+            username_fragment: cand.username_fragment,
+        };
+        if !self.remote_set.load(Ordering::Acquire) {
+            self.pending_candidates.lock().unwrap().push(init);
+            return Ok(());
+        }
+        self.pc.add_ice_candidate(init).await?;
+        Ok(())
+    }
+
+    pub async fn update_permissions(&self, grants: Vec<String>) {
+        let effective = compute_effective_grants(&self.incoming, &grants);
+        let revoked_view = !effective.iter().any(|g| g == caps::VIEW);
+        let revoked_control = !effective.iter().any(|g| g == caps::CONTROL);
+        self.state.lock().unwrap().grants = effective.clone();
+        if revoked_view {
+            let _ = self.signal_tx.send(SignalOut::Ended {
+                session_id: self.session_id.clone(),
+                reason: "permission_revoked".to_owned(),
+            });
+            self.close().await;
+            return;
+        }
+        if revoked_control {
+            self.release_control_and_input();
+        }
+        let _ = self
+            .send_session_frame(wire::encode_push(
+                FrameType::Permissions,
+                &Permissions { grants: effective },
+            ))
+            .await;
+        self.push_participants().await;
+    }
+
+    // ==================================================== FPP MESSAGE HANDLING
+
+    async fn handle_control_bytes(self: &Arc<Self>, bytes: &[u8]) {
+        let Ok((hdr, body)) = peer::decode(bytes) else {
+            return;
+        };
+        match hdr.frame_type() {
+            Some(FrameType::Hello) => {
+                if hdr.request_id == 0 {
+                    return;
+                }
+                if hdr.is_error() {
+                    tracing::warn!(session = %self.session_id, "controller returned HELLO error");
+                    return;
+                }
+                let Ok(hello) = Hello::decode(body) else {
+                    return;
+                };
+                if !hello.compatible() {
+                    tracing::warn!(
+                        session = %self.session_id,
+                        ver = hello.protocol_version,
+                        min = hello.min_protocol_version,
+                        "incompatible controller HELLO version"
+                    );
+                    if !hdr.is_response() {
+                        let _ = self
+                            .send_control_frame(wire::encode_error(
+                                FrameType::Hello,
+                                hdr.request_id,
+                                error_code::UNSUPPORTED,
+                                "protocol_version",
+                            ))
+                            .await;
+                    }
+                    return;
+                }
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if hdr.is_response() {
+                        if st.host_hello_req_id != Some(hdr.request_id) {
+                            return;
+                        }
+                        st.host_hello_req_id = None;
+                        st.host_hello_acked = true;
+                    }
+                    st.peer_clipboard = hello.has(peer::feature::CLIPBOARD);
+                }
+                if let Some(profile) = hello.profile
+                    && profile.color != 0
+                {
+                    self.color.store(profile.color & 0x00FF_FFFF, Ordering::Relaxed);
+                }
+                if !hdr.is_response() {
+                    let reply = Hello::new(env!("CARGO_PKG_VERSION"), host_features(self.media_cfg.headless));
+                    let frame = wire::encode_response(FrameType::Hello, hdr.request_id, &reply);
+                    if self.send_control_frame(frame).await.is_ok() {
+                        self.state.lock().unwrap().controller_hello_answered = true;
+                        tracing::info!(
+                            session = %self.session_id,
+                            peer_ver = %hello.client_version,
+                            "answered controller HELLO request"
+                        );
+                    }
+                }
+                self.maybe_publish_initial().await;
+            }
+            Some(FrameType::Input) => {
+                if bytes.len() > MAX_INPUT_FRAME {
+                    return;
+                }
+                let Ok(msg) = InputMessage::decode(body) else {
+                    return;
+                };
+                self.dispatch_input_if_allowed(msg);
+            }
+            Some(FrameType::Pointer) => {}
+            Some(FrameType::Session) => {
+                if let Ok(msg) = SessionMessage::decode(body)
+                    && let Some(SessionBody::VideoFeedback(fb)) = msg.body
+                    && fb.recover
+                {
+                    self.force_idr.store(true, Ordering::Release);
+                }
+            }
+            _ => {
+                if !hdr.is_response() && hdr.request_id != 0 {
+                    if let Some(ft) = hdr.frame_type() {
+                        let _ = self
+                            .send_control_frame(wire::encode_error(
+                                ft,
+                                hdr.request_id,
+                                error_code::UNSUPPORTED,
+                                "",
+                            ))
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
+    fn dispatch_input_if_allowed(&self, msg: InputMessage) {
+        let Some(kind) = msg.kind else { return };
+        let mut st = self.state.lock().unwrap();
+        match &kind {
+            InputKind::Key(k) if k.down && !k.repeat && matches!(k.usage, 0x70039 | 0x70053 | 0x70047) => {
+                st.lock_presses = st.lock_presses.wrapping_add(1);
+            }
+            InputKind::LockState(l) => {
+                // A state overtaken by a lock press cannot safely correct that press.
+                let ahead = std::mem::replace(&mut st.lock_presses, l.seq).wrapping_sub(l.seq);
+                if (1..(1 << 31)).contains(&ahead) {
+                    return;
+                }
+            }
+            _ => {}
+        }
+        let allowed = st.controlling
+            && ACTIVE_CONTROLLER_ID.load(Ordering::Acquire) == self.participant_num_id
+            && st.grants.iter().any(|g| g == caps::CONTROL);
+        if !allowed {
+            return;
+        }
+        st.last_input_at = Some(Instant::now());
+        match kind {
+            InputKind::Key(k) => {
+                if !k.repeat {
+                    if k.down {
+                        st.held_keys.insert(k.usage);
+                    } else {
+                        st.held_keys.remove(&k.usage);
+                    }
+                    let _ = self.input_tx.send(InputCommand::Key {
+                        usage: k.usage,
+                        down: k.down,
+                    });
+                }
+            }
+            InputKind::MouseAbsolute(m) => {
+                if m.x.is_finite() && m.y.is_finite() {
+                    let _ = self
+                        .input_tx
+                        .send(InputCommand::MouseAbsolute { x: m.x, y: m.y });
+                }
+            }
+            InputKind::MouseRelative(m) => {
+                let _ = self
+                    .input_tx
+                    .send(InputCommand::MouseRelative { dx: m.dx, dy: m.dy });
+            }
+            InputKind::MouseButton(b) => {
+                if b.down {
+                    st.held_buttons.insert(b.button);
+                } else {
+                    st.held_buttons.remove(&b.button);
+                }
+                let _ = self.input_tx.send(InputCommand::MouseButton {
+                    button: b.button,
+                    down: b.down,
+                });
+            }
+            InputKind::MouseWheel(w) => {
+                let _ = self
+                    .input_tx
+                    .send(InputCommand::MouseWheel { dx: w.dx, dy: w.dy });
+            }
+            InputKind::LockState(locks) => {
+                let _ = self.input_tx.send(InputCommand::Locks(locks));
+            }
+            InputKind::SystemCommand(value) => {
+                if let Ok(command) = wire::SystemCommand::try_from(value) {
+                    let _ = self.input_tx.send(InputCommand::System(command));
+                }
+            }
+            InputKind::Heartbeat(_) => {}
+        }
+    }
+
+    fn release_all_input(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.held_keys.clear();
+        st.held_buttons.clear();
+        let _ = self.input_tx.send(InputCommand::ReleaseAll);
+    }
+
+    fn release_control_and_input(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.controlling = false;
+        st.held_keys.clear();
+        st.held_buttons.clear();
+        let _ = ACTIVE_CONTROLLER_ID.compare_exchange(
+            self.participant_num_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+        let _ = self.input_tx.send(InputCommand::ReleaseAll);
+    }
+
+    async fn handle_session_bytes(self: &Arc<Self>, bytes: &[u8]) {
+        let Ok((hdr, body)) = peer::decode(bytes) else {
+            return;
+        };
+        if hdr.frame_type() == Some(FrameType::Clipboard) {
+            let _ = self.clipboard_tx.send(Bytes::copy_from_slice(bytes)).await;
+            return;
+        }
+        if hdr.is_response() {
+            return;
+        }
+        match hdr.frame_type() {
+            Some(FrameType::Session) => {
+                let Ok(msg) = SessionMessage::decode(body) else {
+                    if hdr.request_id != 0 {
+                        let _ = self
+                            .send_session_frame(wire::encode_error(
+                                FrameType::Session,
+                                hdr.request_id,
+                                error_code::BAD_REQUEST,
+                                "invalid",
+                            ))
+                            .await;
+                    }
+                    return;
+                };
+                self.handle_session_msg(hdr.request_id, msg).await;
+            }
+            Some(ft) if hdr.request_id != 0 => {
+                let _ = self
+                    .send_session_frame(wire::encode_error(
+                        ft,
+                        hdr.request_id,
+                        error_code::UNSUPPORTED,
+                        "",
+                    ))
+                    .await;
+            }
+            _ => {}
+        }
+    }
+
+    async fn resize(&self, size: Size) -> Result<(), Refusal> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut st = self.state.lock().unwrap();
+            if !self.media_cfg.headless || !st.can_resize() {
+                return Err((error_code::FORBIDDEN, "not_allowed"));
+            }
+            if st.resize.is_some() {
+                return Err((error_code::BUSY, "updating"));
+            }
+            st.resize = Some((size, tx));
+        }
+        let failed = (error_code::UNAVAILABLE, "failed");
+        tokio::select! {
+            _ = self.cancel.cancelled() => Err(failed),
+            result = rx => result.map_err(|_| failed)?.map_err(|e| {
+                tracing::warn!(error = %e, "headless mode change failed");
+                failed
+            }),
+        }
+    }
+
+    async fn send_state(&self, id: u32, body: SessionBody) -> Result<()> {
+        let message = SessionMessage { body: Some(body) };
+        let frame = if id == 0 {
+            wire::encode_push(FrameType::Session, &message)
+        } else {
+            wire::encode_response(FrameType::Session, id, &message)
+        };
+        self.send_session_frame(frame).await
+    }
+
+    async fn configure_display(&self, request: wire::DisplayRequest) -> Result<(), Refusal> {
+        let Some(wire::DisplayOp::SetMode(mode)) = request.op else {
+            return Err((error_code::UNSUPPORTED, "unsupported_mode"));
+        };
+        if mode.id != 0 || !(320..=3840).contains(&mode.width) || !(200..=2160).contains(&mode.height) {
+            return Err((error_code::BAD_REQUEST, "invalid"));
+        }
+        self.resize(Size { width: mode.width, height: mode.height }).await
+    }
+
+    fn configure_stream(&self, req: wire::StreamRequest) -> Result<(), Refusal> {
+        let mut st = self.state.lock().unwrap();
+        let mut next = req.apply(st.settings);
+        if !(1..=240).contains(&next.fps)
+            || next.resolution_height.is_some_and(|h| !HEIGHTS.contains(&h))
+            || (next.quality() == Quality::Custom && !(1_000..=500_000).contains(&next.bitrate_kbps))
+        {
+            return Err((error_code::BAD_REQUEST, "invalid"));
+        }
+        if next.quality() == Quality::Lossless {
+            next.quality = Quality::Ultra as i32;
+        }
+        next.chroma444 = false;
+        next.hdr = false;
+        st.settings = next;
+        st.active_fps = next.fps.clamp(15, 60);
+        st.active_bitrate_kbps = bitrate_for_quality(
+            next.quality(), next.bitrate_kbps, self.media_cfg.default_bitrate_kbps,
+        );
+        if req.codec.is_some() {
+            let requested = requested_codec(next.codec());
+            if let Some(chosen) = pick_codec(
+                &self.incoming.options.decoders, requested, self.media_cfg.preferred_codec,
+                self.video_track0.supports(HwCodec::Hevc),
+                self.video_track0.supports(HwCodec::H264),
+            ) {
+                st.active_codec = chosen.codec;
+                st.max_decoder_size = chosen.max_size;
+            }
+        }
+        self.force_idr.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn control_turn(&self, take: bool) -> Result<(), Refusal> {
+        if !take {
+            self.release_control_and_input();
+            return Ok(());
+        }
+        let mut st = self.state.lock().unwrap();
+        if !st.host_hello_acked || !self.input_ready.load(Ordering::Acquire) {
+            return Err((error_code::UNAVAILABLE, "unavailable"));
+        }
+        if !st.grants.iter().any(|g| g == caps::CONTROL) {
+            return Err((error_code::FORBIDDEN, "not_allowed"));
+        }
+        if !st.controlling {
+            ACTIVE_CONTROLLER_ID
+                .compare_exchange(0, self.participant_num_id, Ordering::AcqRel, Ordering::Relaxed)
+                .map_err(|_| (error_code::BUSY, "held"))?;
+            st.controlling = true;
+        }
+        Ok(())
+    }
+
+    fn set_capture(&self, capture: CaptureControl) -> Result<(), Refusal> {
+        let mut st = self.state.lock().unwrap();
+        if !st.grants.iter().any(|g| g == caps::VIEW) {
+            return Err((error_code::FORBIDDEN, "not_allowed"));
+        }
+        if !matches!(capture.screen_id, -1 | 0) {
+            return Err((error_code::BAD_REQUEST, "invalid"));
+        }
+        st.capturing = capture.start;
+        if capture.start {
+            self.force_idr.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    async fn handle_session_msg(&self, req_id: u32, msg: SessionMessage) {
+        if req_id == 0 {
+            return;
+        }
+        let displays = || SessionBody::Displays(self.build_displays_snapshot());
+        let stream = || SessionBody::Stream(self.build_stream_state_snapshot());
+        let result = match msg.body {
+            Some(SessionBody::Capture(capture)) => self.set_capture(capture).map(|_| displays()),
+            Some(SessionBody::Display(req)) => self.configure_display(req).await.map(|_| displays()),
+            Some(SessionBody::StreamRequest(req)) => self.configure_stream(req).map(|_| stream()),
+            Some(SessionBody::ControlTurn(turn)) => {
+                let frame = match self.control_turn(turn.take) {
+                    Ok(()) => wire::encode_response(FrameType::Session, req_id, &SessionMessage { body: None }),
+                    Err((code, reason)) => wire::encode_error(FrameType::Session, req_id, code, reason),
+                };
+                let _ = self.send_session_frame(frame).await;
+                self.push_participants().await;
+                return;
+            }
+            Some(SessionBody::ReceiverStats(_)) => return,
+            _ => Err((error_code::UNSUPPORTED, "")),
+        };
+        match result {
+            Ok(body) => {
+                let refresh = matches!(body, SessionBody::Displays(_));
+                let _ = self.send_state(req_id, body).await;
+                if refresh {
+                    let _ = self.send_state(0, stream()).await;
+                }
+            }
+            Err((code, reason)) => {
+                let frame = wire::encode_error(FrameType::Session, req_id, code, reason);
+                let _ = self.send_session_frame(frame).await;
+            }
+        }
+    }
+
+    async fn maybe_publish_initial(&self) {
+        let _publishing = self.publish_initial.lock().await;
+        let ready = {
+            let st = self.state.lock().unwrap();
+            let session_open = self
+                .session_dc
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|dc| dc.ready_state() == RTCDataChannelState::Open);
+            st.controller_hello_answered
+                && st.host_hello_acked
+                && session_open
+                && st.screen_width != 0
+                && !st.initial_published
+                && st.grants.iter().any(|g| g == caps::VIEW)
+        };
+        if !ready {
+            return;
+        }
+
+        let grants = self.state.lock().unwrap().grants.clone();
+        if self
+            .send_session_frame(wire::encode_push(
+                FrameType::Permissions,
+                &Permissions { grants },
+            ))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if self.push_participants_checked().await.is_err() {
+            return;
+        }
+
+        if self.send_state(0, SessionBody::Displays(self.build_displays_snapshot())).await.is_err()
+            || self.send_state(0, SessionBody::Stream(self.build_stream_state_snapshot())).await.is_err()
+        {
+            return;
+        }
+
+        // Commit published & release video stream ONLY after all initial state frames succeeded.
+        self.state.lock().unwrap().initial_published = true;
+        self.force_idr.store(true, Ordering::Release);
+        self.streaming_enabled.store(true, Ordering::Release);
+        tracing::info!(session = %self.session_id, "bidirectional HELLO + initial state published; HW video stream enabled");
+    }
+
+    async fn push_participants(&self) {
+        let _ = self.push_participants_checked().await;
+    }
+
+    async fn push_participants_checked(&self) -> Result<()> {
+        let (controlling, has_control) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.controlling,
+                st.grants.iter().any(|g| g == caps::CONTROL),
+            )
+        };
+        let relation = match self.incoming.relation {
+            Relation::Own => "own",
+            Relation::Friend => "friend",
+            Relation::Trusted => "trusted",
+            Relation::Assist => "assist",
+            Relation::Share => "share",
+        }
+        .to_owned();
+        let p = Participants {
+            participants: vec![Participant {
+                id: self.participant_num_id,
+                nickname: if self.incoming.controller.nickname.is_empty() {
+                    self.incoming.controller.username.clone()
+                } else {
+                    self.incoming.controller.nickname.clone()
+                },
+                device_name: self.incoming.controller.alias.clone(),
+                relation,
+                color: self.color.load(Ordering::Relaxed),
+                control: has_control,
+                you: true,
+                joined_ms: self.joined_ms,
+                listening: false,
+            }],
+            controlling: if controlling {
+                self.participant_num_id
+            } else {
+                0
+            },
+        };
+        self.send_session_frame(wire::encode_push(FrameType::Participants, &p))
+            .await
+    }
+
+    fn build_displays_snapshot(&self) -> Displays {
+        let mut st = self.state.lock().unwrap();
+        st.displays_rev += 1;
+        let track = if st.capturing { 0 } else { -1 };
+        let current = Size { width: st.screen_width, height: st.screen_height };
+        let mut modes = vec![current];
+        if self.media_cfg.headless {
+            modes.extend(HEIGHTS.map(widescreen).into_iter().filter(|m| *m != current));
+        }
+        Displays {
+            revision: st.displays_rev,
+            active: track,
+            displays: vec![Display {
+                id: 0,
+                kind: DisplayKind::Fallback as i32,
+                name: format!("{} (RK3588 Wayland)", self.host.device_name()),
+                primary: true,
+                width: st.screen_width,
+                height: st.screen_height,
+                refresh_hz: st.screen_refresh,
+                hdr: false,
+                modes,
+                preferred: Some(current),
+                initial: None,
+                scale: 100,
+                recommended_scale: 100,
+                scales: vec![100],
+                track,
+                mirror: false,
+                quarter_turns: 0,
+            }],
+        }
+    }
+
+    fn build_stream_state_snapshot(&self) -> StreamState {
+        let mut st = self.state.lock().unwrap();
+        st.stream_rev += 1;
+        let has_hevc = self.video_track0.supports(HwCodec::Hevc);
+        let has_h264 = self.video_track0.supports(HwCodec::H264);
+
+        let mut codecs = Vec::new();
+        if find_decoder_choice(&self.incoming.options.decoders, HwCodec::Hevc, has_hevc).is_some() {
+            codecs.push(WireCodec::Hevc as i32);
+        }
+        if find_decoder_choice(&self.incoming.options.decoders, HwCodec::H264, has_h264).is_some() {
+            codecs.push(WireCodec::H264 as i32);
+        }
+
+        let max_quality = if st.max_decoder_size.1 >= 2160 {
+            Quality::Ultra
+        } else if st.max_decoder_size.1 >= 1440 {
+            Quality::High
+        } else if st.max_decoder_size.1 >= 1080 {
+            Quality::Standard
+        } else {
+            Quality::Low
+        };
+
+        let wire_codec = match st.active_codec {
+            HwCodec::Hevc => WireCodec::Hevc as i32,
+            HwCodec::H264 => WireCodec::H264 as i32,
+        };
+        let resolved_quality = if st.settings.quality() == Quality::Auto {
+            max_quality.min(Quality::High) as i32
+        } else {
+            st.settings.quality
+        };
+        let tracks = if st.capturing {
+            vec![TrackState {
+                track: 0,
+                screen: 0,
+                codec: wire_codec,
+                chroma444: false,
+                hdr: false,
+                bit10: false,
+                quality: resolved_quality,
+                fps: st.active_fps,
+                hardware: true,
+                encoder: st.active_codec.name().to_owned(),
+                capture: st.capture_label.clone(),
+            }]
+        } else {
+            Vec::new()
+        };
+        StreamState {
+            revision: st.stream_rev,
+            settings: Some(st.settings),
+            limits: Some(StreamLimits {
+                codecs,
+                chroma444: false,
+                hdr: false,
+                max_quality: max_quality as i32,
+            }),
+            tracks,
+        }
+    }
+
+    // ==================================================== RTCP + MEDIA ENGINE
+
+    fn spawn_key_watchdog(self: &Arc<Self>) {
+        let s = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(80));
+            loop {
+                tick.tick().await;
+                let Some(s) = s.upgrade() else { break };
+                if s.cancel.is_cancelled() {
+                    break;
+                }
+                let release = {
+                    let st = s.state.lock().unwrap();
+                    let held = !st.held_keys.is_empty() || !st.held_buttons.is_empty();
+                    held && st
+                        .last_input_at
+                        .is_some_and(|at| at.elapsed() > Duration::from_millis(250))
+                };
+                if release {
+                    s.release_all_input();
+                }
+            }
+        });
+    }
+
+    fn spawn_rtcp_tasks(self: &Arc<Self>) {
+        // 1. Read RTCP (PLI / FIR -> instant IDR keyframe!)
+        let sender = Arc::clone(&self.video_sender0);
+        let force_idr = Arc::clone(&self.force_idr);
+        let cancel = self.cancel.clone();
+        let sid = self.session_id.clone();
+        tokio::spawn(async move {
+            loop {
+                let res = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    r = sender.read_rtcp() => r,
+                };
+                match res {
+                    Ok((pkts, _)) => {
+                        for p in pkts {
+                            if p.as_any().downcast_ref::<PictureLossIndication>().is_some()
+                                || p.as_any().downcast_ref::<FullIntraRequest>().is_some()
+                            {
+                                tracing::debug!(session = %sid, "RTCP PLI/FIR received -> triggering RKMPP IDR");
+                                force_idr.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(session = %sid, error = %e, "RTCP reader stopped");
+                        break;
+                    }
+                }
+            }
+        });
+
+        // 2. Periodic Sender Report + SDES CNAME ("video_0") sharing the exact RTP timeline
+        let pc_weak = Arc::downgrade(&self.pc);
+        let sender = Arc::clone(&self.video_sender0);
+        let timeline = Arc::clone(&self.timeline);
+        let cancel = self.cancel.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(750));
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tick.tick() => {}
+                }
+                let Some(pc) = pc_weak.upgrade() else { break };
+                let params = sender.get_parameters().await;
+                let Some(enc) = params.encodings.first() else {
+                    continue;
+                };
+                if enc.ssrc == 0 {
+                    continue;
+                }
+                let sr = SenderReport {
+                    ssrc: enc.ssrc,
+                    ntp_time: webrtc::rtp::extension::abs_send_time_extension::unix2ntp(
+                        timeline.anchor + timeline.started.elapsed(),
+                    ),
+                    rtp_time: timeline.rtp_timestamp(),
+                    packet_count: timeline.packets.load(Ordering::Relaxed) as u32,
+                    octet_count: timeline.octets.load(Ordering::Relaxed) as u32,
+                    ..Default::default()
+                };
+                let sdes = SourceDescription {
+                    chunks: vec![SourceDescriptionChunk {
+                        source: enc.ssrc,
+                        items: vec![SourceDescriptionItem {
+                            sdes_type: SdesType::SdesCname,
+                            text: Bytes::from_static(b"video_0"),
+                        }],
+                    }],
+                };
+                let pkts: Vec<Box<dyn webrtc::rtcp::packet::Packet + Send + Sync>> =
+                    vec![Box::new(sr), Box::new(sdes)];
+                let _ = pc.write_rtcp(&pkts).await;
+            }
+        });
+    }
+
+    fn spawn_media_pipeline(self: &Arc<Self>) {
+        let s = Arc::clone(self);
+        let rt = tokio::runtime::Handle::current();
+
+        std::thread::spawn(move || {
+            let mut wl = match WaylandBackend::connect(&s.media_cfg.render_node) {
+                Ok(w) => w,
+                Err(e) => {
+                    tracing::error!(session = %s.session_id, error = %e, "Wayland capture connect failed");
+                    let _ = s.signal_tx.send(SignalOut::Ended {
+                        session_id: s.session_id.clone(),
+                        reason: "media_failed".to_owned(),
+                    });
+                    s.cancel.cancel();
+                    return;
+                }
+            };
+
+            let mut output = wl.output_size();
+            s.state.lock().unwrap().set_output(output);
+
+            // The channels can finish HELLO before Wayland reports its first mode.
+            let ready = Arc::clone(&s);
+            rt.spawn(async move { ready.maybe_publish_initial().await });
+
+            let mut encoder: Option<RkmppEncoder> = None;
+            let mut h264_payloader = H264Payloader::default();
+            let seq = AtomicU16::new(rand::random());
+            let capture_index: u16 = 1;
+            let mut transmitted_frames: u64 = 0;
+            let mut consecutive_errors: u32 = 0;
+
+            while !s.cancel.is_cancelled() && !s.capture_cancel.load(Ordering::Acquire) {
+                // Mode changes run between frames, even when capture is paused.
+                let request = {
+                    let mut st = s.state.lock().unwrap();
+                    let request = st.resize.take();
+                    request.filter(|_| st.can_resize())
+                };
+                let reply = request.map(|(size, tx)| {
+                    let result = if (size.width, size.height) == (output.0, output.1) {
+                        Ok(())
+                    } else {
+                        wl.set_headless_mode(size.width, size.height)
+                    };
+                    (tx, result)
+                });
+                let changed = output != wl.output_size();
+                if changed {
+                    output = wl.output_size();
+                    s.state.lock().unwrap().set_output(output);
+                    encoder = None;
+                }
+                if let Some((tx, result)) = reply {
+                    let _ = tx.send(result);
+                } else if changed && s.streaming_enabled.load(Ordering::Acquire) {
+                    // Another participant changed the shared Wayland output.
+                    let _ = rt.block_on(s.send_state(0, SessionBody::Displays(s.build_displays_snapshot())));
+                    let _ = rt.block_on(s.send_state(0, SessionBody::Stream(s.build_stream_state_snapshot())));
+                }
+                if !s.streaming_enabled.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+
+                let (capturing, codec, max_dec, fps, bitrate_kbps, settings, overlay_cursor) = {
+                    let st = s.state.lock().unwrap();
+                    (
+                        st.capturing,
+                        st.active_codec,
+                        st.max_decoder_size,
+                        st.active_fps,
+                        st.active_bitrate_kbps,
+                        st.settings,
+                        // In active Control mode, the Farwing client draws its own zero-latency
+                        // local cursor; only composite the host cursor when watching.
+                        st.settings.cursor && !st.controlling,
+                    )
+                };
+
+                if !capturing {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+
+                let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps));
+                let loop_start = Instant::now();
+
+                let (out_w, out_h) = target_size_for_settings((output.0, output.1), max_dec, &settings);
+                let need_recreate = encoder.as_ref().is_none_or(|e| {
+                    e.codec != codec || e.width != out_w || e.height != out_h
+                });
+
+                if need_recreate {
+                    encoder = None;
+                    match RkmppEncoder::new(out_w, out_h, fps, bitrate_kbps * 1000, codec) {
+                        Ok(enc) => {
+                            tracing::info!(
+                                session = %s.session_id,
+                                codec = enc.codec.name(),
+                                width = enc.width,
+                                height = enc.height,
+                                fps,
+                                bitrate_kbps,
+                                "RKMPP hardware encoder initialized"
+                            );
+                            encoder = Some(enc);
+                            s.force_idr.store(true, Ordering::Release);
+                        }
+                        Err(e) => {
+                            tracing::error!(session = %s.session_id, error = %e, "RKMPP encoder init failed");
+                            if codec == HwCodec::Hevc
+                                && let Some(fallback) = find_decoder_choice(
+                                    &s.incoming.options.decoders,
+                                    HwCodec::H264,
+                                    s.video_track0.supports(HwCodec::H264),
+                                )
+                            {
+                                {
+                                    let mut st = s.state.lock().unwrap();
+                                    st.active_codec = fallback.codec;
+                                    st.max_decoder_size = fallback.max_size;
+                                }
+                                let _ = rt.block_on(s.send_state(
+                                    0, SessionBody::Stream(s.build_stream_state_snapshot()),
+                                ));
+                                continue;
+                            } else {
+                                let _ = s.signal_tx.send(SignalOut::Ended {
+                                    session_id: s.session_id.clone(),
+                                    reason: "media_failed".to_owned(),
+                                });
+                                s.cancel.cancel();
+                                break;
+                            }
+                        }
+                    }
+                }
+                let enc = encoder.as_mut().unwrap();
+                if (enc.bitrate_bps != bitrate_kbps * 1000 || enc.fps != fps)
+                    && let Err(e) = enc.set_bitrate(bitrate_kbps * 1000, fps)
+                {
+                    tracing::warn!(error = %e, "recreating encoder after rate change failed");
+                    encoder = None;
+                    continue;
+                }
+
+                let force_idr = s.force_idr.swap(false, Ordering::AcqRel);
+
+                let (used_dmabuf, encoded) = match wl.capture_frame(overlay_cursor, &s.capture_cancel)
+                {
+                    Ok(CapturedFrame::DmaBuf {
+                        fd,
+                        width,
+                        height,
+                        stride,
+                        format,
+                        y_invert,
+                    }) => (
+                        true,
+                        enc.encode_dmabuf(fd, width, height, stride, format, y_invert, force_idr),
+                    ),
+                    Ok(CapturedFrame::Shm {
+                        data,
+                        width,
+                        height,
+                        stride,
+                        format,
+                        y_invert,
+                    }) => (
+                        false,
+                        enc.encode_shm(data, width, height, stride, format, y_invert, force_idr),
+                    ),
+                    Err(e) => {
+                        if s.cancel.is_cancelled() || s.capture_cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        consecutive_errors += 1;
+                        tracing::debug!(error = %e, consecutive_errors, "screencopy frame skipped");
+                        if consecutive_errors >= 30 {
+                            tracing::error!(session = %s.session_id, "Wayland capture failed persistently; ending session");
+                            let _ = s.signal_tx.send(SignalOut::Ended {
+                                session_id: s.session_id.clone(),
+                                reason: "media_failed".to_owned(),
+                            });
+                            s.cancel.cancel();
+                            break;
+                        }
+                        if force_idr {
+                            match enc.reencode_last(true) {
+                                Ok(Some(f)) => (wl.using_dmabuf(), Ok(f)),
+                                _ => {
+                                    s.force_idr.store(true, Ordering::Release);
+                                    std::thread::sleep(Duration::from_millis(16));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            std::thread::sleep(Duration::from_millis(16));
+                            continue;
+                        }
+                    }
+                };
+
+                let encoded = match encoded {
+                    Ok(f) => {
+                        consecutive_errors = 0;
+                        f
+                    }
+                    Err(e) => {
+                        consecutive_errors += 1;
+                        tracing::warn!(error = %e, consecutive_errors, "RKMPP encode error");
+                        if consecutive_errors >= 15 {
+                            let _ = s.signal_tx.send(SignalOut::Ended {
+                                session_id: s.session_id.clone(),
+                                reason: "media_failed".to_owned(),
+                            });
+                            s.cancel.cancel();
+                            break;
+                        }
+                        s.force_idr.store(true, Ordering::Release);
+                        continue;
+                    }
+                };
+
+                // Record real observed capture mode into StreamState label.
+                let actual_label = if used_dmabuf {
+                    "wayland-dmabuf"
+                } else {
+                    "wayland-shm"
+                };
+                {
+                    let mut st = s.state.lock().unwrap();
+                    if st.capture_label != actual_label {
+                        st.capture_label = actual_label.to_owned();
+                    }
+                }
+
+                // Packetize into RTP (RFC 7798 for HEVC, RFC 6184 for H.264)
+                let mtu = 1160usize;
+                let payloads = match encoded.codec {
+                    HwCodec::Hevc => wire::hevc_rtp_payloads(mtu, &encoded.data),
+                    HwCodec::H264 => h264_payloader
+                        .payload(mtu, &Bytes::from(encoded.data))
+                        .map_err(anyhow::Error::from),
+                };
+                let Ok(payloads) = payloads else {
+                    continue;
+                };
+                if payloads.is_empty() {
+                    continue;
+                }
+
+                let rtp_ts = s.timeline.rtp_timestamp();
+                let count = payloads.len();
+                let track = Arc::clone(&s.video_track0);
+                let sender = Arc::clone(&s.video_sender0);
+                let timeline = Arc::clone(&s.timeline);
+                let send_codec = encoded.codec;
+
+                let all_sent = rt.block_on(async {
+                    let exts = sender.get_parameters().await.rtp_parameters.header_extensions;
+                    let two_byte = exts.iter().any(|e| e.id > 14);
+                    let mid = track.bound_mid();
+                    let mut sent_ok = true;
+                    for (idx, payload) in payloads.into_iter().enumerate() {
+                        let mut pkt = RtpPacket {
+                            header: RtpHeader {
+                                version: 2,
+                                extension: two_byte,
+                                extension_profile: if two_byte { 0x1000 } else { 0 },
+                                sequence_number: seq.fetch_add(1, Ordering::Relaxed),
+                                timestamp: rtp_ts,
+                                marker: idx + 1 == count,
+                                ..Default::default()
+                            },
+                            payload,
+                        };
+                        for ext in &exts {
+                            let val = match ext.uri.as_str() {
+                                MID_URI => mid.as_ref().map(|m| Bytes::copy_from_slice(m.as_bytes())),
+                                CAPTURE_INDEX_URI => {
+                                    Some(Bytes::copy_from_slice(&capture_index.to_be_bytes()))
+                                }
+                                NEW_FRAME_URI => Some(Bytes::from_static(&[1])),
+                                COLOR_SPACE_URI if idx + 1 == count => {
+                                    // BT.709 limited SDR: primaries=1, transfer=1, matrix=1, range=1<<4
+                                    Some(Bytes::from_static(&[1, 1, 1, 1 << 4]))
+                                }
+                                _ => None,
+                            };
+                            if let Some(v) = val {
+                                let _ = pkt.header.set_extension(ext.id as u8, v);
+                            }
+                        }
+                        match track.write_rtp_for(send_codec, pkt).await {
+                            Ok(n) if n > 0 => {
+                                timeline.packets.fetch_add(1, Ordering::Relaxed);
+                                timeline.octets.fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                            Ok(_) => {
+                                sent_ok = false;
+                                break;
+                            }
+                            Err(e) => {
+                                tracing::debug!(error = %e, "write_rtp failed");
+                                sent_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    sent_ok
+                });
+
+                if all_sent {
+                    transmitted_frames += 1;
+                    if transmitted_frames == 1 {
+                        tracing::info!(
+                            session = %s.session_id,
+                            codec = send_codec.name(),
+                            is_idr = encoded.is_idr,
+                            dmabuf = used_dmabuf,
+                            "first hardware-encoded video frame transmitted"
+                        );
+                    }
+                } else {
+                    s.force_idr.store(true, Ordering::Release);
+                }
+
+                let elapsed = loop_start.elapsed();
+                if elapsed < frame_interval {
+                    std::thread::sleep(frame_interval - elapsed);
+                }
+            }
+            tracing::info!(session = %s.session_id, transmitted_frames, "media pipeline exited");
+        });
+    }
+
+    pub async fn close(&self) {
+        self.streaming_enabled.store(false, Ordering::Release);
+        self.capture_cancel.store(true, Ordering::Release);
+        self.cancel.cancel();
+        self.release_control_and_input();
+        self.fct.close().await;
+        let _ = self.pc.close().await;
+    }
+}
+
+fn convert_ice_server(s: &IceServer) -> RTCIceServer {
+    RTCIceServer {
+        urls: s.urls.clone(),
+        username: s.username.clone(),
+        credential: s.credential.clone(),
+    }
+}

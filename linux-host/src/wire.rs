@@ -1,0 +1,666 @@
+//! Farwing Peer Protocol (FPP) v2 minimal protobuf wire definitions and
+//! RFC 7798 HEVC / Annex-B RTP helpers, matching the Windows Farwing client
+//! and `server/web/` byte-for-byte.
+
+use anyhow::{Result, ensure};
+use bytes::Bytes;
+use farwing_protocol::peer::{self, FrameType, PeerError, flags};
+use prost::Message as _;
+
+pub fn encode_push(kind: FrameType, msg: &impl prost::Message) -> Vec<u8> {
+    peer::encode(kind, 0, 0, &msg.encode_to_vec())
+}
+
+pub fn encode_response(kind: FrameType, request_id: u32, msg: &impl prost::Message) -> Vec<u8> {
+    peer::encode(kind, flags::RESPONSE, request_id, &msg.encode_to_vec())
+}
+
+pub fn encode_error(kind: FrameType, request_id: u32, code: &str, reason: &str) -> Vec<u8> {
+    let err = PeerError {
+        code: code.to_owned(),
+        reason: reason.to_owned(),
+    };
+    peer::encode(
+        kind,
+        flags::RESPONSE | flags::ERROR,
+        request_id,
+        &err.encode_to_vec(),
+    )
+}
+
+// ===================================================================== INPUT
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct InputMessage {
+    #[prost(oneof = "InputKind", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+    pub kind: Option<InputKind>,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum InputKind {
+    #[prost(message, tag = "1")]
+    Key(KeyEvent),
+    #[prost(message, tag = "2")]
+    LockState(LockState),
+    #[prost(message, tag = "3")]
+    MouseAbsolute(MouseAbsolute),
+    #[prost(message, tag = "4")]
+    MouseRelative(MouseRelative),
+    #[prost(message, tag = "5")]
+    MouseButton(MouseButton),
+    #[prost(message, tag = "6")]
+    MouseWheel(MouseWheel),
+    #[prost(enumeration = "SystemCommand", tag = "7")]
+    SystemCommand(i32),
+    #[prost(message, tag = "8")]
+    Heartbeat(Heartbeat),
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct KeyEvent {
+    #[prost(uint32, tag = "1")]
+    pub usage: u32,
+    #[prost(bool, tag = "2")]
+    pub down: bool,
+    #[prost(bool, tag = "3")]
+    pub repeat: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct LockState {
+    #[prost(bool, tag = "1")]
+    pub caps: bool,
+    #[prost(bool, tag = "2")]
+    pub num: bool,
+    #[prost(bool, tag = "3")]
+    pub scroll: bool,
+    #[prost(uint32, tag = "4")]
+    pub seq: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct MouseAbsolute {
+    #[prost(int32, optional, tag = "1")]
+    pub screen_id: Option<i32>,
+    #[prost(double, tag = "2")]
+    pub x: f64,
+    #[prost(double, tag = "3")]
+    pub y: f64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct MouseRelative {
+    #[prost(sint32, tag = "1")]
+    pub dx: i32,
+    #[prost(sint32, tag = "2")]
+    pub dy: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct MouseButton {
+    #[prost(uint32, tag = "1")]
+    pub button: u32,
+    #[prost(bool, tag = "2")]
+    pub down: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct MouseWheel {
+    #[prost(sint32, tag = "1")]
+    pub dx: i32,
+    #[prost(sint32, tag = "2")]
+    pub dy: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Heartbeat {}
+
+/// Explicit viewer commands; never derived from the key stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum SystemCommand {
+    Unspecified = 0,
+    /// Ctrl+Alt+Del (secure attention sequence); needs the host service.
+    Sas = 1,
+    Lock = 2,
+    TaskManager = 3,
+    ShowDesktop = 4,
+    TaskView = 5,
+}
+
+// =================================================================== SESSION
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SessionMessage {
+    #[prost(oneof = "SessionBody", tags = "1,2,3,4,5,7,8,10,11,16,17")]
+    pub body: Option<SessionBody>,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum SessionBody {
+    #[prost(message, tag = "1")]
+    Displays(Displays),
+    #[prost(message, tag = "2")]
+    Stream(StreamState),
+    #[prost(message, tag = "3")]
+    Microphone(MicrophoneState),
+    #[prost(message, tag = "4")]
+    ClipboardFiles(ClipboardPermission),
+    #[prost(message, tag = "5")]
+    Capture(CaptureControl),
+    #[prost(message, tag = "7")]
+    ReceiverStats(ReceiverStats),
+    #[prost(message, tag = "8")]
+    VideoFeedback(VideoFeedback),
+    #[prost(message, tag = "10")]
+    StreamRequest(StreamRequest),
+    #[prost(message, tag = "11")]
+    Display(DisplayRequest),
+    #[prost(message, tag = "16")]
+    MicrophonePolicy(MicrophonePolicyRequest),
+    #[prost(message, tag = "17")]
+    ControlTurn(TurnRequest),
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct MicrophoneState {
+    #[prost(int32, tag = "1")]
+    pub state: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ClipboardPermission {
+    #[prost(bool, tag = "1")]
+    pub enabled: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CaptureControl {
+    #[prost(int32, tag = "1")]
+    pub screen_id: i32,
+    #[prost(bool, tag = "2")]
+    pub start: bool,
+    #[prost(int32, optional, tag = "3")]
+    pub track: Option<i32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ReceiverStats {
+    #[prost(float, tag = "1")]
+    pub receive_fps: f32,
+    #[prost(float, tag = "2")]
+    pub decode_fps: f32,
+    #[prost(float, tag = "3")]
+    pub render_fps: f32,
+    #[prost(float, tag = "4")]
+    pub decode_delay_ms: f32,
+    #[prost(uint32, tag = "5")]
+    pub dropped_frames: u32,
+    #[prost(bool, tag = "6")]
+    pub viewer_idle: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct VideoFeedback {
+    #[prost(fixed32, tag = "1")]
+    pub ssrc: u32,
+    #[prost(uint32, tag = "2")]
+    pub epoch: u32,
+    #[prost(uint32, tag = "3")]
+    pub decoded: u32,
+    #[prost(uint32, repeated, packed = "true", tag = "4")]
+    pub ltr: Vec<u32>,
+    #[prost(bool, tag = "5")]
+    pub recover: bool,
+    #[prost(uint32, tag = "6")]
+    pub request: u32,
+    #[prost(fixed32, optional, tag = "7")]
+    pub rtp_timestamp: Option<u32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct MicrophonePolicyRequest {
+    #[prost(bool, tag = "1")]
+    pub enabled: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TurnRequest {
+    #[prost(bool, tag = "1")]
+    pub take: bool,
+    #[prost(bool, tag = "2")]
+    pub automatic: bool,
+    #[prost(bool, tag = "3")]
+    pub ask: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum Codec {
+    Unspecified = 0,
+    H264 = 1,
+    Hevc = 2,
+    Av1 = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum Quality {
+    Auto = 0,
+    Low = 1,
+    Standard = 2,
+    High = 3,
+    Ultra = 4,
+    Custom = 5,
+    Lossless = 6,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum WeakNetwork {
+    Bitrate = 0,
+    FrameRate = 1,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct StreamSettings {
+    #[prost(enumeration = "Codec", tag = "6")]
+    pub codec: i32,
+    #[prost(enumeration = "Quality", tag = "1")]
+    pub quality: i32,
+    #[prost(uint32, tag = "2")]
+    pub bitrate_kbps: u32,
+    #[prost(uint32, tag = "3")]
+    pub fps: u32,
+    #[prost(bool, tag = "4")]
+    pub chroma444: bool,
+    #[prost(bool, tag = "5")]
+    pub hdr: bool,
+    #[prost(bool, tag = "7")]
+    pub cursor: bool,
+    #[prost(enumeration = "WeakNetwork", tag = "8")]
+    pub weak_network: i32,
+    #[prost(bool, tag = "9")]
+    pub cinema: bool,
+    #[prost(uint32, optional, tag = "10")]
+    pub resolution_height: Option<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct StreamRequest {
+    #[prost(enumeration = "Quality", optional, tag = "1")]
+    pub quality: Option<i32>,
+    #[prost(uint32, optional, tag = "2")]
+    pub bitrate_kbps: Option<u32>,
+    #[prost(uint32, optional, tag = "3")]
+    pub fps: Option<u32>,
+    #[prost(bool, optional, tag = "4")]
+    pub chroma444: Option<bool>,
+    #[prost(bool, optional, tag = "5")]
+    pub hdr: Option<bool>,
+    #[prost(enumeration = "Codec", optional, tag = "6")]
+    pub codec: Option<i32>,
+    #[prost(bool, optional, tag = "7")]
+    pub cursor: Option<bool>,
+    #[prost(enumeration = "WeakNetwork", optional, tag = "8")]
+    pub weak_network: Option<i32>,
+    #[prost(bool, optional, tag = "9")]
+    pub cinema: Option<bool>,
+    #[prost(uint32, optional, tag = "10")]
+    pub resolution_height: Option<u32>,
+}
+
+impl StreamRequest {
+    pub fn apply(&self, mut settings: StreamSettings) -> StreamSettings {
+        settings.quality = self.quality.unwrap_or(settings.quality);
+        settings.bitrate_kbps = self.bitrate_kbps.unwrap_or(settings.bitrate_kbps);
+        settings.fps = self.fps.unwrap_or(settings.fps);
+        settings.chroma444 = self.chroma444.unwrap_or(settings.chroma444);
+        settings.hdr = self.hdr.unwrap_or(settings.hdr);
+        settings.codec = self.codec.unwrap_or(settings.codec);
+        settings.cursor = self.cursor.unwrap_or(settings.cursor);
+        settings.weak_network = self.weak_network.unwrap_or(settings.weak_network);
+        settings.cinema = self.cinema.unwrap_or(settings.cinema);
+        settings.resolution_height = self.resolution_height.or(settings.resolution_height);
+        settings
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct StreamState {
+    #[prost(uint64, tag = "1")]
+    pub revision: u64,
+    #[prost(message, optional, tag = "2")]
+    pub settings: Option<StreamSettings>,
+    #[prost(message, optional, tag = "3")]
+    pub limits: Option<StreamLimits>,
+    #[prost(message, repeated, tag = "4")]
+    pub tracks: Vec<TrackState>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct StreamLimits {
+    #[prost(enumeration = "Codec", repeated, tag = "1")]
+    pub codecs: Vec<i32>,
+    #[prost(bool, tag = "2")]
+    pub chroma444: bool,
+    #[prost(bool, tag = "3")]
+    pub hdr: bool,
+    #[prost(enumeration = "Quality", tag = "4")]
+    pub max_quality: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TrackState {
+    #[prost(uint32, tag = "1")]
+    pub track: u32,
+    #[prost(int32, tag = "2")]
+    pub screen: i32,
+    #[prost(enumeration = "Codec", tag = "3")]
+    pub codec: i32,
+    #[prost(bool, tag = "4")]
+    pub chroma444: bool,
+    #[prost(bool, tag = "5")]
+    pub hdr: bool,
+    #[prost(bool, tag = "6")]
+    pub bit10: bool,
+    #[prost(enumeration = "Quality", tag = "7")]
+    pub quality: i32,
+    #[prost(uint32, tag = "10")]
+    pub fps: u32,
+    #[prost(bool, tag = "11")]
+    pub hardware: bool,
+    #[prost(string, tag = "12")]
+    pub encoder: String,
+    #[prost(string, tag = "13")]
+    pub capture: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum DisplayKind {
+    Physical = 0,
+    Virtual = 1,
+    Fallback = 2,
+    Foreign = 3,
+    Exclusive = 4,
+    Camera = 5,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Displays {
+    #[prost(uint64, tag = "1")]
+    pub revision: u64,
+    #[prost(message, repeated, tag = "2")]
+    pub displays: Vec<Display>,
+    #[prost(int32, tag = "3")]
+    pub active: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Display {
+    #[prost(int32, tag = "1")]
+    pub id: i32,
+    #[prost(enumeration = "DisplayKind", tag = "2")]
+    pub kind: i32,
+    #[prost(string, tag = "3")]
+    pub name: String,
+    #[prost(bool, tag = "4")]
+    pub primary: bool,
+    #[prost(uint32, tag = "5")]
+    pub width: u32,
+    #[prost(uint32, tag = "6")]
+    pub height: u32,
+    #[prost(uint32, tag = "7")]
+    pub refresh_hz: u32,
+    #[prost(bool, tag = "8")]
+    pub hdr: bool,
+    #[prost(message, repeated, tag = "9")]
+    pub modes: Vec<Size>,
+    #[prost(message, optional, tag = "10")]
+    pub preferred: Option<Size>,
+    #[prost(message, optional, tag = "11")]
+    pub initial: Option<Size>,
+    #[prost(uint32, tag = "12")]
+    pub scale: u32,
+    #[prost(uint32, tag = "13")]
+    pub recommended_scale: u32,
+    #[prost(uint32, repeated, tag = "14")]
+    pub scales: Vec<u32>,
+    #[prost(int32, tag = "15")]
+    pub track: i32,
+    #[prost(bool, tag = "16")]
+    pub mirror: bool,
+    #[prost(uint32, tag = "17")]
+    pub quarter_turns: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct Size {
+    #[prost(uint32, tag = "1")]
+    pub width: u32,
+    #[prost(uint32, tag = "2")]
+    pub height: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DisplayRequest {
+    #[prost(oneof = "DisplayOp", tags = "1,2,3,4,5,6")]
+    pub op: Option<DisplayOp>,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum DisplayOp {
+    #[prost(message, tag = "1")]
+    SetMode(SetMode),
+    #[prost(message, tag = "2")]
+    SetScale(SetScale),
+    #[prost(message, tag = "3")]
+    AddVirtual(AddVirtual),
+    #[prost(message, tag = "4")]
+    Remove(RemoveDisplay),
+    #[prost(message, tag = "5")]
+    EnterExclusive(AddVirtual),
+    #[prost(message, tag = "6")]
+    ExitExclusive(ExitExclusive),
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SetMode {
+    #[prost(int32, tag = "1")]
+    pub id: i32,
+    #[prost(uint32, tag = "2")]
+    pub width: u32,
+    #[prost(uint32, tag = "3")]
+    pub height: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SetScale {
+    #[prost(int32, tag = "1")]
+    pub id: i32,
+    #[prost(uint32, tag = "2")]
+    pub scale: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AddVirtual {
+    #[prost(uint32, tag = "1")]
+    pub width: u32,
+    #[prost(uint32, tag = "2")]
+    pub height: u32,
+    #[prost(uint32, tag = "3")]
+    pub scale: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RemoveDisplay {
+    #[prost(int32, tag = "1")]
+    pub id: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ExitExclusive {}
+
+// ================================================== PERMISSIONS / PARTICIPANTS
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Permissions {
+    #[prost(string, repeated, tag = "1")]
+    pub grants: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Participant {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(string, tag = "2")]
+    pub nickname: String,
+    #[prost(string, tag = "3")]
+    pub device_name: String,
+    #[prost(string, tag = "4")]
+    pub relation: String,
+    #[prost(fixed32, tag = "5")]
+    pub color: u32,
+    #[prost(bool, tag = "6")]
+    pub control: bool,
+    #[prost(bool, tag = "7")]
+    pub you: bool,
+    #[prost(int64, tag = "8")]
+    pub joined_ms: i64,
+    #[prost(bool, tag = "9")]
+    pub listening: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Participants {
+    #[prost(message, repeated, tag = "1")]
+    pub participants: Vec<Participant>,
+    #[prost(uint64, tag = "2")]
+    pub controlling: u64,
+}
+
+// =================================================== ANNEX-B & RFC 7798 HEVC
+
+/// Split an Annex-B bitstream (`00 00 01` / `00 00 00 01`) into NAL slices without start codes.
+pub fn annex_b_units(data: &[u8]) -> Vec<&[u8]> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                starts.push((i, i + 3));
+                i += 3;
+                continue;
+            } else if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                starts.push((i, i + 4));
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let mut units = Vec::with_capacity(starts.len());
+    for idx in 0..starts.len() {
+        let start = starts[idx].1;
+        let end = if idx + 1 < starts.len() {
+            starts[idx + 1].0
+        } else {
+            data.len()
+        };
+        if start < end {
+            units.push(&data[start..end]);
+        }
+    }
+    units
+}
+
+/// RFC 7798 single NAL and FU (type 49) packets without DONL, matching `src/features/host/hevc.rs`.
+pub fn hevc_rtp_payloads(mtu: usize, data: &[u8]) -> Result<Vec<Bytes>> {
+    ensure!(mtu > 3, "HEVC RTP MTU too small: {mtu}");
+    let mut packets = Vec::new();
+    for nal in annex_b_units(data) {
+        ensure!(
+            nal.len() >= 2 && nal[0] & 0x80 == 0 && nal[1] & 7 != 0,
+            "invalid HEVC NAL header"
+        );
+        let kind = (nal[0] >> 1) & 63;
+        ensure!(kind < 48, "unexpected HEVC RTP aggregation/FU type {kind}");
+        if nal.len() <= mtu {
+            packets.push(Bytes::copy_from_slice(nal));
+            continue;
+        }
+        let count = (nal.len() - 2).div_ceil(mtu - 3);
+        for (index, fragment) in nal[2..].chunks(mtu - 3).enumerate() {
+            let mut packet = Vec::with_capacity(fragment.len() + 3);
+            packet.extend_from_slice(&[
+                (nal[0] & 0x81) | (49 << 1),
+                nal[1],
+                kind | if index == 0 { 0x80 } else { 0 }
+                    | if index + 1 == count { 0x40 } else { 0 },
+            ]);
+            packet.extend_from_slice(fragment);
+            packets.push(Bytes::from(packet));
+        }
+    }
+    ensure!(!packets.is_empty(), "HEVC access unit had no NAL units");
+    Ok(packets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hevc_payloads_single_and_fragmented() {
+        // Fake VPS (type 32 -> 0x40 0x01) + big IDR (type 19 -> 0x26 0x01)
+        let mut au = vec![0, 0, 0, 1, 0x40, 0x01, 1, 2, 3, 4];
+        au.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01]);
+        au.extend(std::iter::repeat_n(0xAA, 2500));
+        let pkts = hevc_rtp_payloads(1200, &au).unwrap();
+        assert_eq!(pkts.len(), 4); // 1 single VPS + 3 FU for IDR
+        assert_eq!(&pkts[0][..2], &[0x40, 0x01]);
+        assert_eq!((pkts[1][0] >> 1) & 63, 49);
+        assert_eq!(pkts[1][2] & 0xC0, 0x80); // S=1, E=0
+        assert_eq!(pkts[2][2] & 0xC0, 0x00); // S=0, E=0
+        assert_eq!(pkts[3][2] & 0xC0, 0x40); // S=0, E=1
+    }
+
+    #[test]
+    fn session_and_input_round_trip() {
+        let displays = Displays {
+            revision: 1,
+            active: 0,
+            displays: vec![Display {
+                id: 0,
+                kind: DisplayKind::Fallback as i32,
+                name: "AllinBoom Headless".into(),
+                primary: true,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                hdr: false,
+                modes: vec![Size { width: 1920, height: 1080 }],
+                preferred: Some(Size { width: 1920, height: 1080 }),
+                initial: None,
+                scale: 100,
+                recommended_scale: 100,
+                scales: vec![100],
+                track: 0,
+                mirror: false,
+                quarter_turns: 0,
+            }],
+        };
+        let frame = encode_push(
+            FrameType::Session,
+            &SessionMessage {
+                body: Some(SessionBody::Displays(displays.clone())),
+            },
+        );
+        let (hdr, body) = peer::decode(&frame).unwrap();
+        assert_eq!(hdr.frame_type(), Some(FrameType::Session));
+        assert_eq!(hdr.request_id, 0);
+        let decoded = SessionMessage::decode(body).unwrap();
+        assert_eq!(decoded.body, Some(SessionBody::Displays(displays)));
+    }
+}

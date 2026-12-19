@@ -394,6 +394,7 @@ impl StreamControlHandle {
             );
         }
         let response = state.viewer.receive_hello(received);
+        state.mouse.set_input_sas(state.peer_supports(feature::INPUT_SAS));
         if response.is_none() {
             state.mouse.set_ready(
                 state.viewer.transport_connected() && state.viewer.handshake.status().ready(),

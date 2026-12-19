@@ -46,11 +46,15 @@ pub mod flags {
 pub mod feature {
     /// Resolution, DPI and display-step requests.
     pub const DISPLAY_CONFIG: &str = "display.config";
+    pub const STREAM_RESOLUTION: &str = "stream.resolution";
     pub const DISPLAY_VIRTUAL: &str = "display.virtual";
     pub const CURSOR_PARTICIPANTS: &str = "cursor.participants";
     pub const CLIPBOARD: &str = "clipboard";
     pub const CLIPBOARD_FILES: &str = "clipboard.files";
+    pub const CLIPBOARD_FILE_LANES: &str = "clipboard.file-lanes";
     pub const FILES: &str = "files";
+    pub const FILES_DUAL_LANE: &str = "files.dual-lane";
+    pub const FILES_INDEPENDENT_LANES: &str = "files.independent-lanes";
     /// Loss recovery with long-term references: `frame-meta` RTP extension
     /// and SESSION `VideoFeedback` (`docs/protocol/rfi-ltr-brief.md`).
     pub const VIDEO_RECOVERY: &str = "video.recovery";

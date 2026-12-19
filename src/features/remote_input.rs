@@ -258,6 +258,7 @@ struct State {
     activation_generation: u64,
     waiting_for_neutral: bool,
     keyboard_platform: farwing_protocol::Platform,
+    input_sas: bool,
     accept_host_input: bool,
     queue: VecDeque<InputEvent>,
     in_flight: bool,
@@ -383,16 +384,27 @@ impl RemoteInput {
         self.lock().keyboard_platform.is_desktop()
     }
 
-    /// System commands (Ctrl+Alt+Del, lock, ...) target Windows hosts.
+    fn supports_locks_and_commands(platform: farwing_protocol::Platform) -> bool {
+        use farwing_protocol::Platform;
+        matches!(platform, Platform::Windows | Platform::Linux)
+    }
+
     pub fn supports_system_commands(&self) -> bool {
-        self.lock().keyboard_platform == farwing_protocol::Platform::Windows
+        Self::supports_locks_and_commands(self.lock().keyboard_platform)
+    }
+
+    pub fn set_input_sas(&self, supported: bool) {
+        self.lock().input_sas = supported;
     }
 
     /// Explicit viewer command, never injected into the local Windows desktop.
     pub fn system_command(&self, owner: u64, command: SystemCommand) -> Result<()> {
         let mut s = self.lock();
-        if s.keyboard_platform != farwing_protocol::Platform::Windows {
+        if !Self::supports_locks_and_commands(s.keyboard_platform) {
             bail!("{}", t().features.remote_input_system_command_windows_only);
+        }
+        if command == SystemCommand::Sas && !s.input_sas {
+            bail!("{}", t().viewer.ctrl_alt_del_unavailable);
         }
         if !s.ready || s.stopping || s.mode == MouseMode::View || s.waiting_for_neutral {
             bail!("{}", t().features.remote_input_control_off_or_keys_held);
@@ -455,7 +467,7 @@ impl RemoteInput {
     /// state changed other than through a forwarded lock key.
     pub fn sync_locks(&self, owner: u64, local: [bool; 3]) {
         let mut s = self.lock();
-        if s.keyboard_platform != farwing_protocol::Platform::Windows
+        if !Self::supports_locks_and_commands(s.keyboard_platform)
             || s.lock_model == Some(local)
             || !Self::claim(&mut s, owner)
         {
@@ -1797,17 +1809,44 @@ mod tests {
     }
 
     #[test]
-    fn desktop_hid_support_is_separate_from_windows_commands() {
+    fn linux_accepts_keyboard_locks_and_non_sas_commands() {
+        let input = active();
+        input.set_keyboard_platform(farwing_protocol::Platform::Linux);
+        assert!(input.keyboard_supported());
+        assert!(input.key(OWNER, A, true));
+        assert!(input.key(OWNER, A, false));
+        input.sync_locks(OWNER, [true, false, false]);
+        assert_eq!(lock_states(&input), [[true, false, false]]);
+        assert!(input.supports_system_commands());
+        for command in [
+            SystemCommand::Lock,
+            SystemCommand::TaskManager,
+            SystemCommand::ShowDesktop,
+            SystemCommand::TaskView,
+        ] {
+            input.system_command(OWNER, command).unwrap();
+        }
+        assert!(input.system_command(OWNER, SystemCommand::Sas).is_err());
+    }
+
+    #[test]
+    fn sas_requires_host_support() {
+        let input = active();
+        assert!(input.system_command(OWNER, SystemCommand::Sas).is_err());
+        input.set_input_sas(true);
+        input.system_command(OWNER, SystemCommand::Sas).unwrap();
+    }
+
+    #[test]
+    fn desktop_hid_support_is_separate_from_system_commands() {
         use farwing_protocol::Platform;
         let input = active();
-        for platform in [Platform::Linux, Platform::Macos] {
-            input.set_keyboard_platform(platform);
-            assert!(input.keyboard_supported());
-            assert!(input.key(OWNER, A, true));
-            assert!(input.key(OWNER, A, false));
-            assert!(!input.supports_system_commands());
-            assert!(input.system_command(OWNER, SystemCommand::Lock).is_err());
-        }
+        input.set_keyboard_platform(Platform::Macos);
+        assert!(input.keyboard_supported());
+        assert!(input.key(OWNER, A, true));
+        assert!(input.key(OWNER, A, false));
+        assert!(!input.supports_system_commands());
+        assert!(input.system_command(OWNER, SystemCommand::Lock).is_err());
         input.set_keyboard_platform(Platform::Unknown);
         assert!(!input.keyboard_supported());
         assert!(!input.key(OWNER, A, true));

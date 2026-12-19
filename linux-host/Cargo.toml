@@ -1,0 +1,76 @@
+[package]
+name = "farwing-linux-host"
+version = "0.2.2"
+edition = "2024"
+rust-version = "1.88"
+description = "Farwing Linux ARM64 RK3588 Hardware-Accelerated Host (Wayland + RGA + RKMPP)"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "farwing-linux-host"
+path = "src/main.rs"
+
+[dependencies]
+farwing-protocol = { path = "../crates/protocol", features = ["peer", "crypto"] }
+farwing-rtc-wire = { path = "../crates/rtc-wire" }
+webrtc = { path = "../vendor/webrtc" }
+webrtc-util = { version = "=0.17.2", default-features = false, features = ["conn"] }
+webrtc-sctp = "=0.17.2"
+kcp = { path = "../vendor/kcp" }
+
+anyhow = "1.0"
+async-trait = "0.1"
+base64 = "0.22.1"
+bytes = "1.11.1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4.6", features = ["derive"] }
+drm-fourcc = "2.2"
+futures-util = "0.3"
+gbm = "0.18"
+hex = "0.4"
+libc = "0.2"
+memmap2 = "0.9"
+prost = "0.14"
+rand = "0.9"
+rcgen = "0.13"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "gzip"] }
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+socket2 = "0.6"
+tokio = { version = "1.49", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util", "process"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2.5"
+uuid = { version = "1.18", features = ["v4"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[build-dependencies]
+cc = "1.2"
+
+[patch.crates-io]
+dtls = { path = "../vendor/dtls" }
+interceptor = { path = "../vendor/interceptor" }
+rtcp = { path = "../vendor/rtcp" }
+turn = { path = "../vendor/turn" }
+webrtc-ice = { path = "../vendor/webrtc-ice" }
+webrtc-sctp = { path = "../vendor/webrtc-sctp" }
+webrtc-srtp = { path = "../vendor/webrtc-srtp" }
+webrtc-util = { path = "../vendor/webrtc-util" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"
