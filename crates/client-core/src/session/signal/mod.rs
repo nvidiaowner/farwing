@@ -14,6 +14,8 @@ use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::time::timeout;
 #[cfg(feature = "controller")]
+pub mod access_probe;
+#[cfg(feature = "controller")]
 mod controller;
 #[cfg(feature = "controller")]
 pub mod driver;

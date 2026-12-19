@@ -9,9 +9,9 @@
 //! ten minutes. A monitor task probes at start-up and after network changes;
 //! sessions only read the cache (see `Discovery::current`).
 use super::stun::{self, CHANGE_IP, CHANGE_PORT, Reply};
-use super::{Behavior, NatInfo, Network};
+use super::{Behavior, LocalNat, NatInfo, NatMapping, Network};
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,8 +29,6 @@ const RETRANSMITS: [Duration; 3] = [
     Duration::from_millis(500),
     Duration::from_millis(1000),
 ];
-/// Larger steps are treated as random allocation.
-const MAX_PORT_DELTA: i32 = 64;
 /// Mapping test destinations besides the primary endpoint.
 const MAX_MAPPING_TARGETS: usize = 5;
 
@@ -62,20 +60,39 @@ pub(super) struct Observations {
 /// Classify a probe. Where the server cannot separate two classes, the less
 /// permissive one is reported (e.g. APDM without a port test, ADF when
 /// change-IP is unavailable); prediction treats both members alike.
-pub(super) fn classify(observations: &Observations) -> NatInfo {
+pub(super) fn classify(observations: &Observations) -> LocalNat {
     let mapping = mapping(observations);
-    NatInfo {
-        mapping,
-        filtering: filtering(observations),
-        port_delta: if matches!(
+    let mut result = LocalNat {
+        info: NatInfo {
             mapping,
-            Behavior::AddressDependent | Behavior::AddressAndPortDependent
-        ) {
-            port_delta(&observations.mappings)
-        } else {
-            0
+            filtering: filtering(observations),
+            ..Default::default()
         },
+        ..Default::default()
+    };
+    if mapping.dependent() {
+        // A carrier may alternate public IPs on one socket. Preserve creation
+        // order within each egress; never subtract ports from unrelated pools.
+        let mut ports = BTreeMap::<Ipv4Addr, Vec<u16>>::new();
+        for (_, mapped) in &observations.mappings {
+            if let SocketAddr::V4(addr) = mapped {
+                let observed = ports.entry(*addr.ip()).or_default();
+                if !observed.contains(&addr.port()) {
+                    observed.push(addr.port());
+                }
+            }
+        }
+        let single = ports.len() == 1;
+        for (ip, samples) in ports {
+            if let Some(step) = NatMapping::port_step(&samples) {
+                result.steps.insert(ip, step);
+                if single {
+                    result.info.port_delta = step;
+                }
+            }
+        }
     }
+    result
 }
 
 fn mapping(observations: &Observations) -> Behavior {
@@ -124,30 +141,6 @@ fn filtering(observations: &Observations) -> Behavior {
         (_, Some(Received)) => Behavior::AddressDependent,
         (_, Some(Silent)) | (Some(Silent), _) => Behavior::AddressAndPortDependent,
         _ => Behavior::Unknown,
-    }
-}
-
-/// The step between consecutive new mappings, when at least two steps agree
-/// and all mappings share one external IP.
-fn port_delta(mappings: &[(SocketAddr, SocketAddr)]) -> i32 {
-    let mut distinct: Vec<SocketAddr> = Vec::new();
-    for (_, mapped) in mappings {
-        if !distinct.contains(mapped) {
-            distinct.push(*mapped);
-        }
-    }
-    if distinct.len() < 3 || distinct.iter().any(|m| m.ip() != distinct[0].ip()) {
-        return 0;
-    }
-    let steps: Vec<i32> = distinct
-        .windows(2)
-        .map(|pair| i32::from(pair[1].port()) - i32::from(pair[0].port()))
-        .collect();
-    let step = steps[0];
-    if step != 0 && step.abs() <= MAX_PORT_DELTA && steps.iter().all(|s| *s == step) {
-        step
-    } else {
-        0
     }
 }
 
@@ -296,7 +289,7 @@ async fn resolve(entries: &[String]) -> Vec<SocketAddr> {
     endpoints
 }
 
-async fn discover(network: Network, entries: &[String]) -> Result<NatInfo> {
+async fn discover(network: Network, entries: &[String]) -> Result<LocalNat> {
     let endpoints = resolve(entries).await;
     anyhow::ensure!(
         !endpoints.is_empty(),
@@ -305,9 +298,9 @@ async fn discover(network: Network, entries: &[String]) -> Result<NatInfo> {
     let observations = probe(network.local, &endpoints).await?;
     let result = classify(&observations);
     tracing::info!(
-        mapping = result.mapping.token(),
-        filtering = result.filtering.token(),
-        port_delta = result.port_delta,
+        mapping = result.info.mapping.token(),
+        filtering = result.info.filtering.token(),
+        port_delta = result.info.port_delta,
         endpoints = endpoints.len(),
         mappings = observations.mappings.len(),
         "NAT behaviour discovered"
@@ -317,16 +310,16 @@ async fn discover(network: Network, entries: &[String]) -> Result<NatInfo> {
 
 #[derive(Default)]
 struct State {
-    entries: HashMap<Network, (NatInfo, Instant)>,
+    entries: HashMap<Network, (LocalNat, Instant)>,
     probing: Option<Network>,
 }
 
 impl State {
-    fn fresh(&self, network: &Network) -> Option<NatInfo> {
+    fn fresh(&self, network: &Network) -> Option<LocalNat> {
         self.entries
             .get(network)
             .filter(|(_, expires)| Instant::now() < *expires)
-            .map(|(info, _)| *info)
+            .map(|(info, _)| info.clone())
     }
 }
 
@@ -363,14 +356,14 @@ impl Discovery {
     }
 
     /// A fresh result for the current network, without waiting.
-    pub(super) fn cached(&self) -> Option<NatInfo> {
+    pub(super) fn cached(&self) -> Option<LocalNat> {
         let network = (self.route)()?;
         self.state().fresh(&network)
     }
 
     /// A fresh result for the current network. Waits at most `budget` for a
     /// probe already in progress; otherwise requests one and returns `None`.
-    pub(super) async fn current(&self, budget: Duration) -> Option<NatInfo> {
+    pub(super) async fn current(&self, budget: Duration) -> Option<LocalNat> {
         let network = (self.route)()?;
         let deadline = tokio::time::Instant::now() + budget;
         loop {
@@ -419,7 +412,7 @@ impl Monitor<'_> {
             Ok(info) => (info, Instant::now() + CACHE_TTL),
             Err(error) => {
                 tracing::debug!(error = %format!("{error:#}"), "NAT discovery unavailable");
-                (NatInfo::default(), Instant::now() + FAILURE_TTL)
+                (LocalNat::default(), Instant::now() + FAILURE_TTL)
             }
         };
         {
@@ -562,13 +555,14 @@ mod tests {
             (AddressAndPortDependent, AddressAndPortDependent, 1, 1),
             (AddressAndPortDependent, AddressAndPortDependent, 4, 4),
         ] {
-            let result = classify(&nat(mapping, filtering, step).run(&full()));
+            let result = classify(&nat(mapping, filtering, step).run(&full())).info;
             assert_eq!(
                 result,
                 NatInfo {
                     mapping,
                     filtering,
-                    port_delta: expected_delta
+                    port_delta: expected_delta,
+                    ..Default::default()
                 },
                 "{mapping:?}/{filtering:?}/{step}"
             );
@@ -579,14 +573,16 @@ mod tests {
     fn single_ip_two_ports() {
         let endpoints = vec![sa("198.51.100.1:3478"), sa("198.51.100.1:3479")];
         // EIM and ADM look alike without a second IP.
-        let result = classify(&nat(EndpointIndependent, EndpointIndependent, 1).run(&endpoints));
+        let result =
+            classify(&nat(EndpointIndependent, EndpointIndependent, 1).run(&endpoints)).info;
         assert_eq!(result.mapping, Unknown);
         // Change-IP is unavailable (420): a passing port change reports ADF.
         assert_eq!(result.filtering, AddressDependent);
-        let result = classify(&nat(AddressDependent, AddressDependent, 1).run(&endpoints));
+        let result = classify(&nat(AddressDependent, AddressDependent, 1).run(&endpoints)).info;
         assert_eq!(result.mapping, Unknown);
         let result =
-            classify(&nat(AddressAndPortDependent, AddressAndPortDependent, 1).run(&endpoints));
+            classify(&nat(AddressAndPortDependent, AddressAndPortDependent, 1).run(&endpoints))
+                .info;
         assert_eq!(result.mapping, AddressAndPortDependent);
         assert_eq!(result.filtering, AddressAndPortDependent);
         // Two mappings: one step is not a consistent delta.
@@ -596,22 +592,24 @@ mod tests {
     #[test]
     fn two_ips_one_port() {
         let endpoints = vec![sa("198.51.100.1:3478"), sa("198.51.100.2:3478")];
-        let result = classify(&nat(EndpointIndependent, AddressDependent, 1).run(&endpoints));
+        let result = classify(&nat(EndpointIndependent, AddressDependent, 1).run(&endpoints)).info;
         assert_eq!(result.mapping, EndpointIndependent);
         // Neither alternate port exists: filtering cannot be tested.
         assert_eq!(result.filtering, Unknown);
         // Dependent on the IP, port dependence untested: the stricter class.
-        let result = classify(&nat(AddressDependent, AddressAndPortDependent, 1).run(&endpoints));
+        let result =
+            classify(&nat(AddressDependent, AddressAndPortDependent, 1).run(&endpoints)).info;
         assert_eq!(result.mapping, AddressAndPortDependent);
     }
 
     #[test]
     fn single_endpoint_and_no_response() {
         let one = vec![sa("198.51.100.1:3478")];
-        let result = classify(&nat(AddressAndPortDependent, AddressAndPortDependent, 1).run(&one));
+        let result =
+            classify(&nat(AddressAndPortDependent, AddressAndPortDependent, 1).run(&one)).info;
         assert_eq!(result.mapping, Unknown);
         assert_eq!(result.filtering, Unknown);
-        assert_eq!(classify(&Observations::default()), NatInfo::default());
+        assert_eq!(classify(&Observations::default()).info, NatInfo::default());
     }
 
     #[test]
@@ -623,28 +621,49 @@ mod tests {
             change_both: Some(Change::Received),
             change_port: Some(Change::Received),
         };
-        let result = classify(&observations);
+        let result = classify(&observations).info;
         assert_eq!(result.mapping, EndpointIndependent);
         assert_eq!(result.filtering, EndpointIndependent);
     }
 
     #[test]
     fn port_delta_needs_agreeing_steps() {
-        let server = sa("198.51.100.1:3478");
-        let at = |port: u16| {
-            (
-                server,
-                SocketAddr::new("203.0.113.7".parse().unwrap(), port),
-            )
-        };
-        assert_eq!(port_delta(&[at(100), at(102), at(104), at(106)]), 2);
-        assert_eq!(port_delta(&[at(106), at(104), at(102)]), -2);
-        assert_eq!(port_delta(&[at(100), at(102), at(105)]), 0);
-        assert_eq!(port_delta(&[at(100), at(102)]), 0);
-        assert_eq!(port_delta(&[at(100), at(300), at(500)]), 0);
-        // Mappings on different external IPs (paired pooling off).
-        let other = (server, sa("203.0.113.8:102"));
-        assert_eq!(port_delta(&[at(100), other, at(104)]), 0);
+        assert_eq!(NatMapping::port_step(&[100, 102, 104, 106]), Some(2));
+        assert_eq!(NatMapping::port_step(&[106, 104, 102]), Some(-2));
+        assert_eq!(NatMapping::port_step(&[100, 102, 105]), None);
+        assert_eq!(NatMapping::port_step(&[100, 102]), None);
+        assert_eq!(NatMapping::port_step(&[100, 300, 500]), None);
+        assert_eq!(NatMapping::port_step(&[100, 100, 100]), None);
+    }
+
+    #[test]
+    fn alternating_egresses_keep_independent_signed_steps() {
+        let mut observations = Observations::default();
+        for (i, mapped) in [
+            "203.0.113.7:40000",
+            "203.0.113.8:50006",
+            "203.0.113.7:40002",
+            "203.0.113.8:50003",
+            "203.0.113.7:40004",
+            "203.0.113.8:50000",
+        ]
+        .iter()
+        .enumerate()
+        {
+            observations
+                .mappings
+                .push((sa(&format!("198.51.100.1:{}", 3478 + i)), sa(mapped)));
+        }
+        let result = classify(&observations);
+        assert_eq!(result.info.port_delta, 0);
+        assert_eq!(result.steps[&Ipv4Addr::new(203, 0, 113, 7)], 2);
+        assert_eq!(result.steps[&Ipv4Addr::new(203, 0, 113, 8)], -3);
+
+        // A duplicate is not evidence of another allocation.
+        observations.mappings[5].1 = observations.mappings[1].1;
+        let result = classify(&observations);
+        assert_eq!(result.info.port_delta, 0);
+        assert_eq!(result.steps.len(), 1);
     }
 
     #[test]
@@ -690,7 +709,7 @@ mod tests {
         assert_eq!(discovery.current(Duration::ZERO).await, None);
 
         monitor.refresh(async { Ok(Vec::new()) }).await;
-        assert_eq!(discovery.cached(), Some(NatInfo::default()));
+        assert_eq!(discovery.cached(), Some(LocalNat::default()));
         drop(monitor);
 
         let mut next = discovery.monitor().unwrap();
@@ -698,7 +717,7 @@ mod tests {
             .await;
         assert_eq!(
             discovery.current(Duration::ZERO).await,
-            Some(NatInfo::default())
+            Some(LocalNat::default())
         );
     }
 
@@ -729,8 +748,8 @@ mod tests {
         assert_eq!(observations.change_port, Some(Change::Unsupported));
         let result = classify(&observations);
         // The mapped address equals the local one: no NAT.
-        assert_eq!(result.mapping, EndpointIndependent);
-        assert_eq!(result.filtering, Unknown);
+        assert_eq!(result.info.mapping, EndpointIndependent);
+        assert_eq!(result.info.filtering, Unknown);
 
         let discovery = Discovery::new(|| {
             Some(Network {

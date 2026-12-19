@@ -1,6 +1,8 @@
 //! ICE candidate lines derived from real ones: predicted remote srflx ports
 //! and the srflx candidate of a gateway port mapping. Both keep the source
 //! candidate's foundation, generation, network-id/cost and ufrag fields.
+use super::{PREDICTED_PORTS, parse_delta};
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 
@@ -47,6 +49,39 @@ impl<'a> Fields<'a> {
         self.address.parse().ok()
     }
 
+    fn extension(&self, name: &str) -> Option<&str> {
+        self.extensions
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| *value)
+    }
+
+    fn step(&self, default: i32) -> Option<i32> {
+        if self.kind != "srflx" || self.component != "1" {
+            return None;
+        }
+        let step = self.extension("fw-step").map_or(default, parse_delta);
+        (step != 0).then_some(step)
+    }
+
+    fn next_port(&self, step: i32, k: u16) -> Option<u16> {
+        u16::try_from(i32::from(self.port) + step * i32::from(k))
+            .ok()
+            .filter(|port| *port >= 1024)
+    }
+
+    fn prediction(&self, port: u16, k: u16) -> String {
+        let priority = self.priority.saturating_sub(u32::from(k) << 8);
+        self.render(
+            self.foundation,
+            self.kind,
+            self.address,
+            port,
+            priority,
+            None,
+        )
+    }
+
     /// The line with another type, address, port and priority. Related
     /// address fields are replaced by `related`.
     fn render(
@@ -87,29 +122,59 @@ pub(super) fn predicted(
     let Some(fields) = Fields::parse(&candidate.candidate) else {
         return Vec::new();
     };
-    if delta == 0 || fields.kind != "srflx" || fields.udp_v4().is_none() {
+    let Some(step) = fields.step(delta).filter(|_| fields.udp_v4().is_some()) else {
         return Vec::new();
-    }
-    (1..=i32::from(count))
+    };
+    (1..=count)
         .filter_map(|k| {
-            let port = u16::try_from(i32::from(fields.port) + delta * k)
-                .ok()
-                .filter(|port| *port >= 1024)?;
-            let priority = fields.priority.saturating_sub((k as u32) << 8);
-            let line = fields.render(
-                fields.foundation,
-                fields.kind,
-                fields.address,
-                port,
-                priority,
-                None,
-            );
+            let port = fields.next_port(step, k)?;
             Some(RTCIceCandidateInit {
-                candidate: line,
+                candidate: fields.prediction(port, k),
                 ..candidate.clone()
             })
         })
         .collect()
+}
+
+pub(super) fn srflx_ip(candidate: &str) -> Option<Ipv4Addr> {
+    let fields = Fields::parse(candidate)?;
+    (fields.kind == "srflx").then(|| fields.udp_v4()).flatten()
+}
+
+/// Check the nearest successor of each mapping before trying the next
+/// distance. Repeated SDP sections and already gathered ports cost no checks.
+pub(super) fn sdp_predictions(sdp: &str, delta: i32) -> Vec<RTCIceCandidateInit> {
+    let mut seen = HashSet::new();
+    let mut sources = Vec::new();
+    for line in sdp.lines().filter(|line| line.starts_with("a=candidate:")) {
+        let Some(fields) = Fields::parse(line) else {
+            continue;
+        };
+        let Some(ip) = fields.udp_v4() else { continue };
+        if fields.component != "1" || !seen.insert((ip, fields.port)) || fields.kind != "srflx" {
+            continue;
+        }
+        if let Some(step) = fields.step(delta) {
+            sources.push((ip, fields, step));
+        }
+    }
+    let mut predictions = Vec::new();
+    for k in 1..=PREDICTED_PORTS {
+        for (ip, fields, step) in &sources {
+            if let Some(port) = fields.next_port(*step, k)
+                && seen.insert((*ip, port))
+            {
+                predictions.push(RTCIceCandidateInit {
+                    candidate: fields.prediction(port, k),
+                    ..Default::default()
+                });
+                if predictions.len() == usize::from(PREDICTED_PORTS) {
+                    return predictions;
+                }
+            }
+        }
+    }
+    predictions
 }
 
 /// The address of a UDP/IPv4 candidate of type `kind` (`host`, `srflx`).

@@ -109,6 +109,20 @@ pub enum NatMapping {
     Random,
 }
 
+impl NatMapping {
+    /// A port step must be supported by at least two consecutive differences.
+    /// Callers group by socket and public IP before comparing ports.
+    pub fn port_step(ports: &[u16]) -> Option<i32> {
+        let [first, second, _, ..] = ports else { return None };
+        let step = i32::from(*second) - i32::from(*first);
+        (step != 0 && step.abs() <= Self::MAX_STEP
+            && ports[1..].windows(2).all(|p| i32::from(p[1]) - i32::from(p[0]) == step))
+            .then_some(step)
+    }
+
+    pub const MAX_STEP: i32 = 64;
+}
+
 struct Allocation {
     generation: u32,
     session: Weak<AllocationSession>,
@@ -173,7 +187,11 @@ impl Group {
         server_count: usize,
         measured: NatMapping,
     ) -> Self {
+        // One base socket can have several public IPs. A single linear
+        // probe train would then extrapolate across unrelated NAT pools.
+        let mixed = candidates.windows(2).any(|pair| pair[0].addr().ip() != pair[1].addr().ip());
         let (kind, step) = match measured {
+            NatMapping::Unknown | NatMapping::Linear(_) if mixed => (NatKind::Unknown, 0),
             NatMapping::Unknown => return Self::guess(candidates, server_count),
             NatMapping::Cone => (NatKind::Cone, 0),
             NatMapping::Linear(step) => (NatKind::Linear, step as u16),
@@ -201,14 +219,11 @@ impl Group {
             2 => NatKind::Random,
             _ => {
                 candidates.sort_by_key(|candidate| candidate.port());
-                step = candidates[1].port() - candidates[0].port();
-                if candidates
-                    .windows(2)
-                    .all(|pair| pair[1].port() - pair[0].port() == step)
-                {
+                let ports: Vec<_> = candidates.iter().map(|c| c.port()).collect();
+                if let Some(delta) = NatMapping::port_step(&ports) {
+                    step = delta as u16;
                     NatKind::Linear
                 } else {
-                    step = 0;
                     NatKind::Random
                 }
             }
@@ -338,6 +353,15 @@ impl Coordinator {
             };
             coordinator.analyze(credentials).await;
         });
+    }
+
+    pub(super) async fn retry(self: &Arc<Self>, agent: &AgentInternal) {
+        let generation = self.latest.lock().expect("punch allocation poisoned")
+            .as_ref().map(|allocation| allocation.generation);
+        let Some(generation) = generation else { return; };
+        if let Some(snapshot) = agent.credentials_for_generation(generation).await {
+            self.analyze(snapshot).await;
+        }
     }
 
     async fn analyze(self: &Arc<Self>, snapshot: crate::candidate::IceCredentials) {

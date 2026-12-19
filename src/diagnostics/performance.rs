@@ -27,6 +27,8 @@ pub struct PerformanceSnapshot {
     /// Remote new-picture markers counted at successful presentation.
     pub actual_fps: f64,
     pub current_delay_ms: Option<f64>,
+    /// External access reference, separate from the session RTT.
+    pub baidu_rtt_ms: Option<u32>,
     /// HUD frame delay: host capture to presentation here, averaged over
     /// the last second; where the capture time is not known yet, interval
     /// processing + interval sending + measured RTT.
@@ -207,6 +209,7 @@ struct PerformanceInner {
     marked_rendered_frames: AtomicU64,
     presentation_started: AtomicBool,
     current_delay_micros: AtomicU64,
+    baidu_rtt_ms: AtomicU64,
     current_delay_observed_micros: AtomicU64,
     presentation_epoch: AtomicU64,
     /// When the last new picture was shown (µs after `started_at`, 0: none).
@@ -818,6 +821,7 @@ impl PerformanceMonitor {
                 marked_rendered_frames: AtomicU64::new(0),
                 presentation_started: AtomicBool::new(false),
                 current_delay_micros: AtomicU64::new(u64::MAX),
+                baidu_rtt_ms: AtomicU64::new(u64::MAX),
                 current_delay_observed_micros: AtomicU64::new(u64::MAX),
                 presentation_epoch: AtomicU64::new(0),
                 last_picture_micros: AtomicU64::new(0),
@@ -1121,6 +1125,10 @@ impl PerformanceMonitor {
         self.inner
             .presentation_queue_peak_frames
             .fetch_max(frames, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_baidu_rtt(&self, ms: Option<u32>) {
+        self.inner.baidu_rtt_ms.store(ms.map_or(u64::MAX, u64::from), Ordering::Relaxed);
     }
 
     pub(crate) fn set_current_delay(&self, delay: Option<(Duration, Instant)>) {
@@ -1511,6 +1519,7 @@ impl PerformanceMonitor {
             frame_delay_ms,
             frame_delay_buffer_ms,
             current_delay_ms: optional_millis(common.current_delay_micros.load(Ordering::Relaxed)),
+            baidu_rtt_ms: u32::try_from(common.baidu_rtt_ms.load(Ordering::Relaxed)).ok(),
             packet_loss_percent: rates.packet_loss_percent,
             unrepaired_loss_percent: rates.unrepaired_loss_percent,
             lost_packets: self

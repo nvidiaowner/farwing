@@ -121,6 +121,7 @@ struct Inner {
     credit: Mutex<HashMap<u32, Credit>>,
     credit_changed: Notify,
     pending: Mutex<HashMap<u32, Pending>>,
+    last_read: Mutex<Option<std::time::Instant>>,
     reassembly: Mutex<peer::Reassembly>,
     error: Mutex<Option<String>>,
     file_offers: Option<mpsc::Sender<FileOffer>>,
@@ -254,6 +255,7 @@ impl Clipboard {
             credit: Mutex::new(HashMap::new()),
             credit_changed: Notify::new(),
             pending: Mutex::new(HashMap::new()),
+            last_read: Mutex::new(None),
             reassembly: Mutex::new(peer::Reassembly::new(wire::MAX_MESSAGE)),
             error: Mutex::new(None),
             file_offers,
@@ -297,6 +299,11 @@ impl Clipboard {
     pub(crate) fn delivery_allowed(&self, epoch: u64) -> bool {
         epoch == CLEANUP || (epoch == self.epoch() && self.0.valid(epoch))
     }
+    pub(crate) fn reading(&self) -> bool {
+        // Cover the ICE loss window after the last block, including inline reads.
+        lock(&self.0.last_read).is_some_and(|at| at.elapsed() < Duration::from_secs(10))
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             enabled: self.0.enabled.load(Ordering::Acquire),
@@ -713,6 +720,7 @@ impl Inner {
                     credit.spend(end - stream.offset)?;
                 }
                 send(stream.epoch, peer::message(FrameType::Transfer, &chunk)).await?;
+                *lock(&self.last_read) = Some(std::time::Instant::now());
                 stream.offset = end;
                 sent += 1;
                 if chunk.last {
@@ -756,6 +764,7 @@ impl Inner {
                     self.refuse(id, code, reason);
                     return Ok(());
                 }
+                self.note_read(&body);
                 match &self.backend {
                     Backend::Native => native::post(native::Command::Request(
                         Arc::downgrade(self),
@@ -804,6 +813,7 @@ impl Inner {
             return Ok(false);
         };
         waiter.touch();
+        *lock(&self.last_read) = Some(std::time::Instant::now());
         match incoming.chunk(&chunk) {
             Progress::Abort(error) => {
                 let p = pending.remove(&id).unwrap();
@@ -832,7 +842,14 @@ impl Inner {
         }
         Ok(true)
     }
+    fn note_read(&self, body: &Body) {
+        if matches!(body, Body::ReadFile(_) | Body::Fetch(_)) {
+            *lock(&self.last_read) = Some(std::time::Instant::now());
+        }
+    }
+
     fn begin(&self, epoch: u64, expect: Expect, body: Body) -> Result<(u32, Arc<Waiter>)> {
+        self.note_read(&body);
         let id = self.next_request();
         let waiter = Waiter::new();
         {

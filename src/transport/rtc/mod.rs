@@ -1,5 +1,6 @@
 //! Client adapters for the common RTC connection and its media tracks.
 
+pub(crate) mod access_probe;
 pub(crate) mod forward;
 mod peer;
 mod statistics;

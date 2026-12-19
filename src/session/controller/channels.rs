@@ -60,7 +60,13 @@ pub(super) async fn connect(
             tracing::warn!(label = channel.label(), "ignored a data channel opened by the host");
             Box::pin(async {})
         }));
-        Ok(DataChannels::bind(core, channels, performance, profile))
+        let channels = DataChannels::bind(core, channels, performance.clone(), profile);
+        channels.workers.spawn(crate::transport::rtc::access_probe::sample(
+            performance,
+            Arc::clone(&core.connection),
+            channels.stream_control.clipboard().clone(),
+        ));
+        Ok(channels)
     })
     .await
 }

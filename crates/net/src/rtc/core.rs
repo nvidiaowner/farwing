@@ -111,8 +111,8 @@ impl ConnectionCore {
         let mapped = emit.clone();
         let publish_mapped: nat::Emit = Arc::new(move |candidate| mapped(Some(candidate)));
         self.connection.on_ice_candidate(Box::new(move |candidate| {
-            let candidate = candidate.and_then(|c| c.to_json().ok());
-            if let Some(c) = &candidate {
+            let mut candidate = candidate.and_then(|c| c.to_json().ok());
+            if let Some(c) = &mut candidate {
                 nat.local_candidate(c, &publish_mapped);
             }
             emit(candidate);
@@ -138,7 +138,7 @@ impl ConnectionCore {
             .await
             .context("install SDP offer")?;
         apply_application_attributes_for_role(&mut wire, streams, Some(FCT_VERSION))?;
-        nat::insert_attribute(&mut wire, &self.nat.attribute());
+        self.nat.advertise(&mut wire);
         Ok(wire)
     }
 
@@ -159,7 +159,7 @@ impl ConnectionCore {
             .context("missing local SDP answer")?
             .sdp;
         apply_application_attributes_for_role(&mut wire, streams, mixed_kcp)?;
-        nat::insert_attribute(&mut wire, &self.nat.attribute());
+        self.nat.advertise(&mut wire);
         Ok(wire)
     }
 
@@ -179,11 +179,7 @@ impl ConnectionCore {
         {
             tracing::debug!(%error, "probe punching plan not handed to ICE");
         }
-        for predicted in self.nat.sdp_predictions(sdp) {
-            if let Err(error) = self.connection.add_ice_candidate(predicted).await {
-                tracing::debug!(%error, "discarded predicted remote ICE candidate");
-            }
-        }
+        nat::add_predictions(&self.connection, self.nat.sdp_predictions(sdp)).await;
     }
 
     /// Install a remote candidate, then any predicted ports for it.
@@ -193,17 +189,7 @@ impl ConnectionCore {
             .add_ice_candidate(candidate)
             .await
             .context("install remote ICE candidate")?;
-        if !predicted.is_empty() {
-            tracing::debug!(
-                count = predicted.len(),
-                "adding predicted remote srflx candidates"
-            );
-        }
-        for predicted in predicted {
-            if let Err(error) = self.connection.add_ice_candidate(predicted).await {
-                tracing::debug!(%error, "discarded predicted remote ICE candidate");
-            }
-        }
+        nat::add_predictions(&self.connection, predicted).await;
         Ok(())
     }
 
