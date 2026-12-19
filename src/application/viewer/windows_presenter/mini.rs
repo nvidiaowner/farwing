@@ -147,7 +147,7 @@ pub(in crate::application::viewer) fn show(ui: &mut egui::Ui) -> MiniAction {
             .movable(false)
             .show(&ctx, |ui| {
                 egui::Frame::popup(ui.style())
-                    .fill(theme::BG)
+                    .fill(theme::bg_color())
                     .corner_radius(theme::PANEL_RADIUS)
                     .inner_margin(egui::Margin::same(4))
                     .show(ui, |ui| {
@@ -163,6 +163,36 @@ pub(in crate::application::viewer) fn show(ui: &mut egui::Ui) -> MiniAction {
             });
     }
     action
+}
+
+#[test]
+fn mini_controls_follow_the_saved_theme_on_refresh() {
+    let ctx = egui::Context::default();
+    let light = crate::product::local_data_dir().unwrap().join("light-theme").is_file();
+    ctx.set_theme(if light { egui::Theme::Dark } else { egui::Theme::Light });
+    assert!(theme::refresh(&ctx));
+    assert_eq!(ctx.global_style().visuals.dark_mode, !light);
+    assert!(!theme::refresh(&ctx));
+
+    let mut painted = false;
+    for time in [0.0, 1.0] {
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 225.))),
+                events: vec![egui::Event::PointerMoved(egui::pos2(380., 20.))],
+                ..Default::default()
+            },
+            |ui| { show(ui); },
+        );
+        frame.textures_delta.clear();
+        for primitive in ctx.tessellate(frame.shapes, frame.pixels_per_point) {
+            if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                painted |= mesh.vertices.iter().any(|vertex| vertex.color == theme::bg_color());
+            }
+        }
+    }
+    assert!(painted);
 }
 
 fn placement(

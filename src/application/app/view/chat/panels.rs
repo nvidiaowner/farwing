@@ -5,7 +5,7 @@ use super::{ChatUi, Panel};
 use crate::features::chat::ChatService;
 use crate::features::chat::state::{Answer, ChatState};
 use crate::i18n::t;
-use crate::ui::theme::{HOVER, LINE, MUTED, TEXT};
+use crate::ui::theme::{hover_color, line_color, muted_color, text_color};
 use egui::{Rect, RichText, Sense, Stroke, vec2};
 use farwing_protocol::chat::{Channel, GroupState, Id, Member, Message, Notify, Status};
 use reqwest::Method;
@@ -25,15 +25,15 @@ pub(crate) fn bytes(n: u64) -> String {
 
 fn panel_header(ui: &mut egui::Ui, glyph: Glyph, title: &str) -> bool {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
-    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, LINE));
+    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, line_color()));
     let mut close = false;
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)),
         |ui| {
             let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-            parts::paint_glyph(ui.painter(), r, glyph, MUTED);
+            parts::paint_glyph(ui.painter(), r, glyph, muted_color());
             ui.add_space(6.0);
-            ui.label(RichText::new(title).strong().color(TEXT));
+            ui.label(RichText::new(title).strong().color(text_color()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 close = parts::glyph_button(ui, Glyph::Cross, t().common.close, false).clicked();
             });
@@ -83,7 +83,7 @@ pub(super) fn members(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, 
                     let status = state.presences.get(&m.user.user_id).copied();
                     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
                     if response.hovered() {
-                        ui.painter().rect_filled(rect, 5.0, HOVER);
+                        ui.painter().rect_filled(rect, 5.0, hover_color());
                     }
                     let fade = !online(m);
                     let a = Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), vec2(30.0, 30.0));
@@ -93,7 +93,7 @@ pub(super) fn members(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, 
                         .iter()
                         .filter(|r| m.roles.contains(&r.id) && r.color != 0)
                         .max_by_key(|r| r.position)
-                        .map_or(TEXT, |r| parts::rgb(r.color));
+                        .map_or(text_color(), |r| parts::rgb(r.color));
                     let color = if fade { color.gamma_multiply(0.45) } else { color };
                     let mut name = parts::display_name(&m.user, &m.nickname);
                     if g.group.owner_id == m.user.user_id {
@@ -115,7 +115,7 @@ fn result_card(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, chat_ui
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             parts::avatar(ui, chat, &m.author, 22.0, None);
-            ui.label(RichText::new(parts::display_name(&m.author, "")).strong().color(TEXT));
+            ui.label(RichText::new(parts::display_name(&m.author, "")).strong().color(text_color()));
             ui.label(parts::muted(parts::time_text(m.created_at)));
             if let Some((c, _, d)) = state.channel(m.channel_id) {
                 let where_ = match d {
@@ -231,7 +231,7 @@ pub(super) fn search(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState, c
             });
         });
     });
-    ui.painter().hline(ui.max_rect().x_range(), ui.cursor().min.y, Stroke::new(1.0, LINE));
+    ui.painter().hline(ui.max_rect().x_range(), ui.cursor().min.y, Stroke::new(1.0, line_color()));
     if run && (!chat_ui.search_query.trim().is_empty() || chat_ui.search_files) {
         let mut q = format!("q={}", crate::features::chat::service::urlencode(chat_ui.search_query.trim()));
         if chat_ui.search_files {
@@ -320,7 +320,7 @@ pub(super) fn user_card(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState
                     }
                     ui.vertical(|ui| {
                         let name = known.as_ref().map_or_else(|| t().chat.unknown_user.to_owned(), |u| parts::display_name(u, member.as_ref().map_or("", |m| m.nickname.as_str())));
-                        ui.label(RichText::new(name).size(15.0).strong().color(TEXT));
+                        ui.label(RichText::new(name).size(15.0).strong().color(text_color()));
                         if let Some(u) = &known {
                             ui.label(parts::muted(&u.username));
                         }
@@ -332,7 +332,7 @@ pub(super) fn user_card(ui: &mut egui::Ui, chat: &ChatService, state: &ChatState
                         let mut roles: Vec<_> = g.roles.iter().filter(|r| m.roles.contains(&r.id)).collect();
                         roles.sort_by_key(|r| std::cmp::Reverse(r.position));
                         for r in roles {
-                            let color = if r.color != 0 { parts::rgb(r.color) } else { MUTED };
+                            let color = if r.color != 0 { parts::rgb(r.color) } else { muted_color() };
                             ui.label(RichText::new(format!("● {}", r.name)).size(12.0).color(color));
                         }
                     });
@@ -399,7 +399,7 @@ pub(super) fn voice_card(ui: &mut egui::Ui, chat: &ChatService, state: &ChatStat
                     .map(|m| parts::display_name(&m.user, &m.nickname))
                     .or_else(|| state.me().filter(|u| u.user_id == p.user_id).map(|u| u.display_name().to_owned()))
                     .unwrap_or_default();
-                ui.label(RichText::new(name).strong().color(TEXT));
+                ui.label(RichText::new(name).strong().color(text_color()));
                 if !me {
                     let mut settings = chat.voice_settings();
                     let mut volume = u32::from(*settings.volumes.get(&p.user_id).unwrap_or(&100));
@@ -429,7 +429,7 @@ pub(super) fn voice_card(ui: &mut egui::Ui, chat: &ChatService, state: &ChatStat
                         if ui.button(label).clicked() {
                             chat.moderate_voice(channel, participant, serde_json::json!({"server_deafened": !p.server_deafened}));
                         }
-                        if !me && ui.button(RichText::new(v.kick).color(crate::ui::theme::RED)).clicked() {
+                        if !me && ui.button(RichText::new(v.kick).color(crate::ui::theme::red_color())).clicked() {
                             chat.disconnect_voice(channel, participant);
                             chat_ui.voice_card = None;
                         }

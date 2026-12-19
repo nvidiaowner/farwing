@@ -132,19 +132,20 @@ pub(super) fn show(
                         RichText::new(format_uptime(s.uptime))
                             .monospace()
                             .size(theme::SMALL)
-                            .color(theme::MUTED),
+                            .color(theme::muted_color()),
                     );
                 });
             });
             ui.label(
                 RichText::new(format!(
-                    "{}   ·   {}   ·   {}",
+                    "{}   ·   {}   ·   {}   ·   {}",
                     s.connection,
                     format_resolution(s.decoded_resolution),
                     s.video_codec,
+                    super::hud::session_traffic(s),
                 ))
                 .size(theme::SMALL)
-                .color(theme::MUTED),
+                .color(theme::muted_color()),
             );
             ui.add_space(theme::MENU_GROUP_GAP);
             egui::ScrollArea::vertical()
@@ -189,7 +190,7 @@ pub(super) fn show(
                         Some(s.bitrate_mbps),
                         // The server's egress budget while relayed.
                         (s.server_budget_kbps > 0).then(|| s.server_budget_kbps as f64 / 1000.0),
-                        theme::TEXT,
+                        theme::text_color(),
                         now,
                     );
                     ui.add_space(theme::MENU_GROUP_GAP);
@@ -241,7 +242,7 @@ fn health_metric(ui: &mut Ui, s: &PerformanceSnapshot, metric: Metric) {
 }
 fn heading(ui: &mut Ui, title: &str) {
     ui.add_space(theme::MENU_GROUP_GAP);
-    ui.label(RichText::new(title).size(theme::TINY).color(theme::MUTED));
+    ui.label(RichText::new(title).size(theme::TINY).color(theme::muted_color()));
 }
 fn network(ui: &mut Ui, s: &PerformanceSnapshot) {
     let t = &t().viewer;

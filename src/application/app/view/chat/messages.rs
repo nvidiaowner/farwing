@@ -7,7 +7,7 @@ use crate::features::chat::list::Heights;
 use crate::features::chat::state::{ChatState, Entry, id_after};
 use crate::features::chat::{ChatService, ImageKey};
 use crate::i18n::t;
-use crate::ui::theme::{AMBER, HOVER, LINE, MUTED, RED, SURFACE, TEXT};
+use crate::ui::theme::{amber_color, hover_color, line_color, muted_color, red_color, surface_color, text_color};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, vec2};
 use farwing_protocol::chat::{Attachment, Channel, Dm, GroupState, Id, perm};
 use std::time::Duration;
@@ -172,8 +172,8 @@ pub(super) fn list(
                         .id_salt(("chat-row", row_key)),
                     |ui| match &rows[i] {
                         Row::Start => start(ui, channel, dm),
-                        Row::Day(ms) => divider(ui, &parts::day_text(*ms), MUTED, LINE),
-                        Row::Unread => divider(ui, t().chat.new_messages, RED, RED.gamma_multiply(0.6)),
+                        Row::Day(ms) => divider(ui, &parts::day_text(*ms), muted_color(), line_color()),
+                        Row::Unread => divider(ui, t().chat.new_messages, red_color(), red_color().gamma_multiply(0.6)),
                         Row::Message { index, continued } => {
                             let e = &box_.list[*index];
                             let lit = highlight == Some(e.message.id);
@@ -216,8 +216,8 @@ pub(super) fn list(
         let rect = ui.max_rect();
         let button = Rect::from_min_size(rect.right_bottom() - vec2(150.0, 44.0), vec2(130.0, 30.0));
         let response = ui.interact(button, ui.id().with("chat-latest"), Sense::click());
-        ui.painter().rect(button, 15.0, SURFACE, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
-        ui.painter().text(button.center(), egui::Align2::CENTER_CENTER, t().chat.jump_latest, egui::FontId::proportional(13.0), TEXT);
+        ui.painter().rect(button, 15.0, surface_color(), Stroke::new(1.0, line_color()), egui::StrokeKind::Inside);
+        ui.painter().text(button.center(), egui::Align2::CENTER_CENTER, t().chat.jump_latest, egui::FontId::proportional(13.0), text_color());
         if response.clicked() {
             if box_.newer {
                 chat.load_latest(channel.id);
@@ -236,13 +236,13 @@ fn start(ui: &mut egui::Ui, channel: &Channel, dm: Option<&Dm>) {
         ui.add_space(16.0);
         ui.vertical(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
-            ui.painter().circle_filled(rect.center(), 28.0, SURFACE);
-            parts::paint_glyph(ui.painter(), rect.shrink(16.0), if dm.is_some() { Glyph::Bubble } else { Glyph::Hash }, TEXT);
+            ui.painter().circle_filled(rect.center(), 28.0, surface_color());
+            parts::paint_glyph(ui.painter(), rect.shrink(16.0), if dm.is_some() { Glyph::Bubble } else { Glyph::Hash }, text_color());
             let name = match dm {
                 Some(d) => parts::display_name(&d.user, ""),
                 None => format!("#{}", channel.name),
             };
-            ui.label(RichText::new((t().chat.start_of)(&name)).size(19.0).strong().color(TEXT));
+            ui.label(RichText::new((t().chat.start_of)(&name)).size(19.0).strong().color(text_color()));
             if !channel.topic.is_empty() {
                 ui.label(parts::muted(&channel.topic));
             }
@@ -309,7 +309,7 @@ fn message(
         ui.horizontal(|ui| {
             ui.add_space(56.0);
             let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-            parts::paint_glyph(ui.painter(), r, Glyph::Reply, MUTED);
+            parts::paint_glyph(ui.painter(), r, Glyph::Reply, muted_color());
             if reply.deleted {
                 ui.label(parts::muted(t().chat.reply_deleted));
             } else {
@@ -317,7 +317,7 @@ fn message(
                 let text = crate::features::chat::markdown::plain_message(&reply.content, &names);
                 let preview = if text.is_empty() { (t().chat.attachment_count)(reply.attachments as usize) } else { text };
                 let line = format!("@{}  {preview}", parts::display_name(&reply.author, ""));
-                let response = parts::emoji_line(ui, chat, &line, 12.0, MUTED);
+                let response = parts::emoji_line(ui, chat, &line, 12.0, muted_color());
                 if response.clicked() {
                     actions.push(Action::Jump(m.channel_id, reply.id));
                 }
@@ -331,7 +331,7 @@ fn message(
             ui.set_min_width(38.0);
             if continued {
                 if hovered {
-                    ui.label(RichText::new(parts::time_text(m.created_at).rsplit(' ').next().unwrap_or("")).size(10.5).color(MUTED));
+                    ui.label(RichText::new(parts::time_text(m.created_at).rsplit(' ').next().unwrap_or("")).size(10.5).color(muted_color()));
                 }
             } else {
                 let response = parts::avatar(ui, chat, &m.author, 38.0, None);
@@ -347,29 +347,29 @@ fn message(
             if !continued {
                 ui.horizontal(|ui| {
                     let name = parts::display_name(&m.author, member.map_or("", |x| x.nickname.as_str()));
-                    let response = ui.add(egui::Label::new(RichText::new(name).strong().color(color.unwrap_or(TEXT))).sense(Sense::click()));
+                    let response = ui.add(egui::Label::new(RichText::new(name).strong().color(color.unwrap_or(text_color()))).sense(Sense::click()));
                     if response.clicked() {
                         actions.push(Action::User(m.author.user_id.clone(), response.rect.right_top()));
                     }
-                    ui.label(RichText::new(parts::time_text(m.created_at)).size(11.5).color(MUTED));
+                    ui.label(RichText::new(parts::time_text(m.created_at)).size(11.5).color(muted_color()));
                     if m.pinned {
                         let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                        parts::paint_glyph(ui.painter(), r, Glyph::Pin, AMBER);
+                        parts::paint_glyph(ui.painter(), r, Glyph::Pin, amber_color());
                     }
                 });
             }
             if m.deleted {
-                ui.label(RichText::new(t().chat.deleted).italics().size(13.0).color(MUTED));
+                ui.label(RichText::new(t().chat.deleted).italics().size(13.0).color(muted_color()));
                 return;
             }
             if let Some(call) = m.call {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                    let color = if call.missed { RED } else { crate::ui::theme::GREEN };
+                    let color = if call.missed { red_color() } else { crate::ui::theme::green_color() };
                     parts::paint_glyph(ui.painter(), r, Glyph::Phone, color);
                     let v = &t().voice;
                     let text = if call.missed { v.call_missed.to_owned() } else { (v.call_record)(call.duration_s.div_ceil(60).max(1)) };
-                    ui.label(RichText::new(text).color(MUTED));
+                    ui.label(RichText::new(text).color(muted_color()));
                 });
                 return;
             }
@@ -395,7 +395,7 @@ fn message(
             }
             if let Some(why) = &e.failed {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(if why.is_empty() { t().chat.failed } else { why.as_str() }).size(12.0).color(RED));
+                    ui.label(RichText::new(if why.is_empty() { t().chat.failed } else { why.as_str() }).size(12.0).color(red_color()));
                     if ui.link(t().chat.resend).clicked() {
                         actions.push(Action::Resend(m.channel_id, e.clone()));
                     }
@@ -447,14 +447,14 @@ fn toolbar(ui: &mut egui::Ui, row: Rect, m: &farwing_protocol::chat::Message, ch
     let w = items.len() as f32 * 28.0 + 6.0;
     let bar = Rect::from_min_size(egui::pos2(row.right() - w - 16.0, row.top() - 12.0), vec2(w, 32.0));
     let painter = ui.painter().clone().with_layer_id(egui::LayerId::new(egui::Order::Foreground, ui.id().with("chat-toolbar")));
-    painter.rect(bar, 6.0, SURFACE, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+    painter.rect(bar, 6.0, surface_color(), Stroke::new(1.0, line_color()), egui::StrokeKind::Inside);
     for (i, (glyph, hint, action)) in items.into_iter().enumerate() {
         let r = Rect::from_min_size(bar.min + vec2(3.0 + i as f32 * 28.0, 2.0), vec2(28.0, 28.0));
         let response = ui.interact(r, ui.id().with(("chat-tool", m.id, i)), Sense::click()).on_hover_text(hint);
         if response.hovered() {
-            painter.rect_filled(r, 5.0, HOVER);
+            painter.rect_filled(r, 5.0, hover_color());
         }
-        parts::paint_glyph(&painter, r.shrink(6.0), glyph, if response.hovered() { TEXT } else { MUTED });
+        parts::paint_glyph(&painter, r.shrink(6.0), glyph, if response.hovered() { text_color() } else { muted_color() });
         if response.clicked() {
             actions.push(action);
         }
@@ -471,7 +471,7 @@ fn attachment(ui: &mut egui::Ui, chat: &ChatService, a: &Attachment, actions: &m
                 egui::Image::new(&t).corner_radius(8.0).paint_at(ui, rect);
             }
             None => {
-                ui.painter().rect_filled(rect, 8.0, SURFACE);
+                ui.painter().rect_filled(rect, 8.0, surface_color());
             }
         }
         if response.on_hover_text(&a.name).clicked() {
@@ -483,9 +483,9 @@ fn attachment(ui: &mut egui::Ui, chat: &ChatService, a: &Attachment, actions: &m
         ui.set_width(340.0f32.min(ui.available_width()));
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-            parts::paint_glyph(ui.painter(), r, Glyph::File, MUTED);
+            parts::paint_glyph(ui.painter(), r, Glyph::File, muted_color());
             ui.vertical(|ui| {
-                ui.add(egui::Label::new(RichText::new(&a.name).color(TEXT)).truncate());
+                ui.add(egui::Label::new(RichText::new(&a.name).color(text_color())).truncate());
                 ui.label(parts::muted(crate::application::app::view::chat::panels::bytes(a.size)));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

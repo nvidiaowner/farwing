@@ -30,6 +30,9 @@ pub(super) fn fallback_after(rtt: Duration) -> Duration {
 /// The session supplies the negotiated capability and sends the report on its control channel.
 pub trait RecoveryFeedback: Send + Sync {
     fn enabled(&self) -> bool;
+    fn preview_idle(&self) -> bool {
+        false
+    }
     fn send(&self, ssrc: u32, decoded: &RecoverySnapshot, request: Option<u32>) -> bool;
 }
 
@@ -46,6 +49,10 @@ pub(super) struct LossRecovery {
 }
 
 impl LossRecovery {
+    pub(super) fn preview_idle(&self) -> bool {
+        self.control.preview_idle()
+    }
+
     pub(super) fn new(control: Box<dyn RecoveryFeedback>, ssrc: u32) -> Self {
         Self {
             control,
@@ -68,6 +75,9 @@ impl LossRecovery {
         playout: Duration,
         now: Instant,
     ) -> bool {
+        if self.preview_idle() {
+            return true;
+        }
         if self.keyframes_only || !self.control.enabled() {
             return false;
         }
@@ -115,6 +125,10 @@ impl LossRecovery {
         playout: Duration,
         now: Instant,
     ) -> bool {
+        if self.preview_idle() {
+            self.deadline = None;
+            return false;
+        }
         if !self.deadline.is_some_and(|deadline| now >= deadline) {
             return false;
         }

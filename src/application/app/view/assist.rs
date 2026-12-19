@@ -106,7 +106,7 @@ impl DeviceCenterApp {
                         RichText::new((t().center.needs_access_code)(
                             &crate::session::controller::assist_target_label(&pending.id),
                         ))
-                        .color(MUTED),
+                        .color(muted_color()),
                     );
                     ui.add_space(18.0);
                     let input = ui.add_sized(
@@ -162,7 +162,7 @@ impl DeviceCenterApp {
                         crate::ui::controls::DialogIcon::Edit,
                         true,
                     );
-                    ui.label(RichText::new(t().center.short_number).color(MUTED));
+                    ui.label(RichText::new(t().center.short_number).color(muted_color()));
                     ui.add_enabled_ui(!edit.editing, |ui| {
                         if ui
                             .add_sized(
@@ -176,7 +176,7 @@ impl DeviceCenterApp {
                         }
                     });
                     ui.add_space(10.0);
-                    ui.label(RichText::new(t().center.note).color(MUTED));
+                    ui.label(RichText::new(t().center.note).color(muted_color()));
                     ui.add_sized(
                         [380.0, theme::CONTROL_HEIGHT],
                         singleline_input(&mut edit.remark)
@@ -184,7 +184,7 @@ impl DeviceCenterApp {
                             .char_limit(128),
                     );
                     ui.add_space(10.0);
-                    ui.label(RichText::new(t().center.access_code).color(MUTED));
+                    ui.label(RichText::new(t().center.access_code).color(muted_color()));
                     edit.code_changed |= ui
                         .add_sized(
                             [380.0, theme::CONTROL_HEIGHT],
@@ -236,7 +236,7 @@ impl DeviceCenterApp {
                     );
                     if let DeletePrompt::Device(_, item) = &prompt {
                         ui.label(item.title());
-                        ui.label(RichText::new(&item.connect_id).color(MUTED));
+                        ui.label(RichText::new(&item.connect_id).color(muted_color()));
                     }
                     let (accept, dismiss) = crate::ui::controls::dialog_actions(
                         ui,

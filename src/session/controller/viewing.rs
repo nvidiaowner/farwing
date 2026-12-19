@@ -88,6 +88,7 @@ pub(crate) struct ViewingRequest<P: Presentation> {
     pub(crate) target_id: Option<String>,
     pub(crate) assist: Option<crate::account::assist::AssistRequest>,
     pub(crate) direct: Option<super::direct::DirectRequest>,
+    pub(crate) control: tokio::sync::watch::Receiver<bool>,
 }
 
 pub(crate) async fn run_viewer_connection_owner<P: Presentation>(
@@ -106,6 +107,7 @@ pub(crate) async fn run_viewer_connection_owner<P: Presentation>(
         target_id,
         assist,
         direct,
+        control,
         client: hosted_client,
     } = request;
     if let Some(request) = direct {
@@ -118,6 +120,7 @@ pub(crate) async fn run_viewer_connection_owner<P: Presentation>(
             display_receiver,
             monitor,
             target,
+            control,
             cancel,
             reporter,
         )
@@ -237,6 +240,7 @@ pub(crate) async fn run_viewer_connection_owner<P: Presentation>(
                 cancel.clone(),
             );
             let session_control = controller.stream_control_handle();
+            controller.follow_control_mode(control.clone());
             #[cfg(feature = "desktop")]
             if let Some(device) = resolved.file_device.clone() {
                 let client = resolved.client.clone();

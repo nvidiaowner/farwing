@@ -45,10 +45,10 @@ impl DeviceStatus {
 
     pub(crate) fn color(&self) -> egui::Color32 {
         match self.state {
-            State::Online => theme::GREEN,
-            State::OtherDevice | State::Restricted | State::PowerPending => theme::AMBER,
-            State::Offline | State::Unknown => theme::MUTED,
-            _ => theme::ACCENT,
+            State::Online => theme::green_color(),
+            State::OtherDevice | State::Restricted | State::PowerPending => theme::amber_color(),
+            State::Offline | State::Unknown => theme::muted_color(),
+            _ => theme::accent_color(),
         }
     }
 }

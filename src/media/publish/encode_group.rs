@@ -44,6 +44,7 @@ struct Member {
     /// Where this member's frames go, on its own clock.
     frames: mpsc::Sender<Encoded>,
     clock: Instant,
+    idle: bool,
     /// Decoding must (re)start at a keyframe: it joined, fell behind or did
     /// not take frames.
     awaiting: bool,
@@ -71,6 +72,7 @@ impl Member {
             keyframe: false,
             frames,
             clock,
+            idle: false,
             awaiting: true,
             asked: None,
             blocked: None,
@@ -81,9 +83,16 @@ impl Member {
             rtt: None,
         }
     }
+    fn effective_vote(&self) -> Option<Vote> {
+        if self.idle && self.last.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+            None
+        } else {
+            self.vote
+        }
+    }
     /// Takes frames now.
     fn active(&self) -> bool {
-        self.vote.is_some_and(|vote| vote.peak >= MIN_ENCODER_RATE)
+        self.effective_vote().is_some_and(|vote| vote.peak >= MIN_ENCODER_RATE)
     }
 }
 
@@ -135,7 +144,7 @@ impl Group {
     /// frames.
     pub(super) fn aggregate(&self) -> Option<Vote> {
         aggregate(
-            self.lock().members.values().filter_map(|m| m.vote),
+            self.lock().members.values().filter_map(Member::effective_vote),
             MIN_ENCODER_RATE,
         )
     }
@@ -223,7 +232,7 @@ impl Group {
             match member.frames.try_send(encoded) {
                 Ok(()) => {
                     if frame.keyframe {
-                        member.awaiting = false;
+                        member.awaiting = member.idle;
                         member.asked = None;
                     }
                     member.bytes += bytes;
@@ -538,6 +547,16 @@ impl Membership {
     fn group_serial(&self) -> u64 {
         self.group.serial
     }
+    pub(crate) fn set_idle(&self, idle: bool) {
+        if let Some(member) = self.group.lock().members.get_mut(&self.id)
+            && member.idle != idle
+        {
+            member.idle = idle;
+            member.awaiting = true;
+            member.asked = None;
+        }
+    }
+
     /// This member's allowance; `None` while it cannot take frames.
     pub(crate) fn vote(&self, vote: Option<Vote>) {
         if let Some(member) = self.group.lock().members.get_mut(&self.id) {
@@ -811,6 +830,34 @@ mod tests {
         ];
         assert_eq!(choose(&groups, &at(90, 5), (1920, 1080), 4), Choice::Closest(2));
         assert_eq!(choose(&groups, &at(120, 5), (1920, 1080), 4), Choice::Closest(1));
+    }
+
+    #[test]
+    fn background_preview_skips_deltas_and_resumes_on_a_keyframe() {
+        let registry = Arc::new(Registry::default());
+        let clock = Instant::now();
+        let (member, mut frames) = join(&registry, key("D1", 2), (1920, 1080));
+        member.vote(Some(vote(5_000_000, 0.0, 60)));
+        member.set_idle(true);
+        let group = &member.group;
+        group.publish(&frame(true, 10_000), clock);
+        assert!(frames.try_recv().unwrap().keyframe);
+        assert!(group.aggregate().is_none());
+        group.publish(&frame(true, 20_000), clock);
+        assert!(frames.try_recv().is_err());
+        group.lock().members.get_mut(&member.id).unwrap().last = Some(clock - Duration::from_secs(5));
+        assert!(group.take_keyframe(Instant::now()));
+        group.publish(&frame(true, 30_000), clock);
+        assert!(frames.try_recv().unwrap().keyframe);
+        member.set_idle(false);
+        assert!(group.aggregate().is_some());
+        group.publish(&frame(false, 40_000), clock);
+        assert!(frames.try_recv().is_err());
+        assert!(group.take_keyframe(Instant::now()));
+        group.publish(&frame(true, 50_000), clock);
+        assert!(frames.try_recv().unwrap().keyframe);
+        group.publish(&frame(false, 60_000), clock);
+        assert!(!frames.try_recv().unwrap().keyframe);
     }
 
     #[test]

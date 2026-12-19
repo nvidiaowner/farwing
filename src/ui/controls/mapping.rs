@@ -68,11 +68,11 @@ pub(crate) fn mapping_table_header(ui: &mut Ui) {
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(theme::SMALL),
-            theme::MUTED,
+            theme::muted_color(),
         );
     }
     ui.painter()
-        .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, theme::LINE));
+        .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, theme::line_color()));
 }
 pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> MappingRowAction {
     let (rect, _) = ui.allocate_exact_size(
@@ -82,11 +82,11 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
     let cells = columns(rect);
     let center = pos2(cells[0].left() + 9.0, cells[0].center().y);
     let color = if row.url.is_some() {
-        theme::ACCENT
+        theme::accent_color()
     } else if row.reachable == Some(false) {
-        theme::RED
+        theme::red_color()
     } else {
-        theme::MUTED
+        theme::muted_color()
     };
     let stroke = Stroke::new(theme::ICON_STROKE, color);
     if row.url.is_some() {
@@ -140,7 +140,7 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
         cell.label(
             RichText::new(label)
                 .size(theme::COMPACT_TEXT)
-                .color(theme::MUTED),
+                .color(theme::muted_color()),
         );
         let response = cell.add(
             egui::Label::new(
@@ -148,9 +148,9 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
                     .monospace()
                     .size(theme::COMPACT_TEXT)
                     .color(if index == 0 && row.url.is_some() {
-                        theme::ACCENT
+                        theme::accent_color()
                     } else {
-                        theme::TEXT
+                        theme::text_color()
                     }),
             )
             .truncate()
@@ -213,7 +213,7 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
         line(
             ui,
             pair_line(cells[3], 1),
-            RichText::new(detail).color(theme::MUTED),
+            RichText::new(detail).color(theme::muted_color()),
             false,
         );
     }
@@ -228,7 +228,7 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
             line(
                 ui,
                 rect,
-                RichText::new(*text).monospace().color(theme::MUTED),
+                RichText::new(*text).monospace().color(theme::muted_color()),
                 false,
             )
             .on_hover_text(value);
@@ -270,7 +270,7 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
         ui.painter().hline(
             (rect.left() + 12.0)..=(rect.right() - 12.0),
             rect.bottom(),
-            Stroke::new(1.0, theme::LINE),
+            Stroke::new(1.0, theme::line_color()),
         );
     }
     action
@@ -324,7 +324,7 @@ pub(crate) fn mapping_empty(ui: &mut Ui, alias: &str, height: f32) -> bool {
         ] {
             let node = Rect::from_min_size(pos2(x, rect.top()), vec2(128.0, 58.0));
             ui.painter()
-                .rect_filled(node, theme::CONTROL_RADIUS, theme::SURFACE);
+                .rect_filled(node, theme::CONTROL_RADIUS, theme::surface_color());
             let mut cell = ui.new_child(
                 UiBuilder::new()
                     .max_rect(node.shrink2(vec2(10.0, 8.0)))
@@ -335,12 +335,12 @@ pub(crate) fn mapping_empty(ui: &mut Ui, alias: &str, height: f32) -> bool {
             cell.label(
                 RichText::new(subtitle)
                     .size(theme::SMALL)
-                    .color(theme::MUTED),
+                    .color(theme::muted_color()),
             );
         }
         let p = ui.painter();
         let c = rect.center();
-        let stroke = Stroke::new(theme::ICON_STROKE, theme::MUTED);
+        let stroke = Stroke::new(theme::ICON_STROKE, theme::muted_color());
         p.line_segment([c - vec2(19.0, 0.0), c + vec2(19.0, 0.0)], stroke);
         p.line_segment([c + vec2(13.0, -5.0), c + vec2(19.0, 0.0)], stroke);
         p.line_segment([c + vec2(13.0, 5.0), c + vec2(19.0, 0.0)], stroke);

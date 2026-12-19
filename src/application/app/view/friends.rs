@@ -51,7 +51,7 @@ fn person_header(
                     ui.label(
                         RichText::new(format!("@{}", user.username))
                             .size(theme::SMALL)
-                            .color(MUTED),
+                            .color(muted_color()),
                     );
                 }
             });
@@ -79,7 +79,7 @@ fn person_card(
 
 /// What was asked for one of a friend's devices.
 pub(super) enum DeviceAction {
-    Connect,
+    Connect { view_only: bool },
     Details,
 }
 
@@ -89,7 +89,7 @@ fn friend_default() -> Vec<String> {
 }
 
 fn detail(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(theme::SMALL).color(MUTED));
+    ui.label(RichText::new(text).size(theme::SMALL).color(muted_color()));
 }
 
 impl DeviceCenterApp {
@@ -125,7 +125,7 @@ impl DeviceCenterApp {
                             egui::Spinner::new().size(18.0),
                         );
                     } else if blocker.is_none() {
-                        refresh = assist_components::glyph(ui, Icon::Refresh, t().common.refresh, MUTED)
+                        refresh = assist_components::glyph(ui, Icon::Refresh, t().common.refresh, muted_color())
                             .clicked();
                     } else {
                         ui.allocate_exact_size(
@@ -398,9 +398,9 @@ impl DeviceCenterApp {
             detail(ui, text.no_matching_friends);
         }
         match picked {
-            Some((id, DeviceAction::Connect)) => {
+            Some((id, DeviceAction::Connect { view_only })) => {
                 self.selected_device_id = Some(id);
-                self.start_viewer();
+                self.start_viewer_mode(view_only, false);
             }
             Some((id, DeviceAction::Details)) => self.open_details(id),
             None => {}

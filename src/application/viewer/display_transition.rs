@@ -22,7 +22,7 @@ pub(super) fn show(
         .show(ctx, |ui| {
             ui.set_min_size(viewport.size());
             ui.set_clip_rect(viewport);
-            ui.painter().rect_filled(viewport, 0.0, theme::VIEWER_SCRIM);
+            ui.painter().rect_filled(viewport, 0.0, theme::viewer_scrim_color());
             ui.allocate_rect(viewport, egui::Sense::click());
             let card = egui::Rect::from_center_size(
                 viewport.center(),
@@ -37,7 +37,7 @@ pub(super) fn show(
             content.add(
                 egui::Spinner::new()
                     .size(theme::CONTROL_HEIGHT)
-                    .color(theme::ACCENT),
+                    .color(theme::accent_color()),
             );
             content.add_space(8.0);
             let heading = if topology_visible {
@@ -47,7 +47,7 @@ pub(super) fn show(
             };
             content.label(egui::RichText::new(heading).size(theme::SECTION));
             if !topology_visible && let Some(mode) = mode {
-                content.label(egui::RichText::new(mode.label()).color(theme::MUTED));
+                content.label(egui::RichText::new(mode.label()).color(theme::muted_color()));
             }
             content.add_space(8.0);
             if content

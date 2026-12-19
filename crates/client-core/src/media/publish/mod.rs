@@ -35,6 +35,7 @@ pub struct VideoConfig {
     /// The largest tier both sides take for this screen.
     pub maximum_tier: Tier,
     pub sending: bool,
+    pub viewer_idle: bool,
     pub capturing: bool,
     pub cursor_capture: bool,
     pub weak_network: parameters::WeakNetwork,
@@ -63,6 +64,7 @@ impl Default for VideoConfig {
             maximum_fps: 144,
             maximum_tier: Tier::P2160,
             sending: true,
+            viewer_idle: false,
             capturing: true,
             cursor_capture: false,
             weak_network: parameters::WeakNetwork::Bitrate,

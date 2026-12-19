@@ -101,6 +101,7 @@ impl NativePeer {
 
     pub(crate) fn forwarding_context(&self) -> (Arc<super::forward::Forwarding>, super::forward::HostSide) {
         let context = super::forward::HostSide {
+            performance: self.performance.clone(),
             workers: Arc::downgrade(&self.data_channels.workers),
             stop: self.data_channels.workers.shutdown.child_token(),
             ice_servers: self.rtc.ice_servers(),

@@ -608,6 +608,8 @@ pub struct ReceiverStats {
     /// Frames dropped before decode or presentation since the last report.
     #[prost(uint32, tag = "5")]
     pub dropped_frames: u32,
+    #[prost(bool, tag = "6")]
+    pub viewer_idle: bool,
 }
 
 /// What a display is ([`Display::kind`]).
@@ -805,12 +807,13 @@ mod receiver_stats_tests {
             render_fps: 143.0,
             decode_delay_ms: 3.5,
             dropped_frames: 0,
+            viewer_idle: true,
         }));
         let received = decode(&frame).unwrap().expect("a SESSION frame");
         assert!(!received.response);
         assert_eq!(received.request_id, 0);
         assert!(
-            matches!(received.body, Some(SessionBody::ReceiverStats(_))),
+            matches!(received.body, Some(SessionBody::ReceiverStats(stats)) if stats.viewer_idle),
             "{}",
             frame.len()
         );

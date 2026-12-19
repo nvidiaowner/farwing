@@ -27,6 +27,7 @@ pub struct PerformanceSnapshot {
     /// Remote new-picture markers counted at successful presentation.
     pub actual_fps: f64,
     pub current_delay_ms: Option<f64>,
+    pub session_traffic_bytes: u64,
     /// External access reference, separate from the session RTT.
     pub baidu_rtt_ms: Option<u32>,
     /// HUD frame delay: host capture to presentation here, averaged over
@@ -209,6 +210,7 @@ struct PerformanceInner {
     marked_rendered_frames: AtomicU64,
     presentation_started: AtomicBool,
     current_delay_micros: AtomicU64,
+    session_traffic_bytes: AtomicU64,
     baidu_rtt_ms: AtomicU64,
     current_delay_observed_micros: AtomicU64,
     presentation_epoch: AtomicU64,
@@ -821,6 +823,7 @@ impl PerformanceMonitor {
                 marked_rendered_frames: AtomicU64::new(0),
                 presentation_started: AtomicBool::new(false),
                 current_delay_micros: AtomicU64::new(u64::MAX),
+                session_traffic_bytes: AtomicU64::new(0),
                 baidu_rtt_ms: AtomicU64::new(u64::MAX),
                 current_delay_observed_micros: AtomicU64::new(u64::MAX),
                 presentation_epoch: AtomicU64::new(0),
@@ -1125,6 +1128,10 @@ impl PerformanceMonitor {
         self.inner
             .presentation_queue_peak_frames
             .fetch_max(frames, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_transport_bytes(&self, bytes: u64) {
+        self.inner.session_traffic_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub(crate) fn set_baidu_rtt(&self, ms: Option<u32>) {
@@ -1519,6 +1526,7 @@ impl PerformanceMonitor {
             frame_delay_ms,
             frame_delay_buffer_ms,
             current_delay_ms: optional_millis(common.current_delay_micros.load(Ordering::Relaxed)),
+            session_traffic_bytes: common.session_traffic_bytes.load(Ordering::Relaxed),
             baidu_rtt_ms: u32::try_from(common.baidu_rtt_ms.load(Ordering::Relaxed)).ok(),
             packet_loss_percent: rates.packet_loss_percent,
             unrepaired_loss_percent: rates.unrepaired_loss_percent,

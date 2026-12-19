@@ -80,7 +80,7 @@ impl DeviceCenterApp {
                 state.message = None;
             }
             if state.draft != state.baseline {
-                ui.label(RichText::new(text.unsaved).small().color(AMBER));
+                ui.label(RichText::new(text.unsaved).small().color(amber_color()));
             }
         });
         if let Some((ok, message)) = state.message.take() {
@@ -104,11 +104,11 @@ impl DeviceCenterApp {
             snapshot.error.as_deref(),
         );
         if let Some(filter) = &snapshot.override_filter {
-            ui.label(RichText::new(text.command_line_level).color(AMBER))
+            ui.label(RichText::new(text.command_line_level).color(amber_color()))
                 .on_hover_text(filter);
         }
         if snapshot.dropped != 0 {
-            ui.label(RichText::new((text.logs_dropped)(snapshot.dropped)).color(AMBER));
+            ui.label(RichText::new((text.logs_dropped)(snapshot.dropped)).color(amber_color()));
         }
         ui.separator();
         crate::ui::controls::page_scroll("log-settings-scroll").show(ui, |ui| {
@@ -165,7 +165,7 @@ impl DeviceCenterApp {
                                         .join(" / ");
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(targets).monospace().small().color(MUTED),
+                                            RichText::new(targets).monospace().small().color(muted_color()),
                                         )
                                         .truncate(),
                                     )

@@ -476,6 +476,7 @@ impl Forwarding {
                 Box::pin(async {})
             }));
         }
+        context.meter_traffic(connection.clone(), stop.clone());
         *std_mutex_lock(&self.active) = Some(Active {
             number,
             room: instruction.room.clone(),

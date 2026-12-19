@@ -68,6 +68,7 @@ pub(super) struct DirectUi {
     pub ask: bool,
     /// Move the keyboard focus to the code field once.
     pub focus_code: bool,
+    pub code_view_only: bool,
     pub lan: Arc<Mutex<LanState>>,
     pub message: Option<(String, Instant)>,
     pub error: Option<String>,

@@ -15,7 +15,7 @@ pub(crate) fn input_rate_warning(ctx: &egui::Context, hz: u32, bounds: egui::Rec
     let title = painter.layout(
         (t().controls.high_mouse_rate)(hz),
         egui::FontId::proportional(theme::BODY),
-        theme::AMBER,
+        theme::amber_color(),
         width - margin * 2.0,
     );
     let height = margin * 2.0 + title.size().y;
@@ -28,9 +28,9 @@ pub(crate) fn input_rate_warning(ctx: &egui::Context, hz: u32, bounds: egui::Rec
     painter.rect(
         rect,
         theme::PANEL_RADIUS,
-        theme::SURFACE,
-        egui::Stroke::new(1.0, theme::LINE),
+        theme::surface_color(),
+        egui::Stroke::new(1.0, theme::line_color()),
         egui::StrokeKind::Inside,
     );
-    painter.galley(rect.min + egui::vec2(margin, margin), title, theme::AMBER);
+    painter.galley(rect.min + egui::vec2(margin, margin), title, theme::amber_color());
 }

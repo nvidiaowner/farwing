@@ -1,5 +1,5 @@
 //! Compact, aligned diagnostics; asynchronous values never determine row height.
-use super::{LINE, MUTED, TEXT, theme};
+use super::{line_color, muted_color, text_color, theme};
 use egui::{Align, RichText, Stroke, vec2};
 
 pub(crate) fn diagnostics_row(ui: &mut egui::Ui, label: &str, value: &str) -> egui::Response {
@@ -13,7 +13,7 @@ pub(crate) fn diagnostics_row(ui: &mut egui::Ui, label: &str, value: &str) -> eg
             .layout(egui::Layout::left_to_right(Align::Center)),
     );
     diagnostics_label(&mut row, label);
-    row.add(egui::Label::new(RichText::new(value).size(theme::COMPACT_TEXT).color(TEXT)).truncate())
+    row.add(egui::Label::new(RichText::new(value).size(theme::COMPACT_TEXT).color(text_color())).truncate())
         .on_hover_text(value)
 }
 
@@ -31,7 +31,7 @@ pub(crate) fn diagnostics_label(ui: &mut egui::Ui, label: &str) -> egui::Respons
             .layout(egui::Layout::left_to_right(Align::Center)),
     );
     column.add(
-        egui::Label::new(RichText::new(label).size(theme::COMPACT_TEXT).color(MUTED)).truncate(),
+        egui::Label::new(RichText::new(label).size(theme::COMPACT_TEXT).color(muted_color())).truncate(),
     )
 }
 
@@ -50,7 +50,7 @@ pub(crate) fn diagnostics_empty(ui: &mut egui::Ui, message: &str) {
         vec2(ui.available_width(), theme::DIAGNOSTICS_BODY_MIN_HEIGHT),
         egui::Layout::centered_and_justified(egui::Direction::TopDown),
         |ui| {
-            ui.label(RichText::new(message).size(theme::BODY).color(MUTED));
+            ui.label(RichText::new(message).size(theme::BODY).color(muted_color()));
         },
     );
 }
@@ -74,7 +74,7 @@ pub(crate) fn diagnostics_table(
         if index == 0 {
             ui.painter().line_segment(
                 [rect.left_bottom(), rect.right_bottom()],
-                Stroke::new(1.0, LINE),
+                Stroke::new(1.0, line_color()),
             );
         }
         for (column, text) in cells.iter().enumerate() {
@@ -104,7 +104,7 @@ pub(crate) fn diagnostics_table(
                     RichText::new(text.lines().next().unwrap_or_default())
                         .size(theme::COMPACT_TEXT)
                         .color(if index == 0 {
-                            MUTED
+                            muted_color()
                         } else {
                             color(index - 1, column)
                         }),

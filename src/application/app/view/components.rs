@@ -159,19 +159,19 @@ impl Manager {
         Some(if status.ready {
             ServiceReach {
                 state: text.installed,
-                color: GREEN,
+                color: green_color(),
                 action: None,
             }
         } else if status.installed {
             ServiceReach {
                 state: text.update_required,
-                color: AMBER,
+                color: amber_color(),
                 action: Some(text.update_service),
             }
         } else {
             ServiceReach {
                 state: text.not_installed,
-                color: MUTED,
+                color: muted_color(),
                 action: Some(text.install_service),
             }
         })

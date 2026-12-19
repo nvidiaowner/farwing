@@ -34,6 +34,7 @@ struct WindowContext {
     pub cancel: CancellationToken,
     pub monitor: watch::Sender<Option<crate::diagnostics::performance::PerformanceMonitor>>,
     pub target: watch::Sender<Option<ViewerTarget>>,
+    pub control: watch::Receiver<bool>,
     pub key: String,
     pub background: Option<crate::application::wallpaper::Source>,
 }
@@ -86,6 +87,9 @@ async fn run_viewer_window_with(
     }
     let task_alias = alias.clone();
     let (display_sender, display_receiver) = oneshot::channel();
+    let control = hosted.as_ref().map(|h| h.control.clone()).unwrap_or_else(|| {
+        tokio::sync::watch::channel(!options.view_only && !options.camera_only && !options.audio_only).1
+    });
     let cancel = hosted
         .as_ref()
         .map(|h| h.cancel.clone())
@@ -132,6 +136,7 @@ async fn run_viewer_window_with(
                 target_id,
                 assist,
                 direct,
+                control,
                 client: hosted.and_then(|h| h.client),
             },
             &task_cancel,

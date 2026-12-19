@@ -25,14 +25,13 @@ struct Entry {
     device: DeviceInfo,
     current: bool,
     viewing: bool,
-    own_session: bool,
     connect_issue: Option<String>,
     status: crate::application::device_status::DeviceStatus,
 }
 
 enum Action {
     Details,
-    Connect,
+    Connect { view_only: bool },
     Audio,
 }
 
@@ -56,7 +55,6 @@ impl DeviceCenterApp {
                             .as_ref()
                             .is_some_and(|c| c.groups.current_device_id == id),
                         viewing: self.is_viewing_target(id),
-                        own_session: self.viewer_for_device(id).is_some(),
                         connect_issue: self.viewer_action_issue(device),
                         status: self.device_status(device),
                     }
@@ -156,13 +154,13 @@ impl DeviceCenterApp {
         if let Some((id, action)) = picked {
             match action {
                 Action::Details => self.open_details(id),
-                Action::Connect => {
+                Action::Connect { view_only } => {
                     self.selected_device_id = Some(id);
-                    self.start_viewer();
+                    self.start_viewer_mode(view_only, false);
                 }
                 Action::Audio => {
                     self.selected_device_id = Some(id);
-                    self.start_viewer_mode(true);
+                    self.start_viewer_mode(true, true);
                 }
             }
         }
@@ -191,7 +189,7 @@ impl DeviceCenterApp {
         if response.clicked() {
             *open = !*open;
         }
-        let color = if response.hovered() { TEXT } else { MUTED };
+        let color = if response.hovered() { text_color() } else { muted_color() };
         let c = rect.left_center() + vec2(7.0, 0.0);
         let stroke = Stroke::new(1.5, color);
         let points = if *open {
@@ -212,7 +210,7 @@ impl DeviceCenterApp {
             egui::Align2::LEFT_CENTER,
             (text.device_count)(devices.len()),
             FontId::proportional(crate::ui::theme::SMALL),
-            MUTED,
+            muted_color(),
         );
         if !*open {
             return None;
@@ -227,7 +225,7 @@ impl DeviceCenterApp {
             );
             let status = self.device_status(device);
             let chips: Vec<(&str, Color32)> = if *current {
-                vec![(text.page_this_device, theme::ACCENT)]
+                vec![(text.page_this_device, theme::accent_color())]
             } else {
                 Vec::new()
             };
@@ -291,7 +289,7 @@ fn own_row(
     );
     let text = &t().center;
     let chips: Vec<(&str, Color32)> = if entry.current {
-        vec![(text.page_this_device, theme::ACCENT)]
+        vec![(text.page_this_device, theme::accent_color())]
     } else {
         Vec::new()
     };
@@ -313,14 +311,11 @@ fn own_row(
         },
         |ui| {
             if entry.viewing {
-                let connect = ui.add_enabled(
-                    entry.connect_issue.is_none(),
-                    primary(if entry.own_session {
-                        text.opened
-                    } else {
-                        t().common.connect
-                    }),
-                );
+                if let Some(view_only) =
+                    device_list::connection_buttons(ui, entry.connect_issue.as_deref())
+                {
+                    action = Some(Action::Connect { view_only });
+                }
                 let audio = ui
                     .add_enabled_ui(entry.connect_issue.is_none(), |ui| {
                         crate::ui::controls::audio_output_button(
@@ -331,11 +326,7 @@ fn own_row(
                     })
                     .inner;
                 if let Some(issue) = &entry.connect_issue {
-                    connect.clone().on_disabled_hover_text(issue);
                     audio.clone().on_disabled_hover_text(issue);
-                }
-                if connect.clicked() {
-                    action = Some(Action::Connect);
                 }
                 if audio.clicked() {
                     action = Some(Action::Audio);

@@ -256,13 +256,13 @@ pub(super) fn show(
         egui::Align2::LEFT_CENTER,
         if remote { t().features.transfer_remote } else { t().features.transfer_local },
         egui::FontId::proportional(theme::SECTION),
-        theme::TEXT,
+        theme::text_color(),
     );
     files::text(
         ui,
         Rect::from_min_max(title.min + vec2(44., 0.), title.max),
         if remote { alias } else { t().features.transfer_this_pc },
-        theme::MUTED,
+        theme::muted_color(),
         false,
     );
 
@@ -370,7 +370,7 @@ pub(super) fn show(
                     .layout_no_wrap(
                         label.clone(),
                         egui::FontId::proportional(theme::COMPACT_TEXT),
-                        theme::TEXT,
+                        theme::text_color(),
                     )
                     .size()
                     .x
@@ -417,7 +417,7 @@ pub(super) fn show(
                     ui,
                     Rect::from_min_size(pos2(x, content.top()), vec2(14., content.height())),
                     "›",
-                    theme::MUTED,
+                    theme::muted_color(),
                     false,
                 );
                 x += 14.;
@@ -529,7 +529,7 @@ pub(super) fn show(
     }
     ui.painter().line_segment(
         [header.left_bottom(), header.right_bottom()],
-        egui::Stroke::new(1., theme::LINE),
+        egui::Stroke::new(1., theme::line_color()),
     );
     let body = Rect::from_min_max(
         header.left_bottom() + vec2(1., 2.),
@@ -677,7 +677,7 @@ pub(super) fn show(
     } else {
         (t().features.transfer_items_selected)(p.visible.len(), p.selection.len())
     };
-    files::text(ui, footer, &status, theme::MUTED, false);
+    files::text(ui, footer, &status, theme::muted_color(), false);
     if let Some(index) = history_action {
         p.history_target = Some(index);
         action = Some(Action::History(p.history[index].clone()));

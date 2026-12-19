@@ -61,7 +61,7 @@ pub(crate) fn remote_audio_quality(
         ui.label(
             egui::RichText::new(t().controls.received_audio_quality)
                 .size(super::theme::SMALL)
-                .color(super::theme::MUTED),
+                .color(super::theme::muted_color()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let note = if status.pending {
@@ -74,7 +74,7 @@ pub(crate) fn remote_audio_quality(
             ui.label(
                 egui::RichText::new(note)
                     .size(super::theme::TINY)
-                    .color(super::theme::MUTED),
+                    .color(super::theme::muted_color()),
             );
         });
     });
@@ -82,7 +82,7 @@ pub(crate) fn remote_audio_quality(
         ui.label(
             egui::RichText::new(t().controls.audio_quality_set_by_host)
                 .size(super::theme::SMALL)
-                .color(super::theme::MUTED),
+                .color(super::theme::muted_color()),
         );
         return;
     }
@@ -94,14 +94,14 @@ pub(crate) fn remote_audio_quality(
         .inner
     {
         if let Err(error) = handle.set_audio_quality(quality) {
-            ui.label(egui::RichText::new(error.to_string()).color(super::theme::AMBER));
+            ui.label(egui::RichText::new(error.to_string()).color(super::theme::amber_color()));
         }
     }
     if let Some(error) = status.error {
         ui.label(
             egui::RichText::new(error)
                 .size(super::theme::SMALL)
-                .color(super::theme::AMBER),
+                .color(super::theme::amber_color()),
         );
     }
 }
@@ -116,13 +116,13 @@ pub(crate) fn remote_audio_quality_inline(
         ui.label(
             egui::RichText::new(t().controls.audio_quality)
                 .size(super::theme::SMALL)
-                .color(super::theme::MUTED),
+                .color(super::theme::muted_color()),
         );
         if !status.available {
             ui.label(
                 egui::RichText::new(t().controls.set_by_host)
                     .size(super::theme::SMALL)
-                    .color(super::theme::MUTED),
+                    .color(super::theme::muted_color()),
             );
             return;
         }

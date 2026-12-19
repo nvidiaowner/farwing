@@ -15,6 +15,7 @@ pub(super) struct AssistUi {
     pub loading: bool,
     pub busy: bool,
     pub querying: bool,
+    view_only: bool,
     pub sequence: u64,
     pub message: String,
     pub message_until: Option<Instant>,
@@ -29,6 +30,7 @@ pub(super) struct PendingAssist {
     pub request: Option<farwing_protocol::api::AssistPending>,
     pub focus: bool,
     pub publisher_id: Option<String>,
+    pub view_only: bool,
 }
 pub(super) struct FavoriteEditor {
     pub id: String,
@@ -210,8 +212,14 @@ impl DeviceCenterApp {
         }
     }
     /// `ask` (without a code): the host's user decides.
-    pub(super) fn request_assist_connect(&mut self, value: String, code: String, ask: bool) {
-        if self.assist.password_prompt.is_some() {
+    pub(super) fn request_assist_connect_mode(
+        &mut self,
+        value: String,
+        code: String,
+        ask: bool,
+        view_only: bool,
+    ) {
+        if self.assist.password_prompt.is_some() || self.assist.busy {
             return;
         }
         self.assist.connect_error = None;
@@ -238,11 +246,13 @@ impl DeviceCenterApp {
                             .is_some_and(|p| s.device_id.as_ref() == Some(p))
                 }) {
                     if !session.closing {
+                        session.handle.request_control_mode(!view_only);
                         session.handle.request_audio_only(false);
                         session.handle.focus();
                     }
                     return;
                 }
+                self.assist.view_only = view_only;
                 self.request_assist_operation(AssistOperation::QueryMode {
                     ask: ask && code.is_empty(),
                     id,
@@ -312,6 +322,7 @@ impl DeviceCenterApp {
                     request,
                     focus: true,
                     publisher_id,
+                    view_only: self.assist.view_only,
                 };
                 self.launch_assist(pending, code);
             }
@@ -323,6 +334,7 @@ impl DeviceCenterApp {
                     request: None,
                     focus: true,
                     publisher_id,
+                    view_only: self.assist.view_only,
                 });
             }
             Ok(AssistResult::Updated(message)) => {
@@ -359,6 +371,14 @@ impl DeviceCenterApp {
             .unwrap_or_else(|| crate::session::controller::assist_target_label(&pending.id));
         let publisher_id = pending.publisher_id;
         request.expected_publisher_id = publisher_id.clone();
-        self.spawn_viewer(alias, publisher_id, Some(request), false);
+        self.spawn_viewer_with(
+            alias,
+            publisher_id,
+            Some(request),
+            ConnectionMediaOptions {
+                view_only: pending.view_only,
+                ..self.media
+            },
+        );
     }
 }

@@ -106,7 +106,7 @@ pub(super) fn draw(
     error: &mut Option<String>,
 ) -> Option<CameraPage> {
     let Some(info) = handle.cameras().into_iter().find(|c| c.id == id) else {
-        ui.label(RichText::new(t().camera.not_found).color(crate::ui::theme::MUTED));
+        ui.label(RichText::new(t().camera.not_found).color(crate::ui::theme::muted_color()));
         return None;
     };
     let mut next = None;
@@ -131,7 +131,7 @@ pub(super) fn draw(
                 handle.camera_error()
             };
             if let Some(status) = status {
-                ui.label(RichText::new(status).size(crate::ui::theme::SMALL).color(crate::ui::theme::MUTED));
+                ui.label(RichText::new(status).size(crate::ui::theme::SMALL).color(crate::ui::theme::muted_color()));
                 section_separator(ui);
             }
             let mode = params.mode.as_ref().map_or_else(String::new, mode_text);
@@ -265,7 +265,7 @@ fn adjustments(ui: &mut egui::Ui, handle: &StreamControlHandle, info: &CameraInf
                                 send(control, value, auto);
                             }
                         }
-                        ui.label(RichText::new(value.to_string()).color(crate::ui::theme::MUTED));
+                        ui.label(RichText::new(value.to_string()).color(crate::ui::theme::muted_color()));
                     });
                 });
                 let response = ui

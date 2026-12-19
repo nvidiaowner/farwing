@@ -133,13 +133,13 @@ fn specification(
         egui::pos2(rect.left() + 10.0, rect.center().y),
         vec2(20.0, 20.0),
     );
-    paint_glyph(ui.painter(), icon, glyph, MUTED);
+    paint_glyph(ui.painter(), icon, glyph, muted_color());
     ui.painter().text(
         egui::pos2(rect.left() + 36.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
         FontId::proportional(font),
-        MUTED,
+        muted_color(),
     );
     // Room for the longest label in either language.
     let value_x = rect.left() + 156.0;
@@ -172,7 +172,7 @@ fn specification(
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, t().center.copy_device_id)
         });
-        paint_glyph(ui.painter(), button_rect.shrink(4.0), Glyph::Copy, MUTED);
+        paint_glyph(ui.painter(), button_rect.shrink(4.0), Glyph::Copy, muted_color());
         let feedback_id = ui.id().with(("copied-device-id", value));
         if response.clicked() {
             ui.ctx().copy_text(value.into());
@@ -191,7 +191,7 @@ fn specification(
     ui.painter().hline(
         rect.left()..=rect.right(),
         rect.bottom(),
-        Stroke::new(1.0, LINE),
+        Stroke::new(1.0, line_color()),
     );
 }
 
@@ -229,7 +229,7 @@ fn diagnostics_button(
 fn footer_width(ui: &egui::Ui, label: &str) -> f32 {
     let label = ui
         .painter()
-        .layout_no_wrap(label.into(), FontId::proportional(crate::ui::theme::BODY), TEXT)
+        .layout_no_wrap(label.into(), FontId::proportional(crate::ui::theme::BODY), text_color())
         .size()
         .x;
     (label + 29.0 + 24.0).max(144.0)
@@ -249,8 +249,8 @@ fn detail_button(
     };
     let color = match tone {
         ButtonTone::Primary => Color32::WHITE,
-        ButtonTone::Normal => TEXT,
-        ButtonTone::Danger => RED,
+        ButtonTone::Normal => text_color(),
+        ButtonTone::Danger => red_color(),
     };
     let (slot, _) = ui.allocate_exact_size(size, Sense::hover());
     let rect = egui::Rect::from_center_size(
@@ -264,7 +264,7 @@ fn detail_button(
     let color = if ui.is_enabled() && enabled {
         color
     } else {
-        MUTED.gamma_multiply(0.45)
+        muted_color().gamma_multiply(0.45)
     };
     let galley = ui.painter().layout_no_wrap(
         label.into(),
@@ -619,7 +619,7 @@ impl DeviceCenterApp {
         } else {
             &device.version_name
         };
-        let mut connect = false;
+        let mut connect = None;
         let mut audio_only = false;
         let mut edit = None;
         let mut power = None;
@@ -690,15 +690,15 @@ impl DeviceCenterApp {
                     egui::Align2::LEFT_TOP,
                     wallpaper_note,
                     FontId::proportional(crate::ui::theme::COMPACT_TEXT),
-                    MUTED,
+                    muted_color(),
                 );
             }
             let card = egui::Rect::from_min_size(at(pad, card_y), vec2(width - pad * 2.0, card_h));
-            ui.painter().rect_filled(card, theme::PANEL_RADIUS, SURFACE);
+            ui.painter().rect_filled(card, theme::PANEL_RADIUS, surface_color());
             ui.painter().rect_stroke(
                 card,
                 theme::PANEL_RADIUS,
-                Stroke::new(1.0, LINE),
+                Stroke::new(1.0, line_color()),
                 egui::StrokeKind::Inside,
             );
             let tile_side = 88.0;
@@ -706,11 +706,11 @@ impl DeviceCenterApp {
                 card.min + vec2(20.0, (card_h - tile_side) / 2.0),
                 vec2(tile_side, tile_side),
             );
-            ui.painter().rect_filled(tile, theme::PANEL_RADIUS, SIDEBAR);
+            ui.painter().rect_filled(tile, theme::PANEL_RADIUS, sidebar_color());
             ui.painter().rect_stroke(
                 tile,
                 theme::PANEL_RADIUS,
-                Stroke::new(1.0, LINE),
+                Stroke::new(1.0, line_color()),
                 egui::StrokeKind::Inside,
             );
             device_visuals::system_icon(
@@ -756,35 +756,21 @@ impl DeviceCenterApp {
                     egui::Label::new(
                         RichText::new(&summary_text)
                             .size(crate::ui::theme::COMPACT_TEXT)
-                            .color(MUTED),
+                            .color(muted_color()),
                     )
                     .truncate(),
                 )
                 .on_hover_text(&summary_text);
             if viewing {
                 let rect = egui::Rect::from_min_size(
-                    egui::pos2(card.right() - 176.0, card.top() + 28.0),
-                    vec2(156.0, theme::CONTROL_HEIGHT),
+                    egui::pos2(card.right() - 248.0, card.top() + 28.0),
+                    vec2(228.0, theme::CONTROL_HEIGHT),
                 );
                 let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
                 let issue = self.viewer_action_issue(&device);
-                let own_session = self.viewer_for_device(&id).is_some();
-                let button = detail_button(
-                    &mut button_ui,
-                    if own_session {
-                        text.open_viewer
-                    } else {
-                        text.connect_device
-                    },
-                    Glyph::Monitor,
-                    !self.mutation_pending && !self.logout_pending && issue.is_none(),
-                    rect.size(),
-                    ButtonTone::Primary,
-                );
-                connect = button.clicked();
-                if let Some(issue) = issue {
-                    button.on_disabled_hover_text(issue);
-                }
+                button_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    connect = super::device_list::connection_buttons(ui, issue.as_deref());
+                });
             }
             let power_actions = [
                 if device.is_connected() {
@@ -961,14 +947,14 @@ impl DeviceCenterApp {
                 egui::Align2::LEFT_TOP,
                 text.hardware_info,
                 FontId::proportional(crate::ui::theme::SECTION),
-                TEXT,
+                text_color(),
             );
             ui.painter().text(
                 egui::pos2(right, canvas.top() + info_y),
                 egui::Align2::LEFT_TOP,
                 text.device_info,
                 FontId::proportional(crate::ui::theme::SECTION),
-                TEXT,
+                text_color(),
             );
             for (i, hardware) in Hardware::ALL.into_iter().enumerate() {
                 let value = fields
@@ -1015,13 +1001,13 @@ impl DeviceCenterApp {
                     egui::pos2(middle, canvas.top() + info_y),
                     egui::pos2(middle, canvas.top() + table_bottom),
                 ],
-                Stroke::new(1.0, LINE),
+                Stroke::new(1.0, line_color()),
             );
             if owned {
                 ui.painter().hline(
                     card.left()..=card.right(),
                     canvas.top() + divider_y,
-                    Stroke::new(1.0, LINE),
+                    Stroke::new(1.0, line_color()),
                 );
                 let heading = ui.painter().text(
                     egui::pos2(
@@ -1031,7 +1017,7 @@ impl DeviceCenterApp {
                     egui::Align2::LEFT_CENTER,
                     text.device_management,
                     FontId::proportional(crate::ui::theme::SECTION),
-                    TEXT,
+                    text_color(),
                 );
                 // The buttons start after the heading, however long it is.
                 let inset = (heading.right() - card.left() + 16.0).max(108.0);
@@ -1118,9 +1104,9 @@ impl DeviceCenterApp {
         if files {
             self.open_file_transfer(id.clone());
         }
-        if connect || audio_only {
+        if connect.is_some() || audio_only {
             self.selected_device_id = Some(id);
-            self.start_viewer_mode(audio_only);
+            self.start_viewer_mode(connect.unwrap_or(true), audio_only);
         } else if camera {
             self.selected_device_id = Some(id);
             self.start_camera_viewer();

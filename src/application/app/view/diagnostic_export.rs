@@ -87,7 +87,7 @@ impl DeviceCenterApp {
             );
         }
         if let Some(error) = &state.error {
-            ui.colored_label(theme::RED, error);
+            ui.colored_label(theme::red_color(), error);
         }
     }
     fn diagnostic_bundle_input(&self) -> Input {

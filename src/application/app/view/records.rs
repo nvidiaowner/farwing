@@ -6,7 +6,7 @@ use crate::application::app::records::{RecordOperation, RecordsTab};
 use farwing_protocol::api::{AccountEvent, ConnectionRecord, RecordOutcome, RecordParty};
 
 fn small(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(RichText::new(text).size(theme::SMALL).color(MUTED)).wrap());
+    ui.add(egui::Label::new(RichText::new(text).size(theme::SMALL).color(muted_color())).wrap());
 }
 
 fn duration(seconds: i64) -> String {
@@ -65,7 +65,7 @@ fn row(ui: &mut egui::Ui, label: &str, value: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal_top(|ui| {
         ui.add_sized(
             [96.0, 18.0],
-            egui::Label::new(RichText::new(label).size(theme::SMALL).color(MUTED)),
+            egui::Label::new(RichText::new(label).size(theme::SMALL).color(muted_color())),
         );
         ui.vertical(value);
     });
@@ -136,7 +136,7 @@ fn record_details(ui: &mut egui::Ui, r: &ConnectionRecord) {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(format!("{direction} · {} · {}", f.name, bytes(f.bytes)));
                         let done = f.outcome == farwing_protocol::api::FileOutcome::Done;
-                        ui.label(RichText::new(outcome).color(if done { MUTED } else { AMBER }));
+                        ui.label(RichText::new(outcome).color(if done { muted_color() } else { amber_color() }));
                     });
                 }
                 if h.more_files > 0 {
@@ -186,9 +186,9 @@ fn record_card(ui: &mut egui::Ui, r: &ConnectionRecord, open: bool) -> bool {
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     let refused = (text.outcome)(&wire_name(r.outcome));
                     if r.outcome == RecordOutcome::Open {
-                        cards::chip(ui, text.open, GREEN);
+                        cards::chip(ui, text.open, green_color());
                     } else if !refused.is_empty() {
-                        cards::chip(ui, refused, if r.outcome == RecordOutcome::Busy { AMBER } else { RED });
+                        cards::chip(ui, refused, if r.outcome == RecordOutcome::Busy { amber_color() } else { red_color() });
                     } else {
                         small(ui, &duration(r.ended_at.unwrap_or(r.started_at) - r.started_at));
                     }
@@ -243,7 +243,7 @@ fn event_card(ui: &mut egui::Ui, e: &AccountEvent) {
                 });
                 if !e.ok {
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        cards::chip(ui, text.failed, RED);
+                        cards::chip(ui, text.failed, red_color());
                     });
                 }
             });
@@ -279,7 +279,7 @@ impl DeviceCenterApp {
                         egui::Spinner::new().size(18.0),
                     );
                 } else {
-                    refresh = super::assist_components::glyph(ui, Icon::Refresh, t().common.refresh, MUTED)
+                    refresh = super::assist_components::glyph(ui, Icon::Refresh, t().common.refresh, muted_color())
                         .clicked();
                 }
             });

@@ -10,12 +10,33 @@ use webrtc::peer_connection::RTCPeerConnection;
 /// What a forwarded connection needs from the host connection.
 #[derive(Clone)]
 pub(crate) struct HostSide {
+    pub performance: crate::diagnostics::performance::PerformanceMonitor,
     pub workers: Weak<SessionWorkers>,
     pub stop: CancellationToken,
     pub ice_servers: Vec<IceServer>,
     pub tracks: VideoTrackRegistry,
     /// Round trip to the host measured on the host connection.
     pub rtt_micros: Arc<AtomicU64>,
+}
+
+impl HostSide {
+    pub(crate) fn meter_traffic(&self, connection: Arc<RTCPeerConnection>, stop: CancellationToken) {
+        let performance = self.performance.clone();
+        tokio::spawn(async move {
+            let mut prior = 0;
+            loop {
+                let done = tokio::select! {
+                    _ = stop.cancelled() => true,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => false,
+                };
+                let stats = connection.get_stats().await;
+                if let Some(webrtc::stats::StatsReportType::Transport(ice)) = stats.reports.get("ice_transport") {
+                    super::statistics::record_transport_bytes(&performance, &mut prior, ice);
+                }
+                if done { break; }
+            }
+        });
+    }
 }
 
 pub(crate) struct Active {

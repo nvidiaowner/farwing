@@ -106,9 +106,9 @@ pub(super) fn popup(
                             text.diagnostics_saved
                         })
                         .color(if state.warnings > 0 {
-                            theme::AMBER
+                            theme::amber_color()
                         } else {
-                            theme::GREEN
+                            theme::green_color()
                         }),
                     );
                     let path = state.path.as_ref().unwrap();
@@ -118,7 +118,7 @@ pub(super) fn popup(
                                 path.file_name().unwrap_or_default().to_string_lossy(),
                             )
                             .size(theme::SMALL)
-                            .color(theme::MUTED),
+                            .color(theme::muted_color()),
                         )
                         .truncate(),
                     )
@@ -143,14 +143,14 @@ pub(super) fn popup(
                 }
                 Some(state) if state.error.is_some() => {
                     ui.label(
-                        egui::RichText::new(state.error.as_deref().unwrap()).color(theme::AMBER),
+                        egui::RichText::new(state.error.as_deref().unwrap()).color(theme::amber_color()),
                     );
                     start |= ui
                         .add_enabled(can_start, egui::Button::new(t().common.retry))
                         .clicked();
                 }
                 Some(_) => {
-                    ui.label(egui::RichText::new(text.get_cancelled).color(theme::MUTED));
+                    ui.label(egui::RichText::new(text.get_cancelled).color(theme::muted_color()));
                     start |= ui
                         .add_enabled(can_start, egui::Button::new(text.get_again))
                         .clicked();

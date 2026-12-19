@@ -541,6 +541,9 @@ impl ThreadedWindowsApp {
         let mut resize = None;
         let resize_aspect = self.current_presentation_size();
         let camera = self.stream_control.shows_camera(self._session.track_index);
+        if crate::ui::theme::refresh(&self.egui_context) {
+            crate::ui::chrome::configure_dwm_window(window);
+        }
         let output = self.egui_context.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
             if fullscreen {

@@ -47,10 +47,10 @@ pub(super) fn show_compact_performance(
         .title_bar(false)
         .frame(compact_performance_frame())
         .show(ctx, |ui| {
-            ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
+            ui.visuals_mut().override_text_color = Some(crate::ui::theme::text_color());
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.set_width(COMPACT_HUD_WIDTH);
-            compact_hud_line(ui, &format_uptime(stats.uptime), egui::Color32::WHITE);
+            compact_hud_line(ui, &format_uptime(stats.uptime), crate::ui::theme::text_color());
             compact_hud_line(ui, &stats.connection, connection_color(&stats.connection));
             compact_hud_line(
                 ui,
@@ -60,12 +60,13 @@ pub(super) fn show_compact_performance(
             compact_hud_line(
                 ui,
                 &format!("{:.1} Mbps", stats.bitrate_mbps),
-                egui::Color32::WHITE,
+                crate::ui::theme::text_color(),
             );
-            compact_hud_line(ui, &format_resolution(stats.decoded_resolution), egui::Color32::WHITE);
+            compact_hud_line(ui, &session_traffic(stats), crate::ui::theme::text_color());
+            compact_hud_line(ui, &format_resolution(stats.decoded_resolution), crate::ui::theme::text_color());
             let text = &t().viewer;
             let reference = stats.baidu_rtt_ms.map_or_else(|| "—".into(), |v| format!("{v} ms"));
-            compact_hud_line(ui, &(text.hud_baidu_rtt)(&reference), crate::ui::theme::MUTED);
+            compact_hud_line(ui, &(text.hud_baidu_rtt)(&reference), crate::ui::theme::muted_color());
             compact_hud_line(
                 ui,
                 &(text.hud_rtt)(&format_optional_ms(stats.health.value(Metric::Rtt))),
@@ -88,13 +89,32 @@ pub(super) fn show_compact_performance(
                 ),
                 health_color(stats.health.level(Metric::Loss)),
             );
-            compact_hud_line(ui, &stats.quality, egui::Color32::WHITE);
+            compact_hud_line(ui, &stats.quality, crate::ui::theme::text_color());
         });
+}
+
+pub(super) fn session_traffic(stats: &PerformanceSnapshot) -> String {
+    let mut value = stats.session_traffic_bytes as f64;
+    let mut unit = "B";
+    for next in ["KiB", "MiB", "GiB", "TiB"] {
+        if value < 1024.0 { break; }
+        value /= 1024.0;
+        unit = next;
+    }
+    format!("{} {value:.1} {unit}", t().viewer.session_traffic)
+}
+
+#[test]
+fn session_traffic_combines_connections_and_scales_binary_units() {
+    let monitor = PerformanceMonitor::new("");
+    monitor.add_transport_bytes(512 * 1024);
+    monitor.add_transport_bytes(1024 * 1024);
+    assert_eq!(session_traffic(&monitor.snapshot()), format!("{} 1.5 MiB", t().viewer.session_traffic));
 }
 
 pub(super) fn compact_performance_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(egui::Color32::from_black_alpha(165))
+        .fill(crate::ui::theme::bg_color().gamma_multiply(0.90))
         .stroke(egui::Stroke::NONE)
         .corner_radius(4.0)
         .inner_margin(egui::Margin::symmetric(7, 5))
@@ -106,7 +126,7 @@ pub(super) fn compact_hud_line(ui: &mut egui::Ui, text: &str, color: egui::Color
             egui::RichText::new(text)
                 .monospace()
                 .size(crate::ui::theme::MICRO)
-                .color(color.gamma_multiply(0.78)),
+                .color(color),
         )
         .truncate(),
     );
@@ -119,7 +139,7 @@ pub(super) fn connection_color(connection: &str) -> egui::Color32 {
     } else if connection.starts_with("TURN") {
         warning_color()
     } else {
-        egui::Color32::WHITE
+        crate::ui::theme::text_color()
     }
 }
 
@@ -152,20 +172,20 @@ pub(super) fn health_color(level: Option<Level>) -> egui::Color32 {
         Some(Level::Normal) => good_color(),
         Some(Level::Warning) => warning_color(),
         Some(Level::Bad) => bad_color(),
-        None => crate::ui::theme::MUTED,
+        None => crate::ui::theme::muted_color(),
     }
 }
 
 pub(super) fn good_color() -> egui::Color32 {
-    crate::ui::theme::GREEN
+    crate::ui::theme::green_color()
 }
 
 pub(super) fn warning_color() -> egui::Color32 {
-    crate::ui::theme::AMBER
+    crate::ui::theme::amber_color()
 }
 
 pub(super) fn bad_color() -> egui::Color32 {
-    crate::ui::theme::RED
+    crate::ui::theme::red_color()
 }
 
 pub(super) fn format_optional_ms(value: Option<f64>) -> String {

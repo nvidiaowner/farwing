@@ -181,7 +181,7 @@ pub(super) fn show(ui: &mut Ui, rgb: &mut [u8; 3], opacity: &mut u8) {
         ui.label(
             egui::RichText::new(t().controls.opacity)
                 .size(theme::SMALL)
-                .color(theme::MUTED),
+                .color(theme::muted_color()),
         );
         let (r, response) = ui.allocate_exact_size(
             vec2(width - 120., theme::ANNOTATION_COLOR_BAR_HEIGHT),
@@ -201,9 +201,9 @@ pub(super) fn show(ui: &mut Ui, rgb: &mut [u8; 3], opacity: &mut u8) {
                     cell,
                     0,
                     if (x + y) % 2 == 0 {
-                        theme::HOVER
+                        theme::hover_color()
                     } else {
-                        theme::SURFACE
+                        theme::surface_color()
                     },
                 );
             }
@@ -234,7 +234,7 @@ pub(super) fn show(ui: &mut Ui, rgb: &mut [u8; 3], opacity: &mut u8) {
         ui.label(
             egui::RichText::new("HEX")
                 .size(theme::SMALL)
-                .color(theme::MUTED),
+                .color(theme::muted_color()),
         );
         let response = ui.add(
             super::singleline(&mut editor.hex, theme::COMPACT_HEIGHT)
@@ -277,7 +277,7 @@ pub(super) fn show(ui: &mut Ui, rgb: &mut [u8; 3], opacity: &mut u8) {
                 ui.painter().rect_stroke(
                     r,
                     theme::CONTROL_RADIUS,
-                    Stroke::new(1., theme::TEXT),
+                    Stroke::new(1., theme::text_color()),
                     egui::StrokeKind::Inside,
                 );
             }

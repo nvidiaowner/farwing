@@ -71,7 +71,7 @@ pub(in crate::application::viewer) fn player_title_bar(
             .layout_no_wrap(
                 title.into(),
                 egui::FontId::proportional(crate::ui::theme::BODY),
-                crate::ui::theme::TEXT,
+                crate::ui::theme::text_color(),
             )
             .size()
             .x
@@ -159,7 +159,7 @@ pub(in crate::application::viewer) fn player_title_bar(
                 egui::RichText::new(bar.title.trim_start_matches(crate::VIEWER_TITLE_PREFIX))
                     .size(crate::ui::theme::BODY)
                     .strong()
-                    .color(crate::ui::theme::TEXT),
+                    .color(crate::ui::theme::text_color()),
             )
             .truncate(),
         );
@@ -214,7 +214,7 @@ pub(in crate::application::viewer) fn player_title_bar(
             egui::Label::new(
                 egui::RichText::new(parameters)
                     .size(crate::ui::theme::TINY)
-                    .color(crate::ui::theme::MUTED),
+                    .color(crate::ui::theme::muted_color()),
             )
             .truncate(),
         )
@@ -424,7 +424,7 @@ pub(in crate::application::viewer) fn player_title_bar(
             egui::pos2(controls_rect.min.x, rect.min.y + 8.0),
             egui::pos2(controls_rect.min.x, rect.max.y - 8.0),
         ],
-        egui::Stroke::new(1.0, crate::ui::theme::LINE),
+        egui::Stroke::new(1.0, crate::ui::theme::line_color()),
     );
     ui.advance_cursor_after_rect(rect);
     action

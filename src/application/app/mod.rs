@@ -964,7 +964,7 @@ impl DeviceCenterApp {
     }
 
     fn start_viewer(&mut self) {
-        self.start_viewer_mode(false);
+        self.start_viewer_mode(false, false);
     }
     /// A window for the selected device's cameras only.
     fn start_camera_viewer(&mut self) {
@@ -989,7 +989,7 @@ impl DeviceCenterApp {
             },
         );
     }
-    fn start_viewer_mode(&mut self, audio_only: bool) {
+    fn start_viewer_mode(&mut self, view_only: bool, audio_only: bool) {
         if self.logout_pending || self.mutation_pending {
             return;
         }
@@ -1007,17 +1007,22 @@ impl DeviceCenterApp {
         }
         if let Some(session) = self.viewer_for_device(&device.device_id) {
             if !session.closing {
+                session.handle.request_control_mode(!view_only && !audio_only);
                 session.handle.request_audio_only(audio_only);
                 session.handle.focus();
             }
             return;
         }
 
-        self.spawn_viewer(
+        self.spawn_viewer_with(
             display_alias(&device).to_owned(),
             Some(device.device_id.clone()),
             None,
-            audio_only,
+            ConnectionMediaOptions {
+                audio_only,
+                view_only,
+                ..self.media
+            },
         );
     }
 
@@ -1098,6 +1103,9 @@ impl DeviceCenterApp {
                         .is_some_and(|id| s.device_id.as_ref() == Some(id)))
         }) {
             if !session.closing {
+                session
+                    .handle
+                    .request_control_mode(!options.view_only && !audio_only && !camera);
                 session.handle.request_audio_only(audio_only);
                 session.handle.focus();
             }
@@ -1137,10 +1145,15 @@ impl DeviceCenterApp {
         }
     }
     /// Open a viewer for a host reached directly (§12), logged in or not.
-    fn spawn_direct_viewer(&mut self, request: crate::session::controller::DirectRequest) {
+    fn spawn_direct_viewer(
+        &mut self,
+        request: crate::session::controller::DirectRequest,
+        view_only: bool,
+    ) {
         let key = viewing::Key::Direct(request.label());
         if let Some(session) = self.viewers.active.iter().find(|s| s.key == key) {
             if !session.closing {
+                session.handle.request_control_mode(!view_only);
                 session.handle.focus();
             }
             return;
@@ -1158,7 +1171,10 @@ impl DeviceCenterApp {
                 device_id: None,
                 assist: None,
                 direct: Some(request),
-                options: self.media,
+                options: ConnectionMediaOptions {
+                    view_only,
+                    ..self.media
+                },
                 background: None,
             })
             .is_err()

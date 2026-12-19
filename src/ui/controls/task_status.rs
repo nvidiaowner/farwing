@@ -10,5 +10,5 @@ pub(crate) fn task_button_progress(ui: &egui::Ui, button: egui::Rect, fraction: 
         ),
     );
     ui.painter()
-        .rect_filled(rect, theme::CONTROL_RADIUS, ACCENT);
+        .rect_filled(rect, theme::CONTROL_RADIUS, accent_color());
 }

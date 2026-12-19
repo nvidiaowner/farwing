@@ -18,6 +18,10 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 impl farwing_net::rtc::recovery::RecoveryFeedback for StreamControlHandle {
+    fn preview_idle(&self) -> bool {
+        *self.viewer_idle.borrow()
+    }
+
     fn enabled(&self) -> bool {
         crate::features::stream_control::controller_recovery()
             && self.peer_supports(peer::feature::VIDEO_RECOVERY)
@@ -363,13 +367,19 @@ async fn send_session_messages(
 ) {
     let mut annotation_tick = tokio::time::interval(Duration::from_millis(16));
     annotation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut activity = stream_control.viewer_idle.subscribe();
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
     stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while !text_channel.is_closed() {
         tokio::select! {
             _ = annotation_tick.tick() => stream_control.annotation_tick(),
-            _ = stats_tick.tick() => {
-                if let Some(frame) = stream_control.receiver_stats_frame()
+            changed = async {
+                tokio::select! {
+                    _ = stats_tick.tick() => false,
+                    _ = activity.changed() => true,
+                }
+            } => {
+                if let Some(frame) = stream_control.receiver_stats_frame(changed)
                     && let Err(error) = crate::transport::outbox::send(&text_channel, Bytes::from(frame)).await
                 {
                     tracing::debug!(%error, "receiver statistics send failed");

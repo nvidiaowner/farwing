@@ -250,7 +250,8 @@ pub(super) fn capture_loop(
         let budget_size =
             crate::features::host::parameters::bitrate_size(source_size, wanted.maximum, wanted.resolution);
         // Automatic quality judges the link only while frames flow.
-        let flowing = wanted.sending
+        let flowing = !wanted.viewer_idle
+            && wanted.sending
             && wanted.capturing
             && connected.load(Ordering::Acquire)
             && membership
@@ -410,6 +411,7 @@ pub(super) fn capture_loop(
             && wanted.sending
             && !replaced;
         let own_peak = link.media_rate.min(bounds.maximum);
+        membership.set_idle(wanted.viewer_idle && source.screen().is_some());
         membership.vote(SendControl::vote(own_active, bounds, link, wanted.fps));
         if let Some(group) = membership.aggregate().filter(|group| group.fps > 0) {
             wanted.fps = group.fps;

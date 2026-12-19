@@ -20,6 +20,33 @@ enum TabCommand {
 const PIP_SIZE: (f64, f64) = (400.0, 268.0);
 const PIP_MINIMUM: (f64, f64) = (240.0, 168.0);
 
+const BACKGROUND_GRACE: Duration = Duration::from_secs(30);
+
+fn background_idle(since: &mut Option<Instant>, foreground: bool, now: Instant) -> bool {
+    if foreground {
+        *since = None;
+        return false;
+    }
+    now.duration_since(*since.get_or_insert(now)) >= BACKGROUND_GRACE
+}
+
+#[cfg(test)]
+#[test]
+fn background_idle_requires_thirty_uninterrupted_seconds() {
+    let now = Instant::now();
+    let mut since = None;
+    let mut at = |seconds, foreground| {
+        background_idle(&mut since, foreground, now + Duration::from_secs(seconds))
+    };
+    assert!(!at(0, false));
+    assert!(!at(29, false));
+    assert!(at(30, false));
+    assert!(!at(31, true));
+    assert!(!at(32, false));
+    assert!(!at(61, false));
+    assert!(at(62, false));
+}
+
 #[derive(Default)]
 pub(super) struct ScreenTabBar {
     pub(super) device_switch: Option<super::super::device_switch::DeviceSwitcher>,
@@ -284,6 +311,7 @@ struct ScreenWindow {
 }
 
 pub(super) struct ScreenWindows {
+    background_since: Option<Instant>,
     windows: HashMap<WindowId, ScreenWindow>,
     sessions: HashMap<i32, Arc<NativeViewerSession>>,
     factory: ScreenPlayback,
@@ -338,6 +366,7 @@ impl ScreenWindows {
             window,
         };
         let mut group = Self {
+            background_since: None,
             windows: HashMap::from([(slot.window.id(), slot)]),
             sessions: HashMap::from([(session.track_index, session)]),
             factory,
@@ -955,6 +984,16 @@ impl ScreenWindows {
         if self.shutdown.load(Ordering::Acquire) || self.windows.is_empty() {
             return false;
         }
+        let foreground = self.windows.values().any(|slot| {
+            !slot.window.is_minimized().unwrap_or(false)
+                && slot.window.is_visible().unwrap_or(true)
+                && (slot.window.has_focus() || super::mini::active(&slot.window))
+        });
+        self.factory.set_idle(background_idle(
+            &mut self.background_since,
+            foreground,
+            Instant::now(),
+        ));
         let ids: Vec<_> = self.windows.keys().copied().collect();
         for id in &ids {
             let slot = self.windows.get_mut(id).expect("window exists");

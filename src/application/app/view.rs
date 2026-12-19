@@ -1,8 +1,8 @@
 //! Device-center presentation. Network/account ownership remains in app.rs.
 use super::*;
 use crate::ui::theme::{
-    self, ACCENT as BLUE, AMBER, BG, GREEN, LINE, LOGO_LOADING, LOGO_LOGIN, LOGO_SIDEBAR, MUTED,
-    RED, SIDEBAR, SURFACE, TEXT,
+    self, accent_color, amber_color, bg_color, green_color, line_color, LOGO_LOADING, LOGO_LOGIN, LOGO_SIDEBAR, muted_color,
+    red_color, sidebar_color, surface_color, text_color,
 };
 use crate::i18n::t;
 use egui::{Align, Color32, FontId, RichText, Sense, Stroke, vec2};
@@ -391,13 +391,13 @@ fn nav_item(
     });
     if selected || response.hovered() || response.has_focus() {
         ui.painter()
-            .rect_filled(rect, 5.0, if selected { theme::SELECTED } else { SURFACE });
+            .rect_filled(rect, 5.0, if selected { theme::selected_color() } else { surface_color() });
     }
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect,
             theme::CONTROL_RADIUS,
-            Stroke::new(1.0, theme::BORDER_FOCUS),
+            Stroke::new(1.0, theme::border_focus_color()),
             egui::StrokeKind::Inside,
         );
     }
@@ -405,21 +405,21 @@ fn nav_item(
         ui.painter(),
         egui::Rect::from_center_size(rect.left_center() + vec2(20.0, 0.0), vec2(22.0, 22.0)),
         icon,
-        if selected { BLUE } else { MUTED },
+        if selected { accent_color() } else { muted_color() },
     );
     ui.painter().text(
         rect.left_center() + vec2(42.0, 0.0),
         egui::Align2::LEFT_CENTER,
         title,
         FontId::proportional(crate::ui::theme::BODY),
-        if locked && !selected { MUTED } else { TEXT },
+        if locked && !selected { muted_color() } else { text_color() },
     );
     if locked {
         cards::paint_lock(
             ui.painter(),
             rect.right_center() - vec2(16.0, 0.0),
             12.0,
-            MUTED,
+            muted_color(),
         );
     } else if let Some(count) = count {
         ui.painter().text(
@@ -427,7 +427,7 @@ fn nav_item(
             egui::Align2::RIGHT_CENTER,
             count.to_string(),
             FontId::proportional(crate::ui::theme::SMALL),
-            MUTED,
+            muted_color(),
         );
     }
     response.clicked()
@@ -449,7 +449,7 @@ fn form_row_content(
         let label_width = (ui.available_width() - 258.0).max(160.0);
         let measure = |text: &str, size: f32| {
             ui.painter()
-                .layout(text.to_owned(), FontId::proportional(size), TEXT, label_width)
+                .layout(text.to_owned(), FontId::proportional(size), text_color(), label_width)
                 .size()
                 .y
         };
@@ -469,7 +469,7 @@ fn form_row_content(
                     ui.label(
                         RichText::new(hint)
                             .size(crate::ui::theme::SMALL)
-                            .color(MUTED),
+                            .color(muted_color()),
                     );
                 }
             },
@@ -494,7 +494,7 @@ fn login_card(
     content: impl FnOnce(&mut egui::Ui),
 ) {
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(BG).inner_margin(24))
+        .frame(egui::Frame::new().fill(bg_color()).inner_margin(24))
         .show(root, |ui| {
             let bounds = ui.available_rect_before_wrap();
             // The card ends where its content does, measured on the last
@@ -515,11 +515,11 @@ fn login_card(
                 theme::PANEL_RADIUS,
                 Color32::from_black_alpha(28),
             );
-            painter.rect_filled(card, theme::PANEL_RADIUS, crate::ui::theme::SURFACE);
+            painter.rect_filled(card, theme::PANEL_RADIUS, crate::ui::theme::surface_color());
             painter.rect_stroke(
                 card,
                 theme::PANEL_RADIUS,
-                Stroke::new(1.0, LINE),
+                Stroke::new(1.0, line_color()),
                 egui::StrokeKind::Inside,
             );
             let logo = crate::ui::branding::logo_size(LOGO_LOGIN);
@@ -528,7 +528,7 @@ fn login_card(
                 card.center().x - logo.x * 0.5,
                 card.top() + 50.0,
                 LOGO_LOGIN,
-                TEXT,
+                text_color(),
             );
             let column = egui::Rect::from_min_max(
                 egui::pos2(card.left() + 40.0, card.top() + 98.0),
@@ -616,7 +616,7 @@ impl DeviceCenterApp {
             self.center_ui.detail_id = None;
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG).inner_margin(
+            .frame(egui::Frame::new().fill(bg_color()).inner_margin(
                 if matches!(self.center_ui.page, Page::DeviceDetails | Page::Chat) && !locked {
                     egui::Margin::ZERO
                 } else {
@@ -659,7 +659,7 @@ impl DeviceCenterApp {
             .resizable(false)
             .exact_size(theme::SIDEBAR_WIDTH)
             .frame(
-                egui::Frame::new().fill(SIDEBAR).inner_margin(egui::Margin {
+                egui::Frame::new().fill(sidebar_color()).inner_margin(egui::Margin {
                     left: 12,
                     right: 12,
                     top: 20,
@@ -677,7 +677,7 @@ impl DeviceCenterApp {
                     row.center().x - logo.x * 0.5,
                     row.center().y,
                     LOGO_SIDEBAR,
-                    TEXT,
+                    text_color(),
                 );
                 ui.add_space(24.0);
                 let count = self
@@ -818,7 +818,7 @@ impl DeviceCenterApp {
         let left = bounds.left() + 6.0;
         let right = bounds.right() - 6.0;
         ui.painter()
-            .hline(left..=right, bounds.top(), Stroke::new(1.0, LINE));
+            .hline(left..=right, bounds.top(), Stroke::new(1.0, line_color()));
         if self.needs_login() {
             self.signed_out_footer(ui, bounds);
             return;
@@ -844,7 +844,7 @@ impl DeviceCenterApp {
                     egui::Label::new(
                         RichText::new(account)
                             .size(crate::ui::theme::BODY)
-                            .color(TEXT),
+                            .color(text_color()),
                     )
                     .truncate(),
                 )
@@ -867,13 +867,13 @@ impl DeviceCenterApp {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, t().common.sign_out)
             });
             if response.hovered() {
-                ui.painter().rect_filled(exit, 5.0, SURFACE);
+                ui.painter().rect_filled(exit, 5.0, surface_color());
             }
             paint_icon(
                 ui.painter(),
                 exit,
                 Icon::Logout,
-                if response.hovered() { TEXT } else { MUTED },
+                if response.hovered() { text_color() } else { muted_color() },
             );
             if response.clicked() {
                 self.logout();
@@ -890,31 +890,31 @@ impl DeviceCenterApp {
         let (label, color, mut hint, destination) = match &self.updates.state {
             State::Checking => (
                 text.checking.into(),
-                MUTED,
+                muted_color(),
                 (text.current_version)(&current),
                 None,
             ),
             State::Current => (
                 current.clone(),
-                MUTED,
+                muted_color(),
                 (text.up_to_date)(prerelease_offered).to_owned(),
                 None,
             ),
             State::Ahead => (
                 current.clone(),
-                MUTED,
+                muted_color(),
                 (text.ahead_of_release)(prerelease_offered).to_owned(),
                 None,
             ),
             State::NoRelease => (
                 current.clone(),
-                MUTED,
+                muted_color(),
                 (text.no_public_release)(prerelease_offered).to_owned(),
                 None,
             ),
             State::Failed(error) => (
                 format!("{current} !"),
-                AMBER,
+                amber_color(),
                 (text.update_check_failed)(error),
                 None,
             ),
@@ -931,7 +931,7 @@ impl DeviceCenterApp {
                     } else {
                         text.new_version.into()
                     },
-                    BLUE,
+                    accent_color(),
                     (text.update_available)(*prerelease, version, &current),
                     Some(url.clone()),
                 )
@@ -990,7 +990,7 @@ impl DeviceCenterApp {
                 rect.right_center() - vec2(text_size.x, text_size.y * 0.5),
                 text,
                 if enabled && response.hovered() {
-                    BLUE
+                    accent_color()
                 } else {
                     color
                 },
@@ -1112,7 +1112,7 @@ impl DeviceCenterApp {
             egui::Label::new(
                 RichText::new(&text)
                     .size(crate::ui::theme::SMALL)
-                    .color(MUTED),
+                    .color(muted_color()),
             )
             .truncate(),
         )
@@ -1194,7 +1194,7 @@ impl DeviceCenterApp {
                     RichText::new(&edit.device.device_id)
                         .monospace()
                         .small()
-                        .color(MUTED),
+                        .color(muted_color()),
                 );
                 ui.add_space(12.0);
                 if rename {
@@ -1222,7 +1222,7 @@ impl DeviceCenterApp {
                     }
                 } else {
                     if self.viewer_for_device(&edit.device.device_id).is_some() {
-                        ui.colored_label(AMBER, t().center.viewing_will_end);
+                        ui.colored_label(amber_color(), t().center.viewing_will_end);
                     }
                 }
                 let (accept, dismiss) = crate::ui::controls::dialog_actions(
@@ -1265,7 +1265,7 @@ impl DeviceCenterApp {
 
     fn loading_page(&self, root: &mut egui::Ui) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG))
+            .frame(egui::Frame::new().fill(bg_color()))
             .show(root, |ui| {
                 let bounds = ui.available_rect_before_wrap();
                 let center = bounds.center();
@@ -1275,7 +1275,7 @@ impl DeviceCenterApp {
                     center.x - logo.x * 0.5,
                     center.y - 160.0,
                     LOGO_LOADING,
-                    TEXT,
+                    text_color(),
                 );
                 let width = (bounds.width() - 48.0).min(440.0);
                 let rect = egui::Rect::from_min_size(
@@ -1304,7 +1304,7 @@ impl DeviceCenterApp {
                     egui::ProgressBar::new(current as f32 / StartupStage::ALL.len() as f32)
                         .desired_width(width)
                         .desired_height(7.0)
-                        .fill(BLUE),
+                        .fill(accent_color()),
                 );
                 content.add_space(12.0);
                 for (index, stage) in StartupStage::ALL.iter().enumerate() {
@@ -1315,26 +1315,26 @@ impl DeviceCenterApp {
                             let c = mark.center();
                             ui.painter().line_segment(
                                 [c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.0)],
-                                Stroke::new(1.5, GREEN),
+                                Stroke::new(1.5, green_color()),
                             );
                             ui.painter().line_segment(
                                 [c + vec2(-1.0, 3.0), c + vec2(5.0, -4.0)],
-                                Stroke::new(1.5, GREEN),
+                                Stroke::new(1.5, green_color()),
                             );
                         } else {
                             ui.painter().circle_stroke(
                                 mark.center(),
                                 4.0,
-                                Stroke::new(1.3, if active { BLUE } else { LINE }),
+                                Stroke::new(1.3, if active { accent_color() } else { line_color() }),
                             );
                             if active {
-                                ui.painter().circle_filled(mark.center(), 2.0, BLUE);
+                                ui.painter().circle_filled(mark.center(), 2.0, accent_color());
                             }
                         }
                         ui.label(
                             RichText::new(stage.title())
                                 .size(crate::ui::theme::COMPACT_TEXT)
-                                .color(if active { TEXT } else { MUTED }),
+                                .color(if active { text_color() } else { muted_color() }),
                         );
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                             let text = &t().center;
@@ -1353,7 +1353,7 @@ impl DeviceCenterApp {
                             ui.label(
                                 RichText::new(status)
                                     .size(crate::ui::theme::SMALL)
-                                    .color(if active { BLUE } else { MUTED }),
+                                    .color(if active { accent_color() } else { muted_color() }),
                             );
                         });
                     });
@@ -1459,7 +1459,7 @@ fn divider(ui: &mut egui::Ui, text: &str) {
     let galley = ui.painter().layout_no_wrap(
         text.into(),
         FontId::proportional(theme::SMALL),
-        MUTED,
+        muted_color(),
     );
     let half = galley.size().x / 2.0 + 10.0;
     let y = rect.center().y;
@@ -1468,10 +1468,10 @@ fn divider(ui: &mut egui::Ui, text: &str) {
         (rect.center().x + half, rect.right()),
     ] {
         ui.painter()
-            .hline(from..=to, y, Stroke::new(1.0, LINE));
+            .hline(from..=to, y, Stroke::new(1.0, line_color()));
     }
     ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, MUTED);
+        .galley(rect.center() - galley.size() / 2.0, galley, muted_color());
     ui.add_space(6.0);
 }
 
@@ -1480,7 +1480,7 @@ fn server_step(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, action: &mut
     let text = &t().center;
     let width = ui.available_width();
     step_title(ui, text.connect_server);
-    ui.label(RichText::new(text.server_address).color(MUTED));
+    ui.label(RichText::new(text.server_address).color(muted_color()));
     let before = form.server.clone();
     ui.add_enabled_ui(!busy, |ui| {
         let response = ui.add_sized(
@@ -1498,7 +1498,7 @@ fn server_step(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, action: &mut
         form.advance = false;
     }
     ui.add_space(6.0);
-    ui.label(RichText::new(text.fingerprint_optional).color(MUTED));
+    ui.label(RichText::new(text.fingerprint_optional).color(muted_color()));
     ui.add_enabled_ui(!busy, |ui| {
         ui.add_sized(
             [width, theme::CONTROL_HEIGHT],
@@ -1525,13 +1525,11 @@ fn server_step(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, action: &mut
         action.next |= ui
             .add_enabled(
                 ready,
-                login_button(if form.saving_server || (form.advance && form.probing()) {
+                crate::ui::controls::centered_primary(if form.saving_server || (form.advance && form.probing()) {
                     text.connecting
                 } else {
                     t().common.next
                 })
-                .fill(BLUE)
-                .stroke(Stroke::NONE)
                 .min_size(vec2(half, theme::CONTROL_HEIGHT)),
             )
             .clicked();
@@ -1549,7 +1547,7 @@ fn server_step(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, action: &mut
                     text.certificate_untrusted
                 })
                 .size(theme::COMPACT_TEXT)
-                .color(if trusted { MUTED } else { AMBER }),
+                .color(if trusted { muted_color() } else { amber_color() }),
             );
             ui.add(
                 egui::Label::new(
@@ -1571,7 +1569,7 @@ fn server_step(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, action: &mut
         }
         Some(Err(error)) => {
             ui.add_space(6.0);
-            ui.colored_label(AMBER, error);
+            ui.colored_label(amber_color(), error);
         }
         None => {}
     }
@@ -1579,7 +1577,7 @@ fn server_step(ui: &mut egui::Ui, form: &mut LoginForm, busy: bool, action: &mut
         && !form.saving_server
     {
         ui.add_space(4.0);
-        ui.colored_label(AMBER, error);
+        ui.colored_label(amber_color(), error);
         if let Some((version, url)) = &form.newer_client
             && ui
                 .add(egui::Link::new(format!("{} v{version}", t().settings.download)))
@@ -1610,18 +1608,18 @@ fn account_step(
     step_title(ui, text.sign_in_title);
     let origin = LoginForm::saved_origin().unwrap_or_else(|| form.server.clone());
     ui.horizontal(|ui| {
-        ui.label(RichText::new(text.server).color(MUTED));
-        ui.add(egui::Label::new(RichText::new(&origin).color(TEXT)).truncate())
+        ui.label(RichText::new(text.server).color(muted_color()));
+        ui.add(egui::Label::new(RichText::new(&origin).color(text_color())).truncate())
             .on_hover_text(&origin);
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             action.change_server |= ui.add_enabled(!busy, egui::Link::new(text.change)).clicked();
         });
     });
     if let Some(warning) = &form.server_warning {
-        ui.label(RichText::new(warning).size(theme::COMPACT_TEXT).color(AMBER));
+        ui.label(RichText::new(warning).size(theme::COMPACT_TEXT).color(amber_color()));
     }
     ui.add_space(8.0);
-    ui.label(RichText::new(text.username).color(MUTED));
+    ui.label(RichText::new(text.username).color(muted_color()));
     ui.add_enabled_ui(!busy, |ui| {
         ui.add_sized(
             [width, theme::CONTROL_HEIGHT],
@@ -1629,7 +1627,7 @@ fn account_step(
         );
     });
     ui.add_space(6.0);
-    ui.label(RichText::new(text.password).color(MUTED));
+    ui.label(RichText::new(text.password).color(muted_color()));
     ui.add_enabled_ui(!busy, |ui| {
         let response = ui.add_sized(
             [width, theme::CONTROL_HEIGHT],
@@ -1646,13 +1644,11 @@ fn account_step(
         .add_enabled_ui(!busy && form.can_submit(), |ui| {
             ui.add_sized(
                 [width, theme::CONTROL_HEIGHT],
-                login_button(if form.submitting {
+                crate::ui::controls::centered_primary(if form.submitting {
                     text.signing_in
                 } else {
                     t().common.sign_in
-                })
-                    .fill(BLUE)
-                    .stroke(Stroke::NONE),
+                }),
             )
         })
         .inner
@@ -1662,7 +1658,7 @@ fn account_step(
             ui.label(
                 RichText::new(&form.status)
                     .size(theme::COMPACT_TEXT)
-                    .color(MUTED),
+                    .color(muted_color()),
             );
         } else if !busy && form.error.is_some() && !form.status.is_empty() {
             crate::ui::controls::notice(

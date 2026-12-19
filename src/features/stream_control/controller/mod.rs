@@ -59,6 +59,7 @@ pub struct StreamControlSnapshot {
     pub auto_quality_label: String,
     pub true_color_supported: bool,
     pub mouse_preference: MouseMode,
+    pub(crate) control_intent: bool,
     pub mouse_mode: MouseMode,
     pub mouse_pending: bool,
     /// Control awaits the host's user (asked for this connection).
@@ -113,6 +114,7 @@ pub(crate) struct ControlEndpoints {
 
 #[derive(Clone)]
 pub struct StreamControlHandle {
+    pub(crate) viewer_idle: tokio::sync::watch::Sender<bool>,
     audio_mode: tokio::sync::watch::Sender<bool>,
     audio_quality: Arc<Mutex<audio_quality::State>>,
     endpoints: ControlEndpoints,
@@ -152,6 +154,7 @@ struct StreamControlState {
         tokio::sync::watch::Sender<Option<crate::features::viewing_settings::DevicePreferences>>,
     device_persistence_error: Option<String>,
     restore_input_pending: bool,
+    control_intent: bool,
     remote_cursor: crate::features::remote_cursor::RemoteCursorState,
     cursor_sync_needed: bool,
     cursor_desired_capture: bool,
@@ -245,6 +248,7 @@ impl StreamControlHandle {
             device_preference_updates: tokio::sync::watch::channel(None).0,
             device_persistence_error: None,
             restore_input_pending: false,
+            control_intent: false,
             remote_notice: None,
             remote_notices: 0,
             turn_request: None,
@@ -297,6 +301,7 @@ impl StreamControlHandle {
         });
         (
             Self {
+                viewer_idle: tokio::sync::watch::channel(false).0,
                 audio_mode: tokio::sync::watch::channel(profile.audio_only).0,
                 audio_quality: Arc::new(Mutex::new(audio_quality::State::new(profile.audio_only))),
                 endpoints,
@@ -446,6 +451,7 @@ impl StreamControlHandle {
                 .is_some_and(|limits| limits.lossless),
             lan: state.lan,
             mouse_preference: state.device_preferences.mouse_mode,
+            control_intent: state.control_intent,
             mouse_mode: state.mouse.mode(),
             mouse_pending: state.mouse.waiting_for_neutral() || state.mouse.transport_recovering(),
             control_asking: state.turn_request.is_some_and(|(_, _, ask)| ask),

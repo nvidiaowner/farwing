@@ -681,6 +681,9 @@ impl WindowsConnectionApp {
         let started = Instant::now();
         let input = self.egui_winit.take_egui_input(window);
         let mut resize = None;
+        if crate::ui::theme::refresh(&self.egui_context) {
+            crate::ui::chrome::configure_dwm_window(window);
+        }
         let output = self.egui_context.run_ui(input, |ui| {
             resize = borderless_resize(ui, window, None);
             title_bar_panel(ui, "connection-window-chrome", title_bar_height(), |ui| {
