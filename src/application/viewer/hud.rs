@@ -1,9 +1,16 @@
 //! Performance overlay formatting and presentation modes.
-use crate::i18n::t;
 use super::{COMPACT_HUD_WIDTH, performance_panel};
 use crate::diagnostics::performance::health::{Level, Metric};
 use crate::diagnostics::performance::{PerformanceMonitor, PerformanceSnapshot};
+use crate::i18n::t;
+use crate::ui::theme;
 use std::time::Duration;
+
+const HUD_INK: egui::Color32 = egui::Color32::from_rgb(224, 235, 250);
+const HUD_MUTED: egui::Color32 = egui::Color32::from_rgb(171, 194, 221);
+const HUD_GOOD: egui::Color32 = egui::Color32::from_rgb(110, 231, 183);
+const HUD_WARNING: egui::Color32 = egui::Color32::from_rgb(253, 211, 120);
+const HUD_BAD: egui::Color32 = egui::Color32::from_rgb(252, 165, 165);
 
 pub(in crate::application) fn show_performance_overlay(
     ctx: &egui::Context,
@@ -47,49 +54,34 @@ pub(super) fn show_compact_performance(
         .title_bar(false)
         .frame(compact_performance_frame())
         .show(ctx, |ui| {
-            ui.visuals_mut().override_text_color = Some(crate::ui::theme::text_color());
+            ui.visuals_mut().override_text_color = Some(HUD_INK);
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.set_width(COMPACT_HUD_WIDTH);
-            compact_hud_line(ui, &format_uptime(stats.uptime), crate::ui::theme::text_color());
-            compact_hud_line(ui, &stats.connection, connection_color(&stats.connection));
+            compact_hud_line(ui, &format_uptime(stats.uptime), HUD_INK);
+            compact_hud_line(ui, &stats.connection, compact_connection_color(&stats.connection));
             compact_hud_line(
                 ui,
                 &format!("{:.0} fps", stats.actual_fps),
-                frame_rate_color(stats),
+                compact_health_color(stats.health.level(Metric::PresentationStall)),
             );
-            compact_hud_line(
-                ui,
-                &format!("{:.1} Mbps", stats.bitrate_mbps),
-                crate::ui::theme::text_color(),
-            );
-            compact_hud_line(ui, &session_traffic(stats), crate::ui::theme::text_color());
-            compact_hud_line(ui, &format_resolution(stats.decoded_resolution), crate::ui::theme::text_color());
+            compact_hud_line(ui, &format!("{:.1} Mbps", stats.bitrate_mbps), HUD_INK);
+            compact_hud_line(ui, &session_traffic(stats), HUD_INK);
             let text = &t().viewer;
             let reference = stats.baidu_rtt_ms.map_or_else(|| "—".into(), |v| format!("{v} ms"));
-            compact_hud_line(ui, &(text.hud_baidu_rtt)(&reference), crate::ui::theme::muted_color());
-            compact_hud_line(
-                ui,
-                &(text.hud_rtt)(&format_optional_ms(stats.health.value(Metric::Rtt))),
-                health_color(stats.health.level(Metric::Rtt)),
-            );
-            compact_hud_line(
-                ui,
-                &(text.hud_frame_delay)(&format_optional_ms(
-                    stats.health.value(Metric::FrameDelay),
-                )),
-                health_color(stats.health.level(Metric::FrameDelay)),
-            );
-            compact_hud_line(
-                ui,
-                &(text.hud_loss)(
-                    &stats
-                        .health
-                        .value(Metric::Loss)
-                        .map_or_else(|| "—".into(), |v| format!("{v:.2}%")),
-                ),
-                health_color(stats.health.level(Metric::Loss)),
-            );
-            compact_hud_line(ui, &stats.quality, crate::ui::theme::text_color());
+            compact_hud_line(ui, &(text.hud_baidu_rtt)(&reference), HUD_MUTED);
+            for (metric, label) in [
+                (Metric::Rtt, text.hud_rtt),
+                (Metric::FrameDelay, text.hud_frame_delay),
+                (Metric::Loss, text.hud_loss),
+            ] {
+                let value = match stats.health.value(metric) {
+                    Some(v) if metric == Metric::Loss => metric.format(v),
+                    Some(v) => format!("{v:.0} ms"),
+                    None => "—".into(),
+                };
+                compact_hud_line(ui, &label(&value), compact_health_color(stats.health.level(metric)));
+            }
+            compact_hud_line(ui, &stats.quality, HUD_INK);
         });
 }
 
@@ -104,42 +96,53 @@ pub(super) fn session_traffic(stats: &PerformanceSnapshot) -> String {
     format!("{} {value:.1} {unit}", t().viewer.session_traffic)
 }
 
-#[test]
-fn session_traffic_combines_connections_and_scales_binary_units() {
-    let monitor = PerformanceMonitor::new("");
-    monitor.add_transport_bytes(512 * 1024);
-    monitor.add_transport_bytes(1024 * 1024);
-    assert_eq!(session_traffic(&monitor.snapshot()), format!("{} 1.5 MiB", t().viewer.session_traffic));
-}
-
 pub(super) fn compact_performance_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(crate::ui::theme::bg_color().gamma_multiply(0.90))
-        .stroke(egui::Stroke::NONE)
+        .fill(egui::Color32::from_rgba_unmultiplied(15, 23, 42, 138))
+        .stroke(egui::Stroke::new(
+            1.0,
+            egui::Color32::from_rgba_unmultiplied(67, 84, 112, 155),
+        ))
         .corner_radius(4.0)
         .inner_margin(egui::Margin::symmetric(7, 5))
 }
 
-pub(super) fn compact_hud_line(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(text)
-                .monospace()
-                .size(crate::ui::theme::MICRO)
-                .color(color),
-        )
-        .truncate(),
+fn compact_hud_line(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    let (position, galley, _) = egui::Label::new(
+        egui::RichText::new(text)
+            .monospace()
+            .size(theme::SMALL)
+            .color(color),
+    )
+    .truncate()
+    .layout_in_ui(ui);
+    let painter = ui.painter();
+    // Keep the bright figures legible when the remote picture is light.
+    painter.galley_with_override_text_color(
+        position + egui::vec2(0.0, 1.0),
+        galley.clone(),
+        egui::Color32::from_black_alpha(180),
     );
+    painter.galley(position, galley, color);
 }
 
 /// `LAN`/`P2P` good, `TURN` a warning, `SFU` neutral.
-pub(super) fn connection_color(connection: &str) -> egui::Color32 {
+fn compact_connection_color(connection: &str) -> egui::Color32 {
     if connection.starts_with("P2P") || connection.starts_with("LAN") {
-        good_color()
+        HUD_GOOD
     } else if connection.starts_with("TURN") {
-        warning_color()
+        HUD_WARNING
     } else {
-        crate::ui::theme::text_color()
+        HUD_INK
+    }
+}
+
+fn compact_health_color(level: Option<Level>) -> egui::Color32 {
+    match level {
+        Some(Level::Normal) => HUD_GOOD,
+        Some(Level::Warning) => HUD_WARNING,
+        Some(Level::Bad) => HUD_BAD,
+        None => HUD_MUTED,
     }
 }
 
@@ -169,25 +172,71 @@ pub(super) fn format_resolution(value: Option<(u32, u32)>) -> String {
 
 pub(super) fn health_color(level: Option<Level>) -> egui::Color32 {
     match level {
-        Some(Level::Normal) => good_color(),
-        Some(Level::Warning) => warning_color(),
-        Some(Level::Bad) => bad_color(),
-        None => crate::ui::theme::muted_color(),
+        Some(Level::Normal) => theme::green_color(),
+        Some(Level::Warning) => theme::amber_color(),
+        Some(Level::Bad) => theme::red_color(),
+        None => theme::muted_color(),
     }
 }
 
-pub(super) fn good_color() -> egui::Color32 {
-    crate::ui::theme::green_color()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Shape;
 
-pub(super) fn warning_color() -> egui::Color32 {
-    crate::ui::theme::amber_color()
-}
+    #[test]
+    fn session_traffic_combines_connections_and_scales_binary_units() {
+        let monitor = PerformanceMonitor::new("");
+        monitor.add_transport_bytes(512 * 1024);
+        monitor.add_transport_bytes(1024 * 1024);
+        assert_eq!(
+            session_traffic(&monitor.snapshot()),
+            format!("{} 1.5 MiB", t().viewer.session_traffic)
+        );
+    }
 
-pub(super) fn bad_color() -> egui::Color32 {
-    crate::ui::theme::red_color()
-}
-
-pub(super) fn format_optional_ms(value: Option<f64>) -> String {
-    value.map_or_else(|| "—".to_owned(), |value| format!("{value:.0} ms"))
+    #[test]
+    fn compact_hud_is_translucent_and_has_no_audio_meter() {
+        let ctx = egui::Context::default();
+        let mut stats = (*PerformanceMonitor::new("auto").snapshot()).clone();
+        stats.connection = "P2P · UDP".into();
+        stats.actual_fps = 29.0;
+        stats.baidu_rtt_ms = Some(24);
+        let mut output = egui::FullOutput::default();
+        for time in [0.0, 0.4] {
+            output.textures_delta.clear();
+            output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 360.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| show_compact_performance(ui.ctx(), &stats),
+            );
+        }
+        output.textures_delta.clear();
+        let mut shapes: Vec<_> = output.shapes.iter().map(|s| &s.shape).collect();
+        let mut text = Vec::new();
+        let mut translucent_background = false;
+        while let Some(shape) = shapes.pop() {
+            match shape {
+                Shape::Vec(shapes_in_window) => shapes.extend(shapes_in_window),
+                Shape::Text(label) => text.push((label.galley.text(), label.pos.y)),
+                Shape::Rect(rect) if rect.fill == compact_performance_frame().fill => {
+                    translucent_background = (120..150).contains(&rect.fill.a());
+                }
+                _ => {}
+            }
+        }
+        assert!(translucent_background);
+        let row = |value: &str| text.iter().find(|(label, _)| *label == value).map(|(_, y)| *y);
+        assert!(row("P2P · UDP").is_some() && row("29 fps").is_some());
+        let baidu = (t().viewer.hud_baidu_rtt)("24 ms");
+        let remote = (t().viewer.hud_rtt)("—");
+        assert!(row(&baidu).unwrap() < row(&remote).unwrap());
+        assert!(!text.iter().any(|(label, _)| matches!(*label, "L" | "R" | "dB")));
+    }
 }
