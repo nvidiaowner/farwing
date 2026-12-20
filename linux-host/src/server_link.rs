@@ -227,22 +227,35 @@ impl ServerApi {
         Ok(())
     }
 
-    pub async fn init_device(&self) -> Result<DeviceInitResponse> {
-        let ts = self.clock.next_ms();
-        let proof = self
-            .host
-            .sign(&crypto::init_proof_message(&self.host.public_key, ts));
-        let policy = DevicePolicy {
+    fn device_policy(&self) -> DevicePolicy {
+        DevicePolicy {
             control: true,
-            files: false,
-            ports: false,
-            power: false,
+            files: true,
+            ports: true,
+            power: true,
             wol: false,
             assist: false,
             camera: false,
             listen: false,
             max_participants: 1,
-        };
+        }
+    }
+
+    fn device_capabilities(&self) -> Vec<String> {
+        vec![
+            farwing_protocol::capability::HOST.to_owned(),
+            farwing_protocol::capability::FILES.to_owned(),
+            farwing_protocol::capability::PORTS.to_owned(),
+            farwing_protocol::capability::POWER.to_owned(),
+        ]
+    }
+
+    pub async fn init_device(&self) -> Result<DeviceInitResponse> {
+        let ts = self.clock.next_ms();
+        let proof = self
+            .host
+            .sign(&crypto::init_proof_message(&self.host.public_key, ts));
+        let policy = self.device_policy();
         let req = DeviceInitRequest {
             installation_id: self.host.installation_id(),
             name: self.host.device_name(),
@@ -252,7 +265,7 @@ impl ServerApi {
             public_key: self.host.public_key.clone(),
             timestamp: ts,
             proof,
-            capabilities: vec!["host".to_owned()],
+            capabilities: self.device_capabilities(),
             policy,
             hardware: None,
         };
@@ -342,17 +355,7 @@ impl ServerApi {
     }
 
     pub async fn update_policy(&self, token: &str) -> Result<()> {
-        let policy = DevicePolicy {
-            control: true,
-            files: false,
-            ports: false,
-            power: false,
-            wol: false,
-            assist: false,
-            camera: false,
-            listen: false,
-            max_participants: 1,
-        };
+        let policy = self.device_policy();
         let body = serde_json::to_vec(&policy)?;
         let _: DevicePolicy = self
             .signed_json(reqwest::Method::PUT, path::SELF_POLICY, body, Some(token))
@@ -412,6 +415,25 @@ impl ServerApi {
         )
         .await
     }
+
+    pub async fn report_power_result(
+        &self,
+        token: &str,
+        request_id: &str,
+        code: i32,
+        message: String,
+    ) -> Result<()> {
+        let body = serde_json::to_vec(&api::PowerResult { code, message })?;
+        let _: serde_json::Value = self
+            .signed_json(
+                reqwest::Method::POST,
+                &path::power_result(request_id),
+                body,
+                Some(token),
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 /// Persistent WSS presence supervisor for connecting `AllinBoom` to the user's existing Farwing server.
@@ -424,6 +446,7 @@ pub fn spawn_server_presence(
     tokio::spawn(async move {
         let mut backoff = Duration::from_secs(2);
         let mut resume_token: Option<String> = None;
+        let power_gate = crate::power::Gate::new();
 
         while !cancel.is_cancelled() {
             match run_presence_once(
@@ -432,6 +455,7 @@ pub fn spawn_server_presence(
                 &media_cfg,
                 &mut resume_token,
                 cancel.clone(),
+                power_gate.clone(),
             )
             .await
             {
@@ -457,8 +481,13 @@ async fn run_presence_once(
     media_cfg: &HostMediaConfig,
     resume_token: &mut Option<String>,
     cancel: CancellationToken,
+    power_gate: crate::power::Gate,
 ) -> Result<()> {
-    let api = ServerApi::new(&account.url, account.cert_sha256.clone(), Arc::clone(&host))?;
+    let api = Arc::new(ServerApi::new(
+        &account.url,
+        account.cert_sha256.clone(),
+        Arc::clone(&host),
+    )?);
     api.sync_clock().await?;
     let _ = api.init_device().await;
     let _ = api.update_policy(&account.access_token).await;
@@ -625,6 +654,18 @@ async fn run_presence_once(
                             }
                             types::DEVICE_CHANGED | types::FRIEND_CHANGED => {
                                 let _ = api.refresh_access_caches(&account.access_token).await;
+                            }
+                            types::POWER_REQUEST => {
+                                if let Ok(push) = env.body::<farwing_protocol::realtime::PowerRequestPush>()
+                                    && power_gate.accept(&push)
+                                {
+                                    let api = Arc::clone(&api);
+                                    let token = account.access_token.clone();
+                                    let gate = power_gate.clone();
+                                    tokio::spawn(async move {
+                                        crate::power::handle(api, token, push, gate).await;
+                                    });
+                                }
                             }
                             _ => {}
                         }

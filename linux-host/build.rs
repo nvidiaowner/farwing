@@ -36,5 +36,11 @@ fn main() {
     if target_os == "linux" {
         // Used directly by the Wayland virtual-keyboard keymap builder.
         println!("cargo:rustc-link-lib=dylib=xkbcommon");
+        // Variadic libopus control wrapper for runtime bitrate changes.
+        println!("cargo:rerun-if-changed=csrc/audio_shim.c");
+        cc::Build::new()
+            .file("csrc/audio_shim.c")
+            .flag_if_supported("-Wno-unused-parameter")
+            .compile("farwing_audio_shim");
     }
 }

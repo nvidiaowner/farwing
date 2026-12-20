@@ -1403,21 +1403,27 @@ impl WaylandBackend {
                     kbd.modifiers(self.mods_depressed, 0, self.mods_locked, 0);
                 }
             }
-            InputCommand::System(command) => {
-                let Some(kbd) = &self.vkbd else { return };
-                // Super shortcuts configured by deploy/setup-wayfire-desktop.sh.
-                let code = match command {
-                    SystemCommand::ShowDesktop => 32, // D
-                    SystemCommand::TaskView => 17,    // W
-                    SystemCommand::Lock => 38,        // L
-                    SystemCommand::TaskManager => 1,  // Esc
-                    SystemCommand::Sas | SystemCommand::Unspecified => return,
-                };
-                kbd.modifiers(1 << 6, 0, self.mods_locked, 0);
-                kbd.key(t, code, 1);
-                kbd.key(t, code, 0);
-                kbd.modifiers(self.mods_depressed, 0, self.mods_locked, 0);
-            }
+            InputCommand::System(command) => match command {
+                SystemCommand::Lock | SystemCommand::TaskManager => {
+                    if !spawn_desktop_command(command) {
+                        tracing::warn!(?command, "desktop command program unavailable");
+                    }
+                }
+                SystemCommand::ShowDesktop | SystemCommand::TaskView => {
+                    let Some(kbd) = &self.vkbd else { return };
+                    // Super shortcuts configured by deploy/setup-wayfire-desktop.sh.
+                    let code = match command {
+                        SystemCommand::ShowDesktop => 32, // D
+                        SystemCommand::TaskView => 17,    // W
+                        _ => return,
+                    };
+                    kbd.modifiers(1 << 6, 0, self.mods_locked, 0);
+                    kbd.key(t, code, 1);
+                    kbd.key(t, code, 0);
+                    kbd.modifiers(self.mods_depressed, 0, self.mods_locked, 0);
+                }
+                SystemCommand::Sas | SystemCommand::Unspecified => {}
+            },
             InputCommand::MouseAbsolute { x, y } => {
                 if let Some(ptr) = &self.vptr {
                     let extent = 65535u32;
@@ -1549,6 +1555,56 @@ impl WaylandBackend {
 
 /// Spawn a dedicated thread that injects Wayland virtual input on its own Wayland connection
 /// so input never blocks behind screencopy frame capture.
+fn spawn_process(program: &str, args: &[&str]) -> bool {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() })));
+    cmd.env("XDG_RUNTIME_DIR", &runtime);
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        if let Ok(entries) = std::fs::read_dir(&runtime) {
+            if let Some(name) = entries.flatten().find_map(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("wayland-").then(|| name.into_owned())
+            }) {
+                cmd.env("WAYLAND_DISPLAY", name);
+            }
+        }
+    }
+    if std::env::var_os("DISPLAY").is_none() && Path::new("/tmp/.X11-unix/X0").exists() {
+        cmd.env("DISPLAY", ":0");
+    }
+    cmd.env("GDK_BACKEND", "wayland,x11");
+    cmd.env("QT_QPA_PLATFORM", "wayland;xcb");
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match cmd.spawn() {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::debug!(program, %error, "desktop command not started");
+            false
+        }
+    }
+}
+
+fn spawn_desktop_command(command: SystemCommand) -> bool {
+    match command {
+        SystemCommand::Lock => {
+            spawn_process("swaylock", &["-c", "09101c"])
+                || spawn_process("xflock4", &[])
+        }
+        SystemCommand::TaskManager => {
+            spawn_process("xfce4-taskmanager", &[])
+                || spawn_process("lxtask", &[])
+                || spawn_process("gnome-system-monitor", &[])
+        }
+        _ => false,
+    }
+}
+
 pub fn spawn_input_worker(
     render_node: String,
     rx: std_mpsc::Receiver<InputCommand>,

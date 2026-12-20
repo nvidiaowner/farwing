@@ -98,6 +98,8 @@ pub fn default_full_grants() -> Vec<String> {
         caps::CONTROL,
         caps::CLIPBOARD,
         caps::FILES,
+        caps::PORTS,
+        caps::AUDIO,
         caps::DISPLAY,
     ])
 }

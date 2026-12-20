@@ -128,6 +128,38 @@ pub enum SystemCommand {
     TaskView = 5,
 }
 
+// ============================================================ AUDIO QUALITY
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AudioMessage {
+    #[prost(oneof = "AudioBody", tags = "1,2")]
+    pub body: Option<AudioBody>,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum AudioBody {
+    #[prost(message, tag = "1")]
+    State(AudioState),
+    #[prost(message, tag = "2")]
+    Request(AudioRequest),
+}
+
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct AudioState {
+    #[prost(uint64, tag = "1")]
+    pub revision: u64,
+    #[prost(uint32, tag = "2")]
+    pub kbps: u32,
+    #[prost(uint32, tag = "3")]
+    pub effective_bps: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct AudioRequest {
+    #[prost(uint32, tag = "1")]
+    pub kbps: u32,
+}
+
 // =================================================================== SESSION
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -501,6 +533,72 @@ pub struct RemoveDisplay {
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct ExitExclusive {}
+
+// ============================================================ PORT FORWARDING
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct PortMessage {
+    #[prost(oneof = "PortBody", tags = "1, 2, 3, 4, 5")]
+    pub body: Option<PortBody>,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum PortBody {
+    #[prost(message, tag = "1")]
+    Open(PortOpen),
+    #[prost(message, tag = "2")]
+    OpenResult(PortOpenResult),
+    #[prost(message, tag = "3")]
+    Data(PortData),
+    #[prost(uint32, tag = "4")]
+    ShutdownWrite(u32),
+    #[prost(message, tag = "5")]
+    Reset(PortReset),
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct PortOpen {
+    #[prost(uint32, tag = "1")]
+    pub stream: u32,
+    #[prost(int32, tag = "2")]
+    pub proto: i32,
+    #[prost(string, tag = "3")]
+    pub host: String,
+    #[prost(uint32, tag = "4")]
+    pub port: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct PortOpenResult {
+    #[prost(uint32, tag = "1")]
+    pub stream: u32,
+    #[prost(int32, tag = "2")]
+    pub code: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct PortData {
+    #[prost(uint32, tag = "1")]
+    pub stream: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct PortReset {
+    #[prost(uint32, tag = "1")]
+    pub stream: u32,
+    #[prost(int32, tag = "2")]
+    pub code: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct PortDatagram {
+    #[prost(uint32, tag = "1")]
+    pub stream: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub data: Vec<u8>,
+}
 
 // ================================================== PERMISSIONS / PARTICIPANTS
 

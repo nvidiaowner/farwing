@@ -464,12 +464,14 @@ pub struct HostSession {
     remote_set: AtomicBool,
     audio_track: Arc<crate::audio::DynamicAudioTrack>,
     audio_sender0: Arc<RTCRtpSender>,
+    audio_quality: Arc<crate::audio::AudioQuality>,
     video_track0: Arc<DynamicVideoTrack>,
     video_sender0: Arc<RTCRtpSender>,
     timeline: Arc<MediaTimeline>,
     control_dc: RwLock<Option<Arc<RTCDataChannel>>>,
     clipboard_tx: mpsc::Sender<Bytes>,
     files_tx: mpsc::Sender<Bytes>,
+    ports: Arc<crate::ports::Ports>,
     bulk_dc: RwLock<Option<Arc<RTCDataChannel>>>,
     session_dc: RwLock<Option<Arc<RTCDataChannel>>>,
     state: Mutex<StreamRuntimeState>,
@@ -604,6 +606,7 @@ impl HostSession {
             .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal + Send + Sync>)
             .await
             .context("add audio_0 track")?;
+        let audio_quality = crate::audio::AudioQuality::new();
 
         let mut video_tracks = Vec::with_capacity(VIDEO_TRACK_SLOTS);
         let mut video_senders = Vec::with_capacity(VIDEO_TRACK_SLOTS);
@@ -690,6 +693,7 @@ impl HostSession {
 
         let (clipboard_tx, clipboard_rx) = mpsc::channel(16);
         let (files_tx, files_rx) = mpsc::channel(128);
+        let ports = crate::ports::Ports::new();
         let session = Arc::new(Self {
             session_id,
             attempt_id: incoming.attempt_id.clone(),
@@ -708,12 +712,14 @@ impl HostSession {
             remote_set: AtomicBool::new(false),
             audio_track,
             audio_sender0,
+            audio_quality,
             video_track0: Arc::clone(&video_tracks[0]),
             video_sender0: Arc::clone(&video_senders[0]),
             timeline: MediaTimeline::new(),
             control_dc: RwLock::new(None),
             clipboard_tx,
             files_tx,
+            ports,
             bulk_dc: RwLock::new(None),
             session_dc: RwLock::new(None),
             publish_initial: tokio::sync::Mutex::new(()),
@@ -822,6 +828,8 @@ impl HostSession {
                 match label.as_str() {
                     peer::channel::CONTROL => s.attach_control_channel(dc),
                     peer::channel::SESSION => s.attach_session_channel(dc),
+                    peer::channel::TUNNEL => s.attach_tunnel_channel(dc),
+                    peer::channel::DGRAM => s.attach_dgram_channel(dc),
                     peer::channel::BULK => {
                         let clip_tx = s.clipboard_tx.clone();
                         let file_tx = s.files_tx.clone();
@@ -986,6 +994,117 @@ impl HostSession {
         }));
     }
 
+    fn attach_tunnel_channel(self: &Arc<Self>, dc: Arc<RTCDataChannel>) {
+        self.ports.attach_tunnel(Arc::clone(&dc));
+
+        // Ordered FIFO processing for TCP data, stream control and FLOW credit.
+        let (tunnel_tx, mut tunnel_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let s_loop = Arc::downgrade(self);
+        let cancel = self.cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    msg = tunnel_rx.recv() => {
+                        let Some(bytes) = msg else { break };
+                        let Some(s) = s_loop.upgrade() else { break };
+                        s.handle_port_tunnel_bytes(&bytes).await;
+                    }
+                }
+            }
+        });
+        dc.on_message(Box::new(move |msg: DataChannelMessage| {
+            let tx = tunnel_tx.clone();
+            Box::pin(async move {
+                let _ = tx.send(msg.data.to_vec());
+            })
+        }));
+
+        let s_close = Arc::downgrade(self);
+        let id = dc.id();
+        dc.on_close(Box::new(move || {
+            let s_close = s_close.clone();
+            Box::pin(async move {
+                if let Some(s) = s_close.upgrade() {
+                    s.ports.close_tunnel(id);
+                }
+            })
+        }));
+    }
+
+    fn attach_dgram_channel(self: &Arc<Self>, dc: Arc<RTCDataChannel>) {
+        self.ports.attach_dgram(Arc::clone(&dc));
+        let ports = Arc::clone(&self.ports);
+        dc.on_message(Box::new(move |msg: DataChannelMessage| {
+            let ports = ports.clone();
+            Box::pin(async move {
+                ports.handle_dgram_frame(&msg.data);
+            })
+        }));
+
+        let s_close = Arc::downgrade(self);
+        let id = dc.id();
+        dc.on_close(Box::new(move || {
+            let s_close = s_close.clone();
+            Box::pin(async move {
+                if let Some(s) = s_close.upgrade() {
+                    s.ports.close_dgram(id);
+                }
+            })
+        }));
+    }
+
+    async fn handle_port_tunnel_bytes(self: &Arc<Self>, bytes: &[u8]) {
+        match self.ports.receive_tunnel(bytes) {
+            crate::ports::TunnelOutcome::None => {}
+            crate::ports::TunnelOutcome::ProtocolReset(stream) => {
+                self.ports
+                    .reset(stream, crate::ports::code::PROTOCOL)
+                    .await;
+            }
+            crate::ports::TunnelOutcome::Open(open) => self.handle_port_open(open).await,
+        }
+    }
+
+    async fn handle_port_open(self: &Arc<Self>, open: wire::PortOpen) {
+        use crate::ports::{code as port_code, validate_open};
+        if !self.ports.permitted() {
+            let _ = self
+                .ports
+                .send_open_result(open.stream, port_code::FORBIDDEN)
+                .await;
+            return;
+        }
+        if validate_open(&open).is_err() {
+            let _ = self
+                .ports
+                .send_open_result(open.stream, port_code::PROTOCOL)
+                .await;
+            return;
+        }
+        let (registration, inbound) = match self.ports.register(open.stream) {
+            Ok(registered) => registered,
+            Err(code) => {
+                let _ = self.ports.send_open_result(open.stream, code).await;
+                return;
+            }
+        };
+        let ports = Arc::clone(&self.ports);
+        tokio::spawn(async move {
+            crate::ports::serve(ports, open, registration, inbound).await;
+        });
+    }
+
+    fn ports_permission(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.initial_published && st.grants.iter().any(|g| g == caps::PORTS)
+    }
+
+    async fn sync_ports_permission(&self) {
+        let allowed = self.ports_permission();
+        self.ports.set_permitted(allowed).await;
+    }
+
     async fn send_control_frame(&self, bytes: Vec<u8>) -> Result<()> {
         let dc = self.control_dc.read().unwrap().clone().context("control data channel missing")?;
         self.fct.send_control(&crate::channel::Channel(dc), bytes).await?;
@@ -1014,6 +1133,28 @@ impl HostSession {
         );
         dc.send(&Bytes::from(bytes)).await?;
         Ok(())
+    }
+
+    fn audio_state(&self) -> wire::AudioState {
+        wire::AudioState {
+            revision: self.audio_quality.revision(),
+            kbps: self.audio_quality.kbps(),
+            effective_bps: self.audio_quality.effective_bps(),
+        }
+    }
+
+    fn apply_audio_quality(&self, kbps: u32) -> std::result::Result<wire::AudioState, Refusal> {
+        {
+            let st = self.state.lock().unwrap();
+            if !st.initial_published {
+                return Err((error_code::UNAVAILABLE, "not_negotiated"));
+            }
+            if !st.grants.iter().any(|g| g == caps::AUDIO) {
+                return Err((error_code::FORBIDDEN, "not_allowed"));
+            }
+        }
+        self.audio_quality.apply(kbps)?;
+        Ok(self.audio_state())
     }
 
     /// Whether this controller may manage and transfer files.
@@ -1229,6 +1370,7 @@ impl HostSession {
         if revoked_control {
             self.release_control_and_input();
         }
+        self.sync_ports_permission().await;
         let _ = self
             .send_session_frame(wire::encode_push(
                 FrameType::Permissions,
@@ -1507,6 +1649,46 @@ impl HostSession {
             let _ = self.files_tx.send(Bytes::copy_from_slice(bytes)).await;
             return;
         }
+        if hdr.frame_type() == Some(FrameType::Audio) {
+            if hdr.is_response() || hdr.request_id == 0 {
+                return;
+            }
+            let Ok(msg) = wire::AudioMessage::decode(body) else {
+                let _ = self
+                    .send_session_frame(wire::encode_error(
+                        FrameType::Audio,
+                        hdr.request_id,
+                        error_code::BAD_REQUEST,
+                        "invalid",
+                    ))
+                    .await;
+                return;
+            };
+            let frame = match msg.body {
+                Some(wire::AudioBody::Request(request)) => {
+                    match self.apply_audio_quality(request.kbps) {
+                        Ok(state) => wire::encode_response(
+                            FrameType::Audio,
+                            hdr.request_id,
+                            &wire::AudioMessage {
+                                body: Some(wire::AudioBody::State(state)),
+                            },
+                        ),
+                        Err((code, reason)) => {
+                            wire::encode_error(FrameType::Audio, hdr.request_id, code, reason)
+                        }
+                    }
+                }
+                _ => wire::encode_error(
+                    FrameType::Audio,
+                    hdr.request_id,
+                    error_code::BAD_REQUEST,
+                    "invalid",
+                ),
+            };
+            let _ = self.send_session_frame(frame).await;
+            return;
+        }
         if hdr.is_response() {
             return;
         }
@@ -1731,7 +1913,7 @@ impl HostSession {
         if self
             .send_session_frame(wire::encode_push(
                 FrameType::Permissions,
-                &Permissions { grants },
+                &Permissions { grants: grants.clone() },
             ))
             .await
             .is_err()
@@ -1747,11 +1929,24 @@ impl HostSession {
         {
             return;
         }
+        if grants.iter().any(|g| g == caps::AUDIO) {
+            let audio = wire::AudioMessage {
+                body: Some(wire::AudioBody::State(self.audio_state())),
+            };
+            if self
+                .send_session_frame(wire::encode_push(FrameType::Audio, &audio))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
 
         // Commit published & release video stream ONLY after all initial state frames succeeded.
         self.state.lock().unwrap().initial_published = true;
         self.force_idr.store(true, Ordering::Release);
         self.streaming_enabled.store(true, Ordering::Release);
+        self.sync_ports_permission().await;
         tracing::info!(session = %self.session_id, "bidirectional HELLO + initial state published; HW video stream enabled");
     }
 
@@ -2013,11 +2208,13 @@ impl HostSession {
         {
             let track = Arc::clone(&self.audio_track);
             let sender = Arc::clone(&self.audio_sender0);
+            let quality = Arc::clone(&self.audio_quality);
             tokio::spawn(crate::audio::run_sender(
                 track,
                 sender,
                 self.cancel.clone(),
                 self.media_cfg.audio_source.clone(),
+                quality,
                 self.session_id.clone(),
             ));
         }
@@ -2524,6 +2721,7 @@ impl HostSession {
         self.streaming_enabled.store(false, Ordering::Release);
         self.capture_cancel.store(true, Ordering::Release);
         self.cancel.cancel();
+        self.ports.shutdown();
         self.release_control_and_input();
         self.fct.close().await;
         let _ = self.pc.close().await;

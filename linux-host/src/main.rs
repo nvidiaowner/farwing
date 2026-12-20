@@ -17,6 +17,8 @@ mod files;
 mod hid_evdev;
 mod identity;
 mod pointer_input;
+mod ports;
+mod power;
 #[cfg(rk3588)]
 mod rkmpp;
 mod rtc_session;

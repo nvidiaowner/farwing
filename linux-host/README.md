@@ -166,6 +166,37 @@ libopus development package is needed to build the host.
 * If no capture source is available, the host logs a notice once and keeps
   `audio_0` silent; remote desktop, files and clipboard keep working.
 
+## Audio quality negotiation
+
+The host publishes the active Opus encoder state (`AudioState{revision, kbps,
+effective_bps}`) on the SESSION channel after the initial grants are sent. A
+controller may request `64`, `128`, `192` or `256` kbps with an `AudioRequest`;
+the host adjusts the live Opus encoder bitrate through a C shim around
+`opus_encoder_ctl` (the variadic call must stay variadic on aarch64), bumps the
+revision and replies with the new `AudioState`, or returns `PeerError` for an
+unsupported rate. Audio is enabled by the default grants (`caps::AUDIO`).
+
+## Port forwarding (TUNNEL / DGRAM)
+
+The host advertises the `ports` device capability and device policy, and
+accepts `caps::PORTS` sessions on the `farwing.tunnel.v2` and
+`farwing.dgram.v2` data channels. TCP streams use per-stream credit (`FLOW`
+with `channel = TUNNEL`, initial 4 MiB, `PORT` data frames up to 64 KiB - 64)
+with independent half-close; UDP associations use unreliable
+`PORT_DATAGRAM` frames with a 60 s idle timeout. The host resolves target
+names itself (5 s), connects only to unicast addresses (10 s timeout), limits
+active streams to 64, rejects unspecified/multicast/broadcast targets, and
+answers `TURNED_OFF` resets when `caps::PORTS` is revoked.
+
+## Remote power
+
+With the `power` device capability/policy enabled, `power.request` pushes on
+the presence WSS trigger a passwordless-sudo preflight, report the accepted
+result to `POST /api/v2/power/{request_id}/result`, then run
+`sudo -n systemctl poweroff --no-block` or `reboot --no-block`. Requests are
+deduplicated by UUID, serialized to one at a time, and `wake` requests for an
+online host are rejected with code `-1`.
+
 ## RK3588 hardware build
 
 The RK3588 path is unchanged and remains the default on Linux aarch64:

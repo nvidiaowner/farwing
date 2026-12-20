@@ -11,7 +11,10 @@ use std::any::Any;
 use std::ffi::CString;
 use std::os::raw::{c_int, c_void};
 use std::process::Stdio;
-use std::sync::{Arc, RwLock};
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicU32, AtomicU64, Ordering},
+};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -30,7 +33,54 @@ const FRAME_SAMPLES: usize = (RATE as usize / 1000) * FRAME_MS as usize; // 960
 const FRAME_BYTES: usize = FRAME_SAMPLES * CHANNELS * 2;
 const MAX_OPUS_PACKET: usize = 4000;
 const OPUS_APPLICATION_AUDIO: c_int = 2049;
+const OPUS_SET_BITRATE_REQUEST: c_int = 4002;
+const OPUS_SET_COMPLEXITY_REQUEST: c_int = 4010;
+const OPUS_SET_VBR_REQUEST: c_int = 4006;
 const DEFAULT_BITRATE: i32 = 128_000;
+/// Desktop-audio quality levels accepted from controllers (kbps).
+pub const AUDIO_QUALITIES: [u32; 4] = [64, 128, 192, 256];
+
+unsafe extern "C" {
+    fn fw_opus_ctl(lib: *mut c_void, encoder: *mut c_void, request: c_int, value: c_int) -> c_int;
+}
+
+/// Per-session desktop audio quality shared by the RTP sender and the
+/// session's `AUDIO` control handler.
+pub struct AudioQuality {
+    kbps: AtomicU32,
+    revision: AtomicU64,
+    effective_bps: AtomicU32,
+}
+
+impl AudioQuality {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            kbps: AtomicU32::new(128),
+            revision: AtomicU64::new(1),
+            effective_bps: AtomicU32::new(128_000),
+        })
+    }
+    pub fn kbps(&self) -> u32 {
+        self.kbps.load(Ordering::Acquire)
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+    pub fn effective_bps(&self) -> u32 {
+        self.effective_bps.load(Ordering::Acquire)
+    }
+    pub fn apply(&self, kbps: u32) -> Result<(), (&'static str, &'static str)> {
+        if !AUDIO_QUALITIES.contains(&kbps) {
+            return Err(("bad_request", "invalid_quality"));
+        }
+        let previous = self.kbps.swap(kbps, Ordering::AcqRel);
+        if previous != kbps {
+            self.revision.fetch_add(1, Ordering::AcqRel);
+        }
+        self.effective_bps.store(kbps.saturating_mul(1000), Ordering::Release);
+        Ok(())
+    }
+}
 
 // ------------------------------------------------------------------ libopus FFI
 
@@ -98,21 +148,39 @@ impl OpusEncoder {
             if encoder.is_null() {
                 bail!("opus_encoder_create failed: error {error}");
             }
-            // Note: opus_encoder_ctl is variadic and must not be called through a
-            // fixed-signature pointer on aarch64; libopus defaults (AUTO bitrate,
-            // VBR, audio application) are used instead.
-            let _ = bitrate;
-            Ok(Self {
+            // Bitrate/VBR/complexity go through the C variadic shim because
+            // opus_encoder_ctl cannot be called through a fixed Rust pointer on aarch64.
+            let mut encoder = Self {
                 handle,
                 encoder,
                 encode,
                 destroy,
-            })
+            };
+            let _ = encoder.set_bitrate(bitrate);
+            unsafe {
+                let _ = fw_opus_ctl(encoder.handle, encoder.encoder, OPUS_SET_COMPLEXITY_REQUEST, 5);
+                let _ = fw_opus_ctl(encoder.handle, encoder.encoder, OPUS_SET_VBR_REQUEST, 1);
+            }
+            Ok(encoder)
         })();
         if result.is_err() {
             unsafe { libc::dlclose(handle) };
         }
         result
+    }
+
+    pub fn set_bitrate(&mut self, bps: i32) -> Result<i32> {
+        ensure!(bps > 0, "invalid Opus bitrate");
+        let rc = unsafe {
+            fw_opus_ctl(
+                self.handle,
+                self.encoder,
+                OPUS_SET_BITRATE_REQUEST,
+                bps as c_int,
+            )
+        };
+        ensure!(rc >= 0, "opus_encoder_ctl(bitrate) failed: {rc}");
+        Ok(rc)
     }
 
     pub fn encode(&mut self, pcm: &[i16], samples: usize, out: &mut [u8]) -> Result<usize> {
@@ -304,6 +372,7 @@ pub async fn run_sender(
     sender: Arc<RTCRtpSender>,
     cancel: CancellationToken,
     configured_source: Option<String>,
+    quality: Arc<AudioQuality>,
     session_id: String,
 ) {
     let Some(source) = source_command(&configured_source) else {
@@ -330,13 +399,14 @@ pub async fn run_sender(
         .iter()
         .find(|ext| ext.uri == farwing_rtc_wire::MID_URI)
         .map(|ext| ext.id as u8);
-    let mut encoder = match OpusEncoder::load(DEFAULT_BITRATE) {
+    let mut encoder = match OpusEncoder::load((quality.kbps() * 1000) as i32) {
         Ok(encoder) => encoder,
         Err(error) => {
             tracing::warn!(%session_id, %error, "Opus encoder unavailable; audio_0 remains silent");
             return;
         }
     };
+    let mut applied_kbps = quality.kbps();
     let description = describe_source(&source);
     let mut attempts = 0u32;
     let mut pcm = vec![0u8; FRAME_BYTES];
@@ -385,6 +455,18 @@ pub async fn run_sender(
             };
             match read {
                 Ok(Ok(_)) => {
+                    let wanted_kbps = quality.kbps();
+                    if wanted_kbps != applied_kbps {
+                        match encoder.set_bitrate((wanted_kbps * 1000) as i32) {
+                            Ok(_) => {
+                                applied_kbps = wanted_kbps;
+                                tracing::info!(%session_id, kbps = wanted_kbps, "desktop audio bitrate changed");
+                            }
+                            Err(error) => {
+                                tracing::debug!(%session_id, %error, "desktop audio bitrate change failed");
+                            }
+                        }
+                    }
                     for (dst, bytes) in pcm_samples.iter_mut().zip(pcm.chunks_exact(2)) {
                         *dst = i16::from_le_bytes([bytes[0], bytes[1]]);
                     }
@@ -472,6 +554,22 @@ mod tests {
         let mut out = vec![0u8; MAX_OPUS_PACKET];
         let len = encoder.encode(&pcm, FRAME_SAMPLES, &mut out).unwrap();
         assert!(len > 0 && len < MAX_OPUS_PACKET);
+        encoder.set_bitrate(64_000).unwrap();
+        let len = encoder.encode(&pcm, FRAME_SAMPLES, &mut out).unwrap();
+        assert!(len > 0 && len < MAX_OPUS_PACKET, "64 kbps stereo packet length {len}");
+    }
+
+    #[test]
+    fn audio_quality_tracks_revision_and_rejects_unknown_rates() {
+        let quality = AudioQuality::new();
+        assert_eq!((quality.kbps(), quality.revision()), (128, 1));
+        quality.apply(192).unwrap();
+        assert_eq!((quality.kbps(), quality.revision()), (192, 2));
+        assert_eq!(quality.effective_bps(), 192_000);
+        quality.apply(192).unwrap();
+        assert_eq!(quality.revision(), 2, "unchanged request keeps revision");
+        assert!(quality.apply(100).is_err());
+        assert_eq!(quality.kbps(), 192);
     }
 
     #[test]
