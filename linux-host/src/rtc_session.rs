@@ -89,6 +89,10 @@ fn host_features(headless: bool) -> BTreeMap<String, u32> {
         peer::feature::STREAM_RESOLUTION,
         peer::feature::DISPLAY_CONFIG,
         peer::feature::CLIPBOARD,
+        peer::feature::CLIPBOARD_FILES,
+        // Host file manager and file transfer over the ordered BULK channel.
+        // Independent/dual data lanes are deliberately not advertised.
+        peer::feature::FILES,
         // Touch and pen frames are translated onto the headless Wayland
         // virtual pointer (see `pointer_input.rs`).
         peer::feature::TOUCH,
@@ -462,6 +466,8 @@ struct StreamRuntimeState {
     grants: Vec<String>,
     lock_presses: u32,
     peer_clipboard: bool,
+    peer_clipboard_files: bool,
+    peer_files: bool,
     host_hello_req_id: Option<u32>,
     controller_hello_answered: bool,
     host_hello_acked: bool,
@@ -507,6 +513,7 @@ pub struct HostSession {
     timeline: Arc<MediaTimeline>,
     control_dc: RwLock<Option<Arc<RTCDataChannel>>>,
     clipboard_tx: mpsc::Sender<Bytes>,
+    files_tx: mpsc::Sender<Bytes>,
     bulk_dc: RwLock<Option<Arc<RTCDataChannel>>>,
     session_dc: RwLock<Option<Arc<RTCDataChannel>>>,
     state: Mutex<StreamRuntimeState>,
@@ -725,6 +732,7 @@ impl HostSession {
             .unwrap_or(0);
 
         let (clipboard_tx, clipboard_rx) = mpsc::channel(16);
+        let (files_tx, files_rx) = mpsc::channel(128);
         let session = Arc::new(Self {
             session_id,
             attempt_id: incoming.attempt_id.clone(),
@@ -746,6 +754,7 @@ impl HostSession {
             timeline: MediaTimeline::new(),
             control_dc: RwLock::new(None),
             clipboard_tx,
+            files_tx,
             bulk_dc: RwLock::new(None),
             session_dc: RwLock::new(None),
             publish_initial: tokio::sync::Mutex::new(()),
@@ -768,6 +777,8 @@ impl HostSession {
                 grants: effective_grants,
                 lock_presses: 0,
                 peer_clipboard: false,
+                peer_clipboard_files: false,
+                peer_files: false,
                 host_hello_req_id: None,
                 controller_hello_answered: false,
                 host_hello_acked: false,
@@ -790,6 +801,7 @@ impl HostSession {
         session.install_callbacks();
         session.spawn_key_watchdog();
         clipboard::spawn(&session, clipboard_rx);
+        crate::files::spawn(&session, files_rx);
         Ok(session)
     }
 
@@ -852,12 +864,39 @@ impl HostSession {
                     peer::channel::CONTROL => s.attach_control_channel(dc),
                     peer::channel::SESSION => s.attach_session_channel(dc),
                     peer::channel::BULK => {
-                        let tx = s.clipboard_tx.clone();
+                        let clip_tx = s.clipboard_tx.clone();
+                        let file_tx = s.files_tx.clone();
                         dc.on_message(Box::new(move |msg: DataChannelMessage| {
-                            let tx = tx.clone();
+                            let clip_tx = clip_tx.clone();
+                            let file_tx = file_tx.clone();
                             Box::pin(async move {
-                                if matches!(peer::decode(&msg.data), Ok((h, _)) if h.frame_type() == Some(FrameType::Transfer)) {
-                                    let _ = tx.send(msg.data).await;
+                                let Ok((h, body)) = peer::decode(&msg.data) else {
+                                    return;
+                                };
+                                match h.frame_type() {
+                                    Some(FrameType::Transfer) => {
+                                        let kind = <crate::files::transfer::Chunk as prost::Message>::decode(body)
+                                            .ok()
+                                            .map(|c| c.kind);
+                                        match kind {
+                                            Some(crate::files::transfer::KIND_FILE) => {
+                                                let _ = file_tx.send(msg.data).await;
+                                            }
+                                            Some(2) => {
+                                                let _ = clip_tx.send(msg.data).await;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    Some(FrameType::Flow) => {
+                                        let kind = <crate::files::transfer::Flow as prost::Message>::decode(body)
+                                            .ok()
+                                            .map(|f| f.kind);
+                                        if kind == Some(crate::files::transfer::KIND_FILE) {
+                                            let _ = file_tx.send(msg.data).await;
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             })
                         }));
@@ -988,7 +1027,11 @@ impl HostSession {
         Ok(())
     }
 
-    async fn send_session_frame(&self, bytes: Vec<u8>) -> Result<()> {
+    pub(crate) fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    pub(crate) async fn send_session_frame(&self, bytes: Vec<u8>) -> Result<()> {
         let dc = self.session_dc.read().unwrap().clone().context("session data channel missing")?;
         ensure!(
             dc.ready_state() == RTCDataChannelState::Open,
@@ -996,6 +1039,47 @@ impl HostSession {
         );
         dc.send(&Bytes::from(bytes)).await?;
         Ok(())
+    }
+
+    pub(crate) async fn send_bulk_frame(&self, bytes: Vec<u8>) -> Result<()> {
+        let dc = self.bulk_dc.read().unwrap().clone().context("bulk data channel missing")?;
+        ensure!(
+            dc.ready_state() == RTCDataChannelState::Open,
+            "bulk data channel not open"
+        );
+        dc.send(&Bytes::from(bytes)).await?;
+        Ok(())
+    }
+
+    /// Whether this controller may manage and transfer files.
+    pub(crate) fn files_allowed(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.initial_published
+            && st.host_hello_acked
+            && st.controller_hello_answered
+            && st.peer_files
+            && st.grants.iter().any(|g| g == caps::FILES)
+    }
+
+    /// Whether clipboard file offers may be exchanged with this controller.
+    pub(crate) fn clipboard_files_allowed(&self) -> bool {
+        self.clipboard_files_permission().unwrap_or(false)
+    }
+
+    /// Clipboard-file permission to announce once both HELLOs completed and
+    /// the controller declared `clipboard.files`. `None` means not applicable.
+    pub(crate) fn clipboard_files_permission(&self) -> Option<bool> {
+        let st = self.state.lock().unwrap();
+        if !st.initial_published || !st.peer_clipboard_files {
+            return None;
+        }
+        Some(
+            st.host_hello_acked
+                && st.controller_hello_answered
+                && st.peer_clipboard
+                && st.grants.iter().any(|g| g == caps::CLIPBOARD)
+                && st.grants.iter().any(|g| g == caps::FILES),
+        )
     }
 
     /// Handle incoming `rtc.offer` from Windows Farwing.exe or Web browser.
@@ -1236,6 +1320,8 @@ impl HostSession {
                         st.host_hello_acked = true;
                     }
                     st.peer_clipboard = hello.has(peer::feature::CLIPBOARD);
+                    st.peer_clipboard_files = hello.has(peer::feature::CLIPBOARD_FILES);
+                    st.peer_files = hello.has(peer::feature::FILES);
                 }
                 if let Some(profile) = hello.profile
                     && profile.color != 0
@@ -1450,6 +1536,10 @@ impl HostSession {
         };
         if hdr.frame_type() == Some(FrameType::Clipboard) {
             let _ = self.clipboard_tx.send(Bytes::copy_from_slice(bytes)).await;
+            return;
+        }
+        if hdr.frame_type() == Some(FrameType::File) {
+            let _ = self.files_tx.send(Bytes::copy_from_slice(bytes)).await;
             return;
         }
         if hdr.is_response() {

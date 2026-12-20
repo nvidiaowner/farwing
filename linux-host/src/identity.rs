@@ -93,7 +93,13 @@ fn legacy_grants() -> Vec<String> {
 
 pub fn default_full_grants() -> Vec<String> {
     // Only advertise capabilities actually implemented by linux-host.
-    caps::normalize(&[caps::VIEW, caps::CONTROL, caps::CLIPBOARD, caps::DISPLAY])
+    caps::normalize(&[
+        caps::VIEW,
+        caps::CONTROL,
+        caps::CLIPBOARD,
+        caps::FILES,
+        caps::DISPLAY,
+    ])
 }
 
 pub fn default_state_path() -> PathBuf {

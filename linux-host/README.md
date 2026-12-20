@@ -115,6 +115,27 @@ resolution/scale to its first output, and keeps `DISPLAY_CONFIG` enabled.
 `--existing-wayland` remains the passive variant that does not manage display
 settings.
 
+## File transfer and clipboard files
+
+The host advertises `files` and `clipboard.files` in `HELLO`. Windows and web
+controllers can browse the host filesystem (common places plus `/`), create,
+rename and delete entries, upload and download files or folders with resume,
+and exchange copied files through the clipboard.
+
+* `FILE` requests and `TRANSFER`/`FLOW` frames share the ordered BULK channel
+  (`FILES` only; independent/dual data lanes are not advertised).
+* Received clipboard files are saved under
+  `~/Downloads/Farwing Clipboard/<timestamp>-<offer>/` and then offered to
+  local applications as a `text/uri-list` selection via `wl-copy`.
+* Files copied by local applications (`text/uri-list` via `wl-paste`) are
+  exported to the controller on demand; large single files can hand off to the
+  controller's transfer task.
+* Clipboard-file exchange and file operations require both `clipboard` and
+  `files` grants (or `files` for the file manager). Partial uploads live in
+  `~/.local/share/farwing-linux-host/file-receive/` and hidden
+  `.<name>.<task>.downloading` files inside the destination folder, enabling
+  resume after a pause or reconnect.
+
 ## RK3588 hardware build
 
 The RK3588 path is unchanged and remains the default on Linux aarch64:

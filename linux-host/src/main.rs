@@ -11,6 +11,7 @@
 
 mod direct;
 mod encoder;
+mod files;
 mod hid_evdev;
 mod identity;
 mod pointer_input;
