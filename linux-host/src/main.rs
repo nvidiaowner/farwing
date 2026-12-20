@@ -1,12 +1,19 @@
-//! `farwing-linux-host`: RK3588 Hardware-Accelerated Farwing v3 Linux Host.
+//! `farwing-linux-host`: Farwing v3 Linux Host.
 //!
-//! Pipeline: Headless Wayland (`labwc` on Panthor Mali-G610) → `wlr-screencopy` DMA-BUF
-//! → Rockchip RGA3 (BGRA/XRGB → NV12 + scale) → Rockchip MPP (`rkvenc2` H.265/H.264)
-//! → WebRTC (`farwing-rtc-wire` + FCT v1 for Windows / SCTP for Web) + Wayland Virtual Input.
+//! Pipelines:
+//! - RK3588: Headless Wayland (`labwc` on Panthor Mali-G610) → `wlr-screencopy` DMA-BUF
+//!   → Rockchip RGA3 (BGRA/XRGB → NV12 + scale) → Rockchip MPP (`rkvenc2` H.265/H.264).
+//! - Other Linux (e.g. Ubuntu x86_64): Headless Wayland (pixman, `wl_shm`)
+//!   → VA-API hardware H.264/HEVC via `ffmpeg` when available, otherwise
+//!   software H.264 (`farwing-h264`).
+//! Both feed WebRTC (`farwing-rtc-wire` + FCT v1 for Windows / SCTP for Web) and
+//! Wayland Virtual Input.
 
 mod direct;
+mod encoder;
 mod hid_evdev;
 mod identity;
+#[cfg(rk3588)]
 mod rkmpp;
 mod rtc_session;
 mod server_link;
@@ -15,8 +22,8 @@ mod wayland;
 mod wire;
 
 use crate::direct::DirectEndpoint;
+use crate::encoder::{EncoderChoice, HwCodec, VideoEncoder};
 use crate::identity::HostIdentity;
-use crate::rkmpp::HwCodec;
 use crate::rtc_session::HostMediaConfig;
 use crate::server_link::{ServerApi, spawn_server_presence};
 use crate::transport::{channel, fec_policy, rsfec};
@@ -30,12 +37,20 @@ use tokio_util::sync::CancellationToken;
 #[command(
     name = "farwing-linux-host",
     version,
-    about = "Farwing v3 Linux ARM64 RK3588 Hardware-Accelerated Remote Desktop Host"
+    about = "Farwing v3 Linux Remote Desktop Host (RKMPP / VA-API / software H.264, Wayland)"
 )]
 struct Cli {
     /// Custom path to persistent state JSON (default: ~/.config/farwing-linux-host/state.json)
     #[arg(long, global = true)]
     state: Option<PathBuf>,
+
+    /// Video encoder backend (auto = RKMPP on RK3588, VA-API via ffmpeg when available, software H.264 otherwise)
+    #[arg(long, global = true, value_enum, default_value_t = EncoderArg::Auto)]
+    encoder: EncoderArg,
+
+    /// DRM render node used by the VA-API encoder (default: auto-detect Intel i915/xe render node)
+    #[arg(long, global = true)]
+    vaapi_device: Option<String>,
 
     #[command(subcommand)]
     cmd: Command,
@@ -46,6 +61,13 @@ enum CodecArg {
     Auto,
     Hevc,
     H264,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum EncoderArg {
+    Auto,
+    Software,
+    Vaapi,
 }
 
 #[derive(Subcommand)]
@@ -67,7 +89,7 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Start the RK3588 hardware-accelerated Farwing host daemon
+    /// Start the Farwing host daemon
     Run {
         /// LAN Direct TLS port (default: 28890)
         #[arg(long, default_value_t = farwing_protocol::direct::DEFAULT_PORT)]
@@ -84,7 +106,7 @@ enum Command {
         /// Default bitrate in kbps (when quality=Auto)
         #[arg(long, default_value_t = 10000)]
         bitrate_kbps: u32,
-        /// Preferred hardware codec (auto = HEVC preferred, H.264 fallback)
+        /// Preferred video codec (auto = HEVC on RK3588, H.264 elsewhere; VA-API also supports HEVC)
         #[arg(long, value_enum, default_value_t = CodecArg::Auto)]
         codec: CodecArg,
         /// Optional temporary/fixed LAN direct access code (PAKE)
@@ -99,7 +121,7 @@ enum Command {
         /// Headless Wayland compositor binary to spawn (e.g. wayfire or labwc)
         #[arg(long, default_value = "labwc")]
         compositor: String,
-        /// Explicit DRM render node (auto-detects Panthor renderD130 by default)
+        /// Explicit DRM render node (RK3588 DMA-BUF path; ignored by non-DMA-BUF backends)
         #[arg(long)]
         render_node: Option<String>,
     },
@@ -119,7 +141,7 @@ enum Command {
     },
     /// Print device ID, public key, server login status, and trusted devices
     Status,
-    /// Run hardware pipeline self-test on RK3588 (Wayland headless -> RGA3 -> RKMPP HEVC & H.264)
+    /// Run the capture/encode pipeline self-test (RKMPP on RK3588, VA-API or software H.264 elsewhere)
     Selftest {
         #[arg(long, default_value_t = 1920)]
         width: u32,
@@ -145,6 +167,12 @@ async fn main() -> Result<()> {
 
     transport::init_rustls_provider();
     let cli = Cli::parse();
+    let encoder_choice = match cli.encoder {
+        EncoderArg::Auto => EncoderChoice::Auto,
+        EncoderArg::Software => EncoderChoice::Software,
+        EncoderArg::Vaapi => EncoderChoice::Vaapi,
+    };
+    encoder::configure(encoder_choice, cli.vaapi_device.clone())?;
     let host = HostIdentity::load_or_create(cli.state)?;
 
     match cli.cmd {
@@ -255,7 +283,15 @@ async fn main() -> Result<()> {
             };
 
             let preferred_codec = match codec {
-                CodecArg::Auto | CodecArg::Hevc => Some(HwCodec::Hevc),
+                CodecArg::Auto => Some(HwCodec::preferred()),
+                CodecArg::Hevc => {
+                    if !HwCodec::Hevc.supported() {
+                        tracing::warn!(
+                            "HEVC is not available with the current encoder backend; using H.264"
+                        );
+                    }
+                    Some(HwCodec::Hevc)
+                }
                 CodecArg::H264 => Some(HwCodec::H264),
             };
             let media_cfg = HostMediaConfig {
@@ -313,7 +349,10 @@ fn run_selftest(
     render_node: Option<String>,
 ) -> Result<()> {
     let render_node = render_node.unwrap_or_else(wayland::detect_panthor_render_node);
-    println!("=== RK3588 Farwing Hardware Pipeline Selftest ===");
+    println!(
+        "=== Farwing Linux Host Pipeline Selftest ({}) ===",
+        encoder::backend_description()
+    );
     println!("Render node: {render_node} (compositor: {compositor})");
     let comp = wayland::HeadlessCompositor::spawn(compositor, width, height, 60, &render_node)?;
     unsafe {
@@ -329,7 +368,14 @@ fn run_selftest(
     );
 
     for codec in [HwCodec::Hevc, HwCodec::H264] {
-        let mut enc = rkmpp::RkmppEncoder::new(ow, oh, 60, 10_000_000, codec)
+        if !codec.supported() {
+            println!(
+                "  [{:<14}] skipped (not supported by this host build)",
+                codec.name()
+            );
+            continue;
+        }
+        let mut enc = VideoEncoder::new(ow, oh, 60, 10_000_000, codec)
             .with_context(|| format!("create {:?}", codec))?;
         let t0 = Instant::now();
         let mut total_bytes = 0usize;
@@ -339,9 +385,9 @@ fn run_selftest(
         let mut rtp_pkts_total = 0usize;
         let mut encoded_frames = 0u32;
         let mut h264_payloader = webrtc::rtp::codecs::h264::H264Payloader::default();
-        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-        let pipeline = ow >= 3840 && oh >= 2160 && wl.using_dmabuf();
+        let pipeline = encoder::use_rk_dmabuf() && ow >= 3840 && oh >= 2160 && wl.using_dmabuf();
         for i in 0..frames + u32::from(pipeline) {
             let force_idr = i == 0;
             let encoded = if i == frames {
@@ -350,39 +396,60 @@ fn run_selftest(
             } else {
                 let frame = wl.capture_frame(true, &cancel)?;
                 match frame {
-                wayland::CapturedFrame::DmaBuf {
-                    fd,
-                    slot,
-                    width,
-                    height,
-                    stride,
-                    format,
-                    y_invert,
-                } => {
-                    dmabuf_frames += 1;
-                    if pipeline {
-                        if i + 1 < frames {
-                            wl.prefetch_next(true, &cancel, slot, None)?;
+                    wayland::CapturedFrame::DmaBuf {
+                        fd,
+                        slot,
+                        width,
+                        height,
+                        stride,
+                        format,
+                        y_invert,
+                    } => {
+                        dmabuf_frames += 1;
+                        if pipeline {
+                            if i + 1 < frames {
+                                wl.prefetch_next(true, &cancel, slot, None)?;
+                            }
+                            enc.pipeline_dmabuf(fd, width, height, stride, format, y_invert, force_idr)?
+                        } else {
+                            enc.encode_dmabuf(
+                                fd,
+                                width,
+                                height,
+                                stride,
+                                format,
+                                y_invert,
+                                force_idr,
+                                &cancel,
+                            )?
                         }
-                        enc.pipeline_dmabuf(fd, width, height, stride, format, y_invert, force_idr)?
-                    } else {
-                        Some(enc.encode_dmabuf(fd, width, height, stride, format, y_invert, force_idr)?)
                     }
-                }
-                wayland::CapturedFrame::Shm {
-                    data,
-                    width,
-                    height,
-                    stride,
-                    format,
-                    y_invert,
-                } => {
-                    shm_frames += 1;
-                    Some(enc.encode_shm(data, width, height, stride, format, y_invert, force_idr)?)
-                }
+                    wayland::CapturedFrame::Shm {
+                        data,
+                        width,
+                        height,
+                        stride,
+                        format,
+                        y_invert,
+                    } => {
+                        shm_frames += 1;
+                        enc.encode_shm(
+                            data,
+                            width,
+                            height,
+                            stride,
+                            format,
+                            y_invert,
+                            force_idr,
+                            &cancel,
+                        )?
+                    }
                 }
             };
             let Some(encoded) = encoded else { continue };
+            if encoded.data.is_empty() {
+                continue;
+            }
             encoded_frames += 1;
             total_bytes += encoded.data.len();
             if encoded.is_idr {
@@ -397,12 +464,24 @@ fn run_selftest(
             };
             rtp_pkts_total += pkts.len();
         }
-        anyhow::ensure!(encoded_frames == frames, "expected {frames} packets, encoded {encoded_frames}");
+        if encoder::use_rk_dmabuf() {
+            anyhow::ensure!(
+                encoded_frames == frames,
+                "expected {frames} packets, encoded {encoded_frames}"
+            );
+        } else {
+            anyhow::ensure!(
+                encoded_frames > 0 && total_bytes > 0 && idr_count > 0 && rtp_pkts_total > 0,
+                "{} selftest produced no video",
+                codec.name()
+            );
+        }
         let elapsed = t0.elapsed().as_secs_f64();
-        let fps = f64::from(frames) / elapsed.max(0.001);
+        let fps = f64::from(encoded_frames) / elapsed.max(0.001);
         println!(
-            "  [{:<10}] {frames} frames in {:.2}s ({:.1} fps) | total={} KiB | idr={} | rtp_pkts={} | dmabuf_frames={} | shm_frames={}",
+            "  [{:<14}] {} frames in {:.2}s ({:.1} fps) | total={} KiB | idr={} | rtp_pkts={} | dmabuf_frames={} | shm_frames={}",
             codec.name(),
+            encoded_frames,
             elapsed,
             fps,
             total_bytes / 1024,

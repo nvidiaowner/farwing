@@ -1,10 +1,17 @@
 fn main() {
-    println!("cargo:rerun-if-changed=csrc/rk_media_shim.c");
-    println!("cargo:rerun-if-changed=csrc/rk_media_shim.h");
-    println!("cargo:rerun-if-changed=csrc/rga_async.cpp");
+    println!("cargo:rustc-check-cfg=cfg(rk3588)");
 
-    #[cfg(target_os = "linux")]
-    {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let rk_feature = std::env::var_os("CARGO_FEATURE_RK3588").is_some();
+    let rk3588 = target_os == "linux" && target_arch == "aarch64" && rk_feature;
+
+    if rk3588 {
+        println!("cargo:rustc-cfg=rk3588");
+        println!("cargo:rerun-if-changed=csrc/rk_media_shim.c");
+        println!("cargo:rerun-if-changed=csrc/rk_media_shim.h");
+        println!("cargo:rerun-if-changed=csrc/rga_async.cpp");
+
         cc::Build::new()
             .file("csrc/rk_media_shim.c")
             .include("csrc")
@@ -24,6 +31,10 @@ fn main() {
         println!("cargo:rustc-link-search=native=/usr/local/lib");
         println!("cargo:rustc-link-lib=dylib=rockchip_mpp");
         println!("cargo:rustc-link-lib=dylib=rga");
+    }
+
+    if target_os == "linux" {
+        // Used directly by the Wayland virtual-keyboard keymap builder.
         println!("cargo:rustc-link-lib=dylib=xkbcommon");
     }
 }

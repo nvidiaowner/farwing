@@ -863,8 +863,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "farwing-h264"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "farwing-linux-host"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -874,6 +881,7 @@ dependencies = [
  "chrono",
  "clap",
  "drm-fourcc",
+ "farwing-h264",
  "farwing-protocol",
  "farwing-rtc-wire",
  "futures-util",

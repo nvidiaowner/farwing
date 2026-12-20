@@ -1,13 +1,19 @@
 [package]
 name = "farwing-linux-host"
-version = "0.2.9"
+version = "0.2.10"
 edition = "2024"
 rust-version = "1.88"
-description = "Farwing Linux ARM64 RK3588 Hardware-Accelerated Host (Wayland + RGA + RKMPP)"
+description = "Farwing Linux Host (RK3588 RGA/RKMPP hardware, VA-API, software H.264, Wayland)"
 license = "AGPL-3.0-only"
 publish = false
 
 [workspace]
+
+[features]
+# RK3588 RGA3 + RKMPP hardware path. Ignored on non-aarch64 targets, which
+# auto-select VA-API via ffmpeg when available, otherwise software H.264.
+default = ["rk3588"]
+rk3588 = []
 
 [[bin]]
 name = "farwing-linux-host"
@@ -16,6 +22,7 @@ path = "src/main.rs"
 [dependencies]
 farwing-protocol = { path = "../crates/protocol", features = ["peer", "crypto"] }
 farwing-rtc-wire = { path = "../crates/rtc-wire" }
+farwing-h264 = { path = "../crates/codec/kernels/h264", features = ["encoder"] }
 webrtc = { path = "../vendor/webrtc" }
 webrtc-util = { version = "=0.17.2", default-features = false, features = ["conn"] }
 webrtc-sctp = "=0.17.2"

@@ -9,7 +9,7 @@
 mod clipboard;
 
 use crate::identity::{DtlsBinding, HostIdentity};
-use crate::rkmpp::{HwCodec, RkmppEncoder};
+use crate::encoder::{HwCodec, VideoEncoder};
 use crate::transport::fct::{ControlReceiver, FctControl};
 use crate::transport::{
     MAX_DATA_CHANNEL_MESSAGE_SIZE, apply_application_attributes, insert_session_attributes,
@@ -356,13 +356,22 @@ fn pick_codec(
     negotiated_hevc: bool,
     negotiated_h264: bool,
 ) -> Option<CodecChoice> {
+    let hevc = || {
+        if HwCodec::Hevc.supported() {
+            find_decoder_choice(controller_decoders, HwCodec::Hevc, negotiated_hevc)
+        } else {
+            None
+        }
+    };
+    let h264 = || find_decoder_choice(controller_decoders, HwCodec::H264, negotiated_h264);
+    let preferred = host_preferred
+        .filter(|c| c.supported())
+        .unwrap_or_else(HwCodec::preferred);
     let first = match requested {
         Some(SessionCodec::H264) => HwCodec::H264,
-        Some(SessionCodec::Hevc) => HwCodec::Hevc,
-        Some(SessionCodec::Av1) | None => host_preferred.unwrap_or(HwCodec::Hevc),
+        Some(SessionCodec::Hevc) if HwCodec::Hevc.supported() => HwCodec::Hevc,
+        Some(SessionCodec::Av1) | Some(SessionCodec::Hevc) | None => preferred,
     };
-    let hevc = || find_decoder_choice(controller_decoders, HwCodec::Hevc, negotiated_hevc);
-    let h264 = || find_decoder_choice(controller_decoders, HwCodec::H264, negotiated_h264);
     match first {
         HwCodec::Hevc => hevc().or_else(h264),
         HwCodec::H264 => h264().or_else(hevc),
@@ -544,8 +553,9 @@ impl HostSession {
 
         let mut media_engine = MediaEngine::default();
         farwing_rtc_wire::register_codecs_where(&mut media_engine, |codec| {
-            codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_HEVC)
-                || codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_H264)
+            codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_H264)
+                || (HwCodec::Hevc.supported()
+                    && codec.mime_type.eq_ignore_ascii_case(MIME_TYPE_HEVC))
         })
         .context("register farwing-rtc-wire codecs")?;
         farwing_rtc_wire::register_header_extensions(
@@ -684,7 +694,7 @@ impl HostSession {
             true,
             true,
         )
-        .context("no common video codec between RK3588 host and controller decoders")?;
+        .context("no common video codec between Linux host and controller decoders")?;
         let initial_bitrate = bitrate_for_quality(
             wire_settings.quality(),
             wire_settings.bitrate_kbps,
@@ -1661,7 +1671,11 @@ impl HostSession {
             displays: vec![Display {
                 id: 0,
                 kind: DisplayKind::Fallback as i32,
-                name: format!("{} (RK3588 Wayland)", self.host.device_name()),
+                name: format!(
+                    "{} ({} Wayland)",
+                    self.host.device_name(),
+                    crate::encoder::platform_label()
+                ),
                 primary: true,
                 width: st.screen_width,
                 height: st.screen_height,
@@ -1723,7 +1737,7 @@ impl HostSession {
                 bit10: false,
                 quality: resolved_quality,
                 fps: st.active_fps,
-                hardware: true,
+                hardware: st.active_codec.is_hardware(),
                 encoder: st.active_codec.name().to_owned(),
                 capture: st.capture_label.clone(),
             }]
@@ -1848,7 +1862,7 @@ impl HostSession {
 
     fn spawn_media_pipeline(self: &Arc<Self>) {
         struct OutboundFrame {
-            encoded: crate::rkmpp::EncodedFrame,
+            encoded: crate::encoder::EncodedFrame,
             rtp_ts: u32,
             used_dmabuf: bool,
         }
@@ -1988,7 +2002,7 @@ impl HostSession {
                             codec = send_codec.name(),
                             is_idr,
                             dmabuf = item.used_dmabuf,
-                            "first hardware-encoded video frame transmitted"
+                            "first encoded video frame transmitted"
                         );
                     }
                 } else {
@@ -2022,7 +2036,7 @@ impl HostSession {
             let ready = Arc::clone(&s);
             rt.spawn(async move { ready.maybe_publish_initial().await });
 
-            let mut encoder: Option<RkmppEncoder> = None;
+            let mut encoder: Option<VideoEncoder> = None;
             let mut encoded_frames: u64 = 0;
             let mut consecutive_errors: u32 = 0;
             let mut capture_mode = None;
@@ -2092,7 +2106,7 @@ impl HostSession {
 
                 if need_recreate {
                     encoder = None;
-                    match RkmppEncoder::new(out_w, out_h, fps, bitrate_kbps * 1000, codec) {
+                    match VideoEncoder::new(out_w, out_h, fps, bitrate_kbps * 1000, codec) {
                         Ok(enc) => {
                             tracing::info!(
                                 session = %s.session_id,
@@ -2101,13 +2115,13 @@ impl HostSession {
                                 height = enc.height,
                                 fps,
                                 bitrate_kbps,
-                                "RKMPP hardware encoder initialized"
+                                "video encoder initialized"
                             );
                             encoder = Some(enc);
                             s.force_idr.store(true, Ordering::Release);
                         }
                         Err(e) => {
-                            tracing::error!(session = %s.session_id, error = %e, "RKMPP encoder init failed");
+                            tracing::error!(session = %s.session_id, error = %e, "video encoder init failed");
                             if codec == HwCodec::Hevc
                                 && let Some(fallback) = find_decoder_choice(
                                     &s.incoming.options.decoders,
@@ -2207,7 +2221,19 @@ impl HostSession {
                         y_invert,
                     })) => {
                         capture_mode = Some(key);
-                        (false, enc.encode_shm(data, width, height, stride, format, y_invert, force_idr).map(Some))
+                        (
+                            false,
+                            enc.encode_shm(
+                                data,
+                                width,
+                                height,
+                                stride,
+                                format,
+                                y_invert,
+                                force_idr,
+                                &s.capture_cancel,
+                            ),
+                        )
                     }
                     Ok(None) => {
                         if let Some(frame) = enc.flush_pending().transpose() {
@@ -2250,7 +2276,9 @@ impl HostSession {
 
                 let encoded = match encoded {
                     Ok(None) => {
-                        if force_idr {
+                        // RKMPP pipelining may still owe a forced IDR; the
+                        // VA-API backend's priming path is handled internally.
+                        if force_idr && crate::encoder::use_rk_dmabuf() {
                             s.force_idr.store(true, Ordering::Release);
                         }
                         consecutive_errors = 0;
@@ -2262,7 +2290,7 @@ impl HostSession {
                     }
                     Err(e) => {
                         consecutive_errors += 1;
-                        tracing::warn!(error = %e, consecutive_errors, "RKMPP encode error");
+                        tracing::warn!(error = %e, consecutive_errors, "video encode error");
                         if consecutive_errors >= 15 {
                             let _ = s.signal_tx.send(SignalOut::Ended {
                                 session_id: s.session_id.clone(),

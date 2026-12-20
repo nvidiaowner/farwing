@@ -1,0 +1,96 @@
+# Farwing Linux Host
+
+Native **Farwing Protocol v3** host daemon for Linux, using a headless Wayland
+compositor (`labwc` by default) for capture and virtual pointer/keyboard input.
+
+## Encoder backends
+
+| Platform | Backend | Codecs | Capture |
+| --- | --- | --- | --- |
+| RK3588 (aarch64) | Rockchip RGA3 + RKMPP hardware | HEVC (preferred), H.264 | GBM DMA-BUF zero-copy, `wl_shm` fallback |
+| Ubuntu/Debian x86_64 (or other non-RK Linux) | VA-API hardware via an `ffmpeg` child process | H.264 (preferred), HEVC | `wl_shm` (pixman headless renderer) |
+| Any Linux without VA-API/ffmpeg | Portable `farwing-h264` software encoder | H.264 | `wl_shm` |
+
+Backend selection is automatic (`--encoder auto`). Override with
+`--encoder vaapi` or `--encoder software`; choose a VA-API node explicitly with
+`--vaapi-device /dev/dri/renderD129` (the default prefers Intel `i915`/`xe`
+render nodes). If software encoding is active, HEVC is not advertised to
+controllers and they fall back to H.264.
+
+## Ubuntu quick start (x86_64)
+
+Tested on Ubuntu 26.04 with an Intel N95 (Alder Lake-N UHD Graphics, i915).
+
+```bash
+# One-step install: dependencies, release build, headless labwc profile and
+# systemd user service (auto-detects VA-API via ffmpeg).
+sudo apt-get update
+./deploy/setup-ubuntu.sh
+# or only build/install dependencies without the service:
+./deploy/setup-ubuntu.sh --no-service
+```
+
+Manual build/run:
+
+```bash
+sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
+  libgbm-dev libdrm-dev labwc wlr-randr wl-clipboard foot ffmpeg \
+  intel-media-va-driver-non-free vainfo cargo rustc
+cd linux-host
+cargo build --release
+
+# Capture -> encode -> RTP self-test (hardware on RK3588, VA-API if available,
+# otherwise software H.264).
+./target/release/farwing-linux-host selftest --width 1280 --height 720 --frames 30
+./target/release/farwing-linux-host --encoder software selftest --width 1280 --height 720 --frames 30
+
+# Login to your Farwing server (optional; LAN direct works without it)
+./target/release/farwing-linux-host login --server https://YOUR_SERVER:8443 --username NAME
+./target/release/farwing-linux-host set-code 123456
+
+# Run: headless labwc @1080p60 + LAN direct TCP 28890 + discovery + server WSS
+./target/release/farwing-linux-host run --width 1920 --height 1080 --fps 60 --bitrate-kbps 12000
+```
+
+`rustc` must be >= 1.88 (Ubuntu 26.04 ships 1.93). On older Ubuntu releases
+install a current Rust toolchain with rustup first.
+
+### VA-API notes
+
+* VA-API encoding requires `ffmpeg` in `PATH` (or `FARWING_FFMPEG=/path/to/ffmpeg`)
+  and a DRM render node. `--encoder auto` falls back to software H.264 when either
+  is missing; `--encoder vaapi` fails fast with a clear error instead.
+* On Intel N95/N100/N150 (Alder Lake-N UHD Graphics) VA-API provides hardware
+  H.264 and HEVC (Main/Main10) encoding; AV1 is decode-only.
+* Bitrate/fps changes and keyframe requests restart the ffmpeg VA-API process;
+  the fresh process always starts with an IDR frame (one-frame priming delay).
+
+### Headless desktop applications
+
+The host spawns its own headless Wayland compositor, so applications must be
+started inside that session. `deploy/setup-ubuntu.sh` creates a labwc wrapper at
+`~/.config/farwing-linux-host/desktop/start-labwc` with autostart entries in
+`~/.config/farwing-linux-host/desktop/config/labwc/autostart` (starts `foot` by
+default). Pass it to the host with:
+
+```bash
+farwing-linux-host run --compositor "$HOME/.config/farwing-linux-host/desktop/start-labwc"
+```
+
+On RK3588, `./deploy/setup-wayfire-desktop.sh` creates the equivalent Wayfire
+desktop profile; see `deploy/farwing-linux-host.service` for a generic unit file.
+
+## RK3588 hardware build
+
+The RK3588 path is unchanged and remains the default on Linux aarch64:
+
+```bash
+cd linux-host
+cargo build --release
+./target/release/farwing-linux-host selftest
+./target/release/farwing-linux-host run --width 2560 --height 1440 --fps 60 --bitrate-kbps 16000
+```
+
+Requires the Rockchip MPP/RGA libraries under `/usr/local/lib` and headers under
+`/usr/local/include` (as before). `--encoder software` forces the portable
+software H.264 path even on aarch64.

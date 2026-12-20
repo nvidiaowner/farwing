@@ -1,45 +1,8 @@
 //! Safe Rust bindings to Rockchip RGA3 + RKMPP hardware encoder shim (`csrc/rk_media_shim.c`).
 
+pub use crate::encoder::{EncodedFrame, HwCodec, PixelFormat};
 use anyhow::{Result, bail};
 use std::ffi::c_int;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HwCodec {
-    H264,
-    Hevc,
-}
-
-impl HwCodec {
-    pub fn as_c(self) -> c_int {
-        match self {
-            Self::H264 => 1,
-            Self::Hevc => 2,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::H264 => "rkmpp-h264",
-            Self::Hevc => "rkmpp-hevc",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(i32)]
-pub enum PixelFormat {
-    Xrgb8888 = 1,
-    Argb8888 = 2,
-    Xbgr8888 = 3,
-    Abgr8888 = 4,
-}
-
-#[derive(Clone, Debug)]
-pub struct EncodedFrame {
-    pub data: Vec<u8>,
-    pub is_idr: bool,
-    pub codec: HwCodec,
-}
 
 #[cfg(target_os = "linux")]
 mod ffi {

@@ -666,5 +666,5 @@ fn read_os_pretty_name() -> String {
                 .find_map(|l| l.strip_prefix("PRETTY_NAME="))
                 .map(|v| v.trim_matches('"').to_owned())
         })
-        .unwrap_or_else(|| "Linux aarch64".to_owned())
+        .unwrap_or_else(|| format!("Linux {}", std::env::consts::ARCH))
 }

@@ -1,11 +1,14 @@
 [Unit]
-Description=Farwing Linux Host (RK3588 Hardware-Accelerated)
+Description=Farwing Linux Host (Wayland)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/farwing-linux-host run --compositor wayfire --width 2560 --height 1440 --fps 60 --bitrate-kbps 16000
+# On RK3588 the host auto-selects RGA3 + RKMPP (HEVC/H.264). On Ubuntu/Debian
+# x86_64 it auto-selects VA-API (ffmpeg) when available, otherwise software H.264.
+# Add --compositor /path/to/start-wayfire or start-labwc to use a desktop profile.
+ExecStart=/usr/local/bin/farwing-linux-host run --width 1920 --height 1080 --fps 60 --bitrate-kbps 12000
 Restart=on-failure
 RestartSec=3
 Environment=RUST_LOG=info

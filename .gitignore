@@ -22,6 +22,7 @@ captures/
 !/crates/codec/README.md
 !/crates/codec/kernels/h264/README.md
 !/crates/codec/kernels/av1/README.md
+!/linux-host/README.md
 !/drivers/README.md
 !/drivers/display/UPSTREAM.md
 !/drivers/audio/UPSTREAM.md

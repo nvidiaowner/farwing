@@ -10,7 +10,7 @@
 #![cfg(target_os = "linux")]
 
 use crate::hid_evdev::{hid_usage_to_evdev, mouse_button_to_evdev};
-use crate::rkmpp::PixelFormat;
+use crate::encoder::PixelFormat;
 use crate::wire::{LockState, SystemCommand};
 use anyhow::{Context, Result, anyhow, bail};
 use drm_fourcc::DrmFourcc;
@@ -108,13 +108,20 @@ impl HeadlessCompositor {
         cmd.env("XDG_RUNTIME_DIR", &runtime_dir)
             .env("WLR_BACKENDS", "headless")
             .env("WLR_LIBINPUT_NO_DEVICES", "1")
-            .env("WLR_RENDER_DRM_DEVICE", render_node)
             .env("GDK_BACKEND", "wayland,x11")
             .env("QT_QPA_PLATFORM", "wayland;xcb")
             .env("MOZ_ENABLE_WAYLAND", "1")
             .env("ELECTRON_OZONE_PLATFORM_HINT", "wayland")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if crate::encoder::use_rk_dmabuf() {
+            cmd.env("WLR_RENDER_DRM_DEVICE", render_node);
+        } else {
+            // Portable hosts use the CPU pixman renderer; screencopy then
+            // offers wl_shm buffers directly without a DRM render node.
+            cmd.env("WLR_RENDERER", "pixman")
+                .env("WLR_RENDERER_ALLOW_SOFTWARE", "1");
+        }
 
         let mut child = cmd
             .spawn()
@@ -141,8 +148,10 @@ impl HeadlessCompositor {
 
         // Configure requested mode (e.g. 1920x1080@60Hz) via wlr-randr.
         let mode = format!("{width}x{height}@{fps}Hz");
+        let output_name = wlr_randr_output_name(&runtime_dir, &wayland_display)
+            .unwrap_or_else(|| "HEADLESS-1".to_owned());
         let status = Command::new("wlr-randr")
-            .args(["--output", "HEADLESS-1", "--custom-mode", &mode])
+            .args(["--output", &output_name, "--custom-mode", &mode])
             .env("XDG_RUNTIME_DIR", &runtime_dir)
             .env("WAYLAND_DISPLAY", &wayland_display)
             .status();
@@ -172,6 +181,26 @@ impl Drop for HeadlessCompositor {
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.runtime_dir);
     }
+}
+
+fn wlr_randr_output_name(runtime_dir: &str, wayland_display: &str) -> Option<String> {
+    let output = Command::new("wlr-randr")
+        .env("XDG_RUNTIME_DIR", runtime_dir)
+        .env("WAYLAND_DISPLAY", wayland_display)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| {
+            let line = line.trim_end();
+            if line.is_empty() || line.starts_with(' ') {
+                return None;
+            }
+            line.split_whitespace().next().map(str::to_owned)
+        })
 }
 
 /// Find the Panthor GPU render node (or fall back to renderD128).
@@ -626,21 +655,26 @@ impl WaylandBackend {
             bail!("Wayland compositor has no wl_output");
         }
 
-        let gbm = match OpenOptions::new().read(true).write(true).open(render_node) {
-            Ok(file) => match GbmDevice::new(file) {
-                Ok(dev) => {
-                    tracing::info!(%render_node, "GBM device opened for zero-copy DMA-BUF screencopy");
-                    Some(dev)
-                }
+        let gbm = if crate::encoder::use_rk_dmabuf() {
+            match OpenOptions::new().read(true).write(true).open(render_node) {
+                Ok(file) => match GbmDevice::new(file) {
+                    Ok(dev) => {
+                        tracing::info!(%render_node, "GBM device opened for zero-copy DMA-BUF screencopy");
+                        Some(dev)
+                    }
+                    Err(e) => {
+                        tracing::warn!(%render_node, error = %e, "GBM init failed; falling back to wl_shm");
+                        None
+                    }
+                },
                 Err(e) => {
-                    tracing::warn!(%render_node, error = %e, "GBM init failed; falling back to wl_shm");
+                    tracing::warn!(%render_node, error = %e, "failed to open DRM render node; falling back to wl_shm");
                     None
                 }
-            },
-            Err(e) => {
-                tracing::warn!(%render_node, error = %e, "failed to open DRM render node; falling back to wl_shm");
-                None
             }
+        } else {
+            tracing::info!("software encoder backend: using wl_shm screencopy");
+            None
         };
 
         // Initialize virtual pointer + virtual keyboard on the headless compositor
