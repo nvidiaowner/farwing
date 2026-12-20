@@ -1,4 +1,4 @@
-name: Personal Windows release
+name: Personal Windows and Linux release
 
 on:
   workflow_dispatch:
@@ -10,7 +10,66 @@ permissions:
   contents: read
 
 jobs:
+  linux-host:
+    if: github.repository == 'nvidiaowner/farwing'
+    runs-on: ubuntu-24.04-arm
+    container: debian:trixie
+    timeout-minutes: 35
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential cmake meson ninja-build pkg-config libdrm-dev libgbm-dev libxkbcommon-dev
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build pinned RKMPP and RGA libraries
+        run: |
+          fetch_source() {
+            git init -q "$1"
+            git -C "$1" fetch --quiet --depth 1 "$2" "$3"
+            git -C "$1" checkout --quiet --detach FETCH_HEAD
+          }
+          fetch_source /tmp/mpp https://github.com/nyanmisaka/mpp.git 848b885f95587994a53216e435f650041a894e31
+          fetch_source /tmp/rga https://github.com/nyanmisaka/rk-mirrors.git 1d330cc28551943bed3380261a5a9c6fbd58ff53
+          cmake -S /tmp/mpp -B /tmp/mpp-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build /tmp/mpp-build
+          cmake --install /tmp/mpp-build
+          meson setup /tmp/rga-build /tmp/rga --prefix=/usr/local --libdir=lib --buildtype=release -Dlibdrm=true
+          meson compile -C /tmp/rga-build
+          meson install -C /tmp/rga-build
+          ldconfig
+      - name: Build and package RK3588 host
+        shell: bash
+        env:
+          RUSTFLAGS: '-C link-arg=-Wl,-rpath,$ORIGIN/lib'
+        run: |
+          curl --fail --silent --show-error https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.0 --profile minimal
+          export PATH="$HOME/.cargo/bin:$PATH"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' linux-host/Cargo.toml | head -1)
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "personal-v$version" ]]; then
+            echo "Linux host version $version does not match tag $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          cargo build --manifest-path linux-host/Cargo.toml --release --locked
+          dir="Farwing-v$version-linux-arm64-rk3588"
+          mkdir -p "$dir/lib" dist-linux
+          cp linux-host/target/release/farwing-linux-host "$dir/"
+          cp -L /usr/local/lib/librockchip_mpp.so.1 /usr/local/lib/librga.so.2 "$dir/lib/"
+          cp /tmp/rga/COPYING "$dir/LICENCE-RGA"
+          cp -r /tmp/mpp/LICENSES "$dir/LICENSES-MPP"
+          cp LICENSE THIRD_PARTY_NOTICES "$dir/"
+          "$dir/farwing-linux-host" --version
+          tar -czf "dist-linux/$dir.tar.gz" "$dir"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: linux-arm64-rk3588
+          path: dist-linux/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
   release:
+    needs: linux-host
     if: github.repository == 'nvidiaowner/farwing'
     runs-on: windows-2025
     timeout-minutes: 40
@@ -60,6 +119,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: linux-arm64-rk3588
+          path: dist-linux
+
       - name: Publish GitHub Release
         if: github.event_name == 'push'
         shell: pwsh
@@ -76,4 +140,5 @@ jobs:
           if (($env:VERSION -split '\+', 2)[0] -like '*-*') {
             $channel += '--prerelease'
           }
-          gh release create $env:GITHUB_REF_NAME $asset --repo $env:GITHUB_REPOSITORY --verify-tag --title "Farwing Personal v$env:VERSION" --notes-file $notesFile @channel
+          $linux = Get-Item -LiteralPath "dist-linux/Farwing-v$env:VERSION-linux-arm64-rk3588.tar.gz" -ErrorAction Stop
+          gh release create $env:GITHUB_REF_NAME $asset $linux.FullName --repo $env:GITHUB_REPOSITORY --verify-tag --title "Farwing Personal v$env:VERSION" --notes-file $notesFile @channel

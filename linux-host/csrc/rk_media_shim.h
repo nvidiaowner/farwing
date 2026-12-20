@@ -50,6 +50,12 @@ int rk_enc_encode_dmabuf(RkEncoder *enc, int src_fd,
                          int src_pix_fmt, int y_invert, int force_idr,
                          RkEncodedPacket *out_pkt);
 
+/* 4K DMA-BUF pipeline. Returns 1 when priming, with no encoded packet. */
+int rk_enc_pipeline_dmabuf(RkEncoder *enc, int src_fd,
+                           uint32_t src_w, uint32_t src_h, uint32_t src_stride_bytes,
+                           int src_pix_fmt, int y_invert, int force_idr,
+                           RkEncodedPacket *out_pkt);
+
 /* SHM path: convert/scale host memory pointer via RGA3 -> internal NV12 MppBuffer -> RKMPP encode.
  * Falls back to CPU BGRA/RGBA->NV12 if RGA rejects unaligned virtual address.
  */

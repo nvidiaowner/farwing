@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <rockchip/rk_mpi.h>
 #include <rockchip/mpp_buffer.h>
@@ -15,6 +16,8 @@
 #include <rga/im2d.h>
 #include <rga/rga.h>
 
+extern int rk_rga_submit(rga_buffer_t src, rga_buffer_t dst, int y_invert);
+
 #define ALIGN16(x) (((x) + 15U) & ~15U)
 
 struct RkEncoder {
@@ -23,6 +26,8 @@ struct RkEncoder {
     MppEncCfg cfg;
     MppBufferGroup buf_grp;
     MppBuffer nv12_buf;
+    MppBuffer next_nv12;
+    int pending_nv12;
     int nv12_fd;
     size_t nv12_size;
 
@@ -194,6 +199,8 @@ RkEncoder *rk_enc_create(uint32_t width, uint32_t height, uint32_t fps,
         goto fail;
     }
     enc->nv12_fd = mpp_buffer_get_fd(enc->nv12_buf);
+    if (width >= 3840 && height >= 2160)
+        (void)mpp_buffer_get(enc->buf_grp, &enc->next_nv12, enc->nv12_size);
 
     return enc;
 
@@ -208,6 +215,7 @@ void rk_enc_destroy(RkEncoder *enc) {
         mpp_buffer_put(enc->nv12_buf);
         enc->nv12_buf = NULL;
     }
+    if (enc->next_nv12) mpp_buffer_put(enc->next_nv12);
     if (enc->buf_grp) {
         mpp_buffer_group_put(enc->buf_grp);
         enc->buf_grp = NULL;
@@ -415,6 +423,52 @@ int rk_enc_encode_dmabuf(RkEncoder *enc, int src_fd,
     return encode_current_nv12(enc, force_idr, out_pkt);
 }
 
+int rk_enc_pipeline_dmabuf(RkEncoder *enc, int src_fd,
+                           uint32_t src_w, uint32_t src_h, uint32_t src_stride_bytes,
+                           int src_pix_fmt, int y_invert, int force_idr,
+                           RkEncodedPacket *out_pkt) {
+    if (!enc->next_nv12)
+        return rk_enc_encode_dmabuf(enc, src_fd, src_w, src_h, src_stride_bytes,
+                                   src_pix_fmt, y_invert, force_idr, out_pkt);
+    if (ensure_clean_encoder(enc) != 0) return -1;
+    rga_buffer_t src = wrapbuffer_fd_t(src_fd, src_w, src_h, src_stride_bytes / 4,
+                                        src_h, to_rga_format(src_pix_fmt));
+    if (!enc->pending_nv12) {
+        if (run_rga_to_nv12(enc, src, y_invert) != 0) return -1;
+        enc->has_frame = 1;
+        enc->pending_nv12 = 1;
+        return 1; /* One prepared frame; there is no packet yet. */
+    }
+
+    rga_buffer_t dst = wrapbuffer_fd_t(mpp_buffer_get_fd(enc->next_nv12), enc->width,
+                                        enc->height, enc->hor_stride, enc->ver_stride,
+                                        RK_FORMAT_YCbCr_420_SP);
+    int fence = rk_rga_submit(src, dst, y_invert);
+    if (fence < 0) {
+        /* Fall back to the existing synchronous path if async RGA is unsupported. */
+        enc->pending_nv12 = 0;
+        mpp_buffer_put(enc->next_nv12);
+        enc->next_nv12 = NULL;
+        return rk_enc_encode_dmabuf(enc, src_fd, src_w, src_h, src_stride_bytes,
+                                   src_pix_fmt, y_invert, force_idr, out_pkt);
+    }
+
+    int rc = encode_current_nv12(enc, force_idr, out_pkt);
+    /* Wayland can reuse the source DMA-BUF as soon as the caller returns. */
+    if (imsync(fence) != IM_STATUS_SUCCESS) {
+        close(fence);
+        enc->pending_nv12 = 0;
+        return rc;
+    }
+
+    MppBuffer swap = enc->nv12_buf;
+    enc->nv12_buf = enc->next_nv12;
+    enc->next_nv12 = swap;
+    enc->nv12_fd = mpp_buffer_get_fd(enc->nv12_buf);
+    enc->has_frame = 1;
+    return rc;
+}
+
 int rk_enc_encode_shm(RkEncoder *enc, const uint8_t *src_ptr,
                       uint32_t src_w, uint32_t src_h, uint32_t src_stride_bytes,
                       int src_pix_fmt, int y_invert, int force_idr,
@@ -424,6 +478,7 @@ int rk_enc_encode_shm(RkEncoder *enc, const uint8_t *src_ptr,
     if (ensure_clean_encoder(enc) != 0) return -1;
 
     uint32_t wstride = src_stride_bytes / 4;
+    enc->pending_nv12 = 0;
     /* Try RGA hardware conversion from virtual address first; fall back to CPU CSC if needed. */
     rga_buffer_t src = wrapbuffer_virtualaddr_t(
         (void *)src_ptr,
@@ -446,6 +501,7 @@ int rk_enc_reencode_last(RkEncoder *enc, int force_idr, RkEncodedPacket *out_pkt
     if (!enc || !out_pkt) return -1;
     if (ensure_clean_encoder(enc) != 0) return -1;
     if (!enc->has_frame) return -2;
+    enc->pending_nv12 = 0;
     return encode_current_nv12(enc, force_idr, out_pkt);
 }
 

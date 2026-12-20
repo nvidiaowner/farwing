@@ -79,6 +79,17 @@ mod ffi {
             force_idr: c_int,
             out_pkt: *mut RkEncodedPacket,
         ) -> c_int;
+        pub fn rk_enc_pipeline_dmabuf(
+            enc: *mut RkEncoder,
+            src_fd: c_int,
+            src_w: u32,
+            src_h: u32,
+            src_stride_bytes: u32,
+            src_pix_fmt: c_int,
+            y_invert: c_int,
+            force_idr: c_int,
+            out_pkt: *mut RkEncodedPacket,
+        ) -> c_int;
         pub fn rk_enc_encode_shm(
             enc: *mut RkEncoder,
             src_ptr: *const u8,
@@ -200,6 +211,55 @@ impl RkmppEncoder {
             is_idr,
             codec: self.codec,
         })
+    }
+
+    pub fn pipeline_dmabuf(
+        &mut self,
+        src_fd: i32,
+        src_w: u32,
+        src_h: u32,
+        src_stride_bytes: u32,
+        pix_fmt: PixelFormat,
+        y_invert: bool,
+        force_idr: bool,
+    ) -> Result<Option<EncodedFrame>> {
+        if src_w == 0 || src_h == 0 || src_stride_bytes % 4 != 0 || src_stride_bytes < src_w.saturating_mul(4) {
+            bail!("invalid dmabuf geometry {src_w}x{src_h} stride={src_stride_bytes}");
+        }
+        let mut pkt = ffi::RkEncodedPacket {
+            data: std::ptr::null_mut(),
+            len: 0,
+            is_idr: 0,
+        };
+        let rc = unsafe {
+            ffi::rk_enc_pipeline_dmabuf(
+                self.raw,
+                src_fd,
+                src_w,
+                src_h,
+                src_stride_bytes,
+                pix_fmt as c_int,
+                i32::from(y_invert),
+                i32::from(force_idr),
+                &mut pkt,
+            )
+        };
+        if rc == 1 {
+            return Ok(None);
+        }
+        if rc != 0 || pkt.data.is_null() || pkt.len == 0 {
+            unsafe { ffi::rk_enc_free_packet(&mut pkt) };
+            bail!("rk_enc_pipeline_dmabuf failed ({rc})");
+        }
+        let slice = unsafe { std::slice::from_raw_parts(pkt.data, pkt.len) };
+        let data = slice.to_vec();
+        let is_idr = pkt.is_idr != 0;
+        unsafe { ffi::rk_enc_free_packet(&mut pkt) };
+        Ok(Some(EncodedFrame {
+            data,
+            is_idr,
+            codec: self.codec,
+        }))
     }
 
     pub fn encode_shm(

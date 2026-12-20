@@ -2023,7 +2023,7 @@ impl HostSession {
                         y_invert,
                     }) => (
                         true,
-                        enc.encode_dmabuf(fd, width, height, stride, format, y_invert, force_idr),
+                        enc.pipeline_dmabuf(fd, width, height, stride, format, y_invert, force_idr),
                     ),
                     Ok(CapturedFrame::Shm {
                         data,
@@ -2034,7 +2034,7 @@ impl HostSession {
                         y_invert,
                     }) => (
                         false,
-                        enc.encode_shm(data, width, height, stride, format, y_invert, force_idr),
+                        enc.encode_shm(data, width, height, stride, format, y_invert, force_idr).map(Some),
                     ),
                     Err(e) => {
                         if s.cancel.is_cancelled() || s.capture_cancel.load(Ordering::Acquire) {
@@ -2053,7 +2053,7 @@ impl HostSession {
                         }
                         if force_idr {
                             match enc.reencode_last(true) {
-                                Ok(Some(f)) => (wl.using_dmabuf(), Ok(f)),
+                                Ok(Some(f)) => (wl.using_dmabuf(), Ok(Some(f))),
                                 _ => {
                                     s.force_idr.store(true, Ordering::Release);
                                     std::thread::sleep(Duration::from_millis(16));
@@ -2068,7 +2068,14 @@ impl HostSession {
                 };
 
                 let encoded = match encoded {
-                    Ok(f) => {
+                    Ok(None) => {
+                        if force_idr {
+                            s.force_idr.store(true, Ordering::Release);
+                        }
+                        consecutive_errors = 0;
+                        continue;
+                    }
+                    Ok(Some(f)) => {
                         consecutive_errors = 0;
                         f
                     }
