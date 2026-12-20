@@ -600,6 +600,99 @@ pub struct PortDatagram {
     pub data: Vec<u8>,
 }
 
+// ===================================================== VIDEO FRAME METADATA
+
+/// `urn:farwing:rtp-hdrext:frame-meta` value on the first RTP packet of a
+/// video frame (`docs/protocol/rfi-ltr-brief.md` §6.2).
+#[allow(dead_code)]
+pub mod frame_meta_flags {
+    pub const KEY: u8 = 0x01;
+    pub const RECOVERY: u8 = 0x02;
+    pub const MARK_LTR: u8 = 0x04;
+    pub const REF_LTR: u8 = 0x08;
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameMeta {
+    pub flags: u8,
+    pub epoch: u8,
+    pub frame_id: u16,
+    pub ref_id: u16,
+}
+
+impl FrameMeta {
+    pub const SIZE: usize = 6;
+
+    pub fn encode(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0] = self.flags & 0x3F;
+        out[1] = self.epoch;
+        out[2..4].copy_from_slice(&self.frame_id.to_be_bytes());
+        out[4..6].copy_from_slice(&self.ref_id.to_be_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::SIZE || bytes[0] & 0xC0 != 0 {
+            return None;
+        }
+        Some(Self {
+            flags: bytes[0],
+            epoch: bytes[1],
+            frame_id: u16::from_be_bytes([bytes[2], bytes[3]]),
+            ref_id: u16::from_be_bytes([bytes[4], bytes[5]]),
+        })
+    }
+}
+
+static NEXT_FRAME_EPOCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// Numbers the frames of one encoder epoch. A keyframe is marked as a
+/// long-term reference in slot 0 so the controller can request an early
+/// recovery frame; this host answers recovery requests with an IDR keyframe
+/// until the encoder gains native LTR-recovery support.
+#[derive(Debug, Default)]
+pub struct FrameCounter {
+    epoch: u8,
+    next: u16,
+    started: bool,
+}
+
+impl FrameCounter {
+    pub fn restart(&mut self) {
+        self.epoch = NEXT_FRAME_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.next = 0;
+        self.started = true;
+    }
+
+    pub fn epoch(&self) -> u8 {
+        self.epoch
+    }
+
+    pub fn next(&mut self, keyframe: bool) -> FrameMeta {
+        if !self.started {
+            self.restart();
+        }
+        let frame_id = self.next;
+        self.next = self.next.wrapping_add(1);
+        if keyframe {
+            FrameMeta {
+                flags: frame_meta_flags::KEY | frame_meta_flags::MARK_LTR,
+                epoch: self.epoch,
+                frame_id,
+                ref_id: frame_id,
+            }
+        } else {
+            FrameMeta {
+                flags: 0,
+                epoch: self.epoch,
+                frame_id,
+                ref_id: frame_id.wrapping_sub(1),
+            }
+        }
+    }
+}
+
 // ============================================================== DIAGNOSTICS
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -798,6 +891,34 @@ mod tests {
         assert_eq!(pkts[1][2] & 0xC0, 0x80); // S=1, E=0
         assert_eq!(pkts[2][2] & 0xC0, 0x00); // S=0, E=0
         assert_eq!(pkts[3][2] & 0xC0, 0x40); // S=0, E=1
+    }
+
+    #[test]
+    fn frame_meta_matches_brief_and_counter_marks_keyframes() {
+        let key = FrameMeta {
+            flags: frame_meta_flags::KEY | frame_meta_flags::MARK_LTR,
+            epoch: 3,
+            frame_id: 1000,
+            ref_id: 1000,
+        };
+        assert_eq!(key.encode(), [0x05, 3, 0x03, 0xe8, 0x03, 0xe8]);
+        assert_eq!(FrameMeta::decode(&key.encode()), Some(key));
+        assert_eq!(FrameMeta::decode(&[0x40, 0, 0, 0, 0, 0]), None);
+        assert_eq!(FrameMeta::decode(&[0, 0, 0]), None);
+
+        let mut counter = FrameCounter::default();
+        counter.restart();
+        let epoch = counter.epoch();
+        let first = counter.next(true);
+        assert_eq!(first.flags, frame_meta_flags::KEY | frame_meta_flags::MARK_LTR);
+        assert_eq!((first.frame_id, first.ref_id), (0, 0));
+        let second = counter.next(false);
+        assert_eq!(second.flags, 0);
+        assert_eq!(second.epoch, epoch);
+        assert_eq!((second.frame_id, second.ref_id), (1, 0));
+        let third = counter.next(true);
+        assert_eq!(third.flags, frame_meta_flags::KEY | frame_meta_flags::MARK_LTR);
+        assert_eq!((third.frame_id, third.ref_id), (2, 2));
     }
 
     #[test]

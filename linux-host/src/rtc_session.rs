@@ -30,7 +30,8 @@ use farwing_protocol::peer::{self, FrameType, Hello, error_code};
 use farwing_protocol::realtime::{Candidate, IceServer, SessionIncoming};
 use farwing_protocol::session::{Codec as SessionCodec, Quality as SessionQuality};
 use farwing_rtc_wire::{
-    CAPTURE_INDEX_URI, COLOR_SPACE_URI, DEPENDENCY_DESCRIPTOR_URI, MID_URI, NEW_FRAME_URI,
+    CAPTURE_INDEX_URI, COLOR_SPACE_URI, DEPENDENCY_DESCRIPTOR_URI, FRAME_META_URI, MID_URI,
+    NEW_FRAME_URI,
 };
 use prost::Message as _;
 use std::any::Any;
@@ -93,6 +94,9 @@ fn host_features(headless: bool) -> BTreeMap<String, u32> {
         // Host file manager and file transfer over the ordered BULK channel.
         // Independent/dual data lanes are deliberately not advertised.
         peer::feature::FILES,
+        // Frame metadata on every video frame plus early recovery requests
+        // (answered with an IDR keyframe; see `wire::FrameCounter`).
+        peer::feature::VIDEO_RECOVERY,
         // Touch and pen frames are translated onto the headless Wayland
         // virtual pointer (see `pointer_input.rs`).
         peer::feature::TOUCH,
@@ -2294,9 +2298,10 @@ impl HostSession {
             encoded: crate::encoder::EncodedFrame,
             rtp_ts: u32,
             used_dmabuf: bool,
+            meta: wire::FrameMeta,
         }
 
-        #[derive(Clone, Copy, Default)]
+        #[derive(Clone, Copy, Debug, Default)]
         struct CachedRtpExts {
             loaded: bool,
             two_byte: bool,
@@ -2304,6 +2309,7 @@ impl HostSession {
             capture_index_id: Option<u8>,
             new_frame_id: Option<u8>,
             color_space_id: Option<u8>,
+            frame_meta_id: Option<u8>,
         }
 
         let (tx_frame, mut rx_frame) = mpsc::channel::<OutboundFrame>(2);
@@ -2368,10 +2374,16 @@ impl HostSession {
                                 CAPTURE_INDEX_URI => cached_exts.capture_index_id = Some(id),
                                 NEW_FRAME_URI => cached_exts.new_frame_id = Some(id),
                                 COLOR_SPACE_URI => cached_exts.color_space_id = Some(id),
+                                FRAME_META_URI => cached_exts.frame_meta_id = Some(id),
                                 _ => {}
                             }
                         }
                         cached_exts.loaded = true;
+                        tracing::info!(
+                            session = %s_send.session_id,
+                            frame_meta_extension = ?cached_exts.frame_meta_id,
+                            "video RTP header extensions negotiated"
+                        );
                     }
                 }
 
@@ -2401,6 +2413,11 @@ impl HostSession {
                     }
                     if let Some(id) = cached_exts.new_frame_id {
                         let _ = pkt.header.set_extension(id, new_frame_val.clone());
+                    }
+                    if idx == 0 && let Some(id) = cached_exts.frame_meta_id {
+                        let _ = pkt
+                            .header
+                            .set_extension(id, Bytes::copy_from_slice(&item.meta.encode()));
                     }
                     if is_last && let Some(id) = cached_exts.color_space_id {
                         let _ = pkt.header.set_extension(id, color_space_val.clone());
@@ -2467,6 +2484,7 @@ impl HostSession {
             rt.spawn(async move { ready.maybe_publish_initial().await });
 
             let mut encoder: Option<VideoEncoder> = None;
+            let mut frame_counter = wire::FrameCounter::default();
             let mut encoded_frames: u64 = 0;
             let mut consecutive_errors: u32 = 0;
             let mut capture_mode = None;
@@ -2573,6 +2591,7 @@ impl HostSession {
                                 "video encoder initialized"
                             );
                             encoder = Some(enc);
+                            frame_counter.restart();
                             s.force_idr.store(true, Ordering::Release);
                         }
                         Err(e) => {
@@ -2773,12 +2792,14 @@ impl HostSession {
                 }
 
                 encoded_frames += 1;
+                let meta = frame_counter.next(encoded.is_idr);
                 let rtp_ts = s.timeline.rtp_timestamp();
                 if tx_frame
                     .blocking_send(OutboundFrame {
                         encoded,
                         rtp_ts,
                         used_dmabuf,
+                        meta,
                     })
                     .is_err()
                 {

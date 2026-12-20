@@ -197,6 +197,18 @@ result to `POST /api/v2/power/{request_id}/result`, then run
 deduplicated by UUID, serialized to one at a time, and `wake` requests for an
 online host are rejected with code `-1`.
 
+## Video loss recovery (`video.recovery`)
+
+The host declares `video.recovery` and writes the 6-byte
+`urn:farwing:rtp-hdrext:frame-meta` extension on the first RTP packet of every
+video frame (`KEY|MARK_LTR` slot 0 on keyframes, monotonic frame ids and a new
+epoch whenever the encoder is recreated). When the controller reports
+unrecoverable loss with SESSION `VideoFeedback{recover}`, the host immediately
+forces an IDR keyframe. Native LTR recovery frames are not produced by the
+current RKMPP/VA-API/software encoders, so recovery currently falls back to a
+keyframe while gaining the earlier loss detection and reliable request channel.
+NACK/PLI/FIR handling remains unchanged.
+
 ## Remote diagnostics bundle
 
 The SESSION channel answers `DIAGNOSTICS` v2 (`Status`, `Request`, `Cancel`)

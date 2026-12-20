@@ -67,7 +67,7 @@ dst = Path.home() / '.local/share/applications/chromium.desktop'
 dst.write_text('\n'.join(out) + '\n', encoding='utf-8')
 PY
 
-echo "==> unified Wayfire session wrapper (DRM when monitor connected, headless otherwise)"
+echo "==> unified Wayfire session wrapper (persistent headless + DRM hotplug)"
 cat > "$HOME/.local/bin/allinboom-wayfire" <<'SH'
 #!/bin/sh
 set -eu
@@ -81,21 +81,14 @@ export QT_QPA_PLATFORM="wayland;xcb" QT_QPA_PLATFORMTHEME=lxqt
 export GDK_BACKEND=wayland,x11
 export MOZ_ENABLE_WAYLAND=1 ELECTRON_OZONE_PLATFORM_HINT=wayland
 export GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx XMODIFIERS=@im=fcitx SDL_IM_MODULE=fcitx
+# One Wayfire process: persistent virtual output plus dynamic DRM hotplug.
+export WLR_BACKENDS=drm,headless,libinput
+export WLR_HEADLESS_OUTPUTS=1
+export WLR_DRM_DEVICES=/dev/dri/card0
 export WLR_RENDER_DRM_DEVICE=/dev/dri/renderD130
 export WLR_LIBINPUT_NO_DEVICES=1
 export LIBSEAT_BACKEND=seatd
-connected=0
-for s in /sys/class/drm/card0-*/status; do
-    [ -e "$s" ] || continue
-    case "${s##*/}" in *Writeback*) continue ;; esac
-    if [ "$(cat "$s")" = "connected" ]; then connected=1; fi
-done
-if [ "$connected" = "1" ]; then
-    export WLR_BACKENDS=drm,libinput
-    export WLR_DRM_DEVICES=/dev/dri/card0
-else
-    export WLR_BACKENDS=headless,libinput
-fi
+dbus-update-activation-environment --systemd LANG LC_ALL LANGUAGE LC_MESSAGES XDG_CURRENT_DESKTOP >/dev/null 2>&1 || true
 exec /usr/bin/wayfire "$@"
 SH
 chmod +x "$HOME/.local/bin/allinboom-wayfire"
@@ -114,12 +107,11 @@ state() {
     echo headless
 }
 prev=$(state)
-while sleep 1; do
+while sleep 2; do
     cur=$(state)
     if [ "$cur" != "$prev" ]; then
-        echo "display mode: $prev -> $cur; restarting unified Wayfire session"
+        echo "display mode: $prev -> $cur (Wayfire DRM+headless multi-backend handles hotplug dynamically; no restart)"
         prev=$cur
-        systemctl --user restart allinboom-wayfire.service || true
     fi
 done
 SH
