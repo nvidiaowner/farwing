@@ -438,7 +438,10 @@ fn run_selftest(
 
         let pipeline = encoder::use_rk_dmabuf() && ow >= 3840 && oh >= 2160 && wl.using_dmabuf();
         for i in 0..frames + u32::from(pipeline) {
-            let force_idr = i == 0;
+            let control = encoder::FrameControl {
+                keyframe: i == 0,
+                ..Default::default()
+            };
             let encoded = if i == frames {
                 wl.discard_prefetch();
                 enc.flush_pending()?
@@ -459,7 +462,7 @@ fn run_selftest(
                             if i + 1 < frames {
                                 wl.prefetch_next(true, &cancel, slot, None)?;
                             }
-                            enc.pipeline_dmabuf(fd, width, height, stride, format, y_invert, force_idr)?
+                            enc.pipeline_dmabuf(fd, width, height, stride, format, y_invert, control)?
                         } else {
                             enc.encode_dmabuf(
                                 fd,
@@ -468,7 +471,7 @@ fn run_selftest(
                                 stride,
                                 format,
                                 y_invert,
-                                force_idr,
+                                control,
                                 &cancel,
                             )?
                         }
@@ -489,7 +492,7 @@ fn run_selftest(
                             stride,
                             format,
                             y_invert,
-                            force_idr,
+                            control,
                             &cancel,
                         )?
                     }

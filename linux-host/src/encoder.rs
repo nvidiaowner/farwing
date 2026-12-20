@@ -250,6 +250,15 @@ pub struct EncodedFrame {
     pub codec: HwCodec,
 }
 
+/// Per-frame encoder control: IDR request and exact long-term reference slot
+/// operations (only honoured by backends with `supports_native_ltr()`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameControl {
+    pub keyframe: bool,
+    pub mark_ltr: Option<u8>,
+    pub use_ltr: Option<u8>,
+}
+
 pub struct VideoEncoder {
     backend: Backend,
     pub width: u32,
@@ -336,6 +345,16 @@ impl VideoEncoder {
         Ok(())
     }
 
+    pub fn supports_native_ltr(&self) -> bool {
+        match &self.backend {
+            #[cfg(rk3588)]
+            Backend::Rk(_) => true,
+            #[cfg(not(rk3588))]
+            Backend::Rk(_) => false,
+            Backend::Software(_) | Backend::Vaapi(_) => false,
+        }
+    }
+
     pub fn encode_dmabuf(
         &mut self,
         src_fd: i32,
@@ -344,7 +363,7 @@ impl VideoEncoder {
         src_stride_bytes: u32,
         pix_fmt: PixelFormat,
         y_invert: bool,
-        force_idr: bool,
+        control: FrameControl,
         cancel: &Arc<AtomicBool>,
     ) -> Result<Option<EncodedFrame>> {
         match &mut self.backend {
@@ -356,10 +375,10 @@ impl VideoEncoder {
                 src_stride_bytes,
                 pix_fmt,
                 y_invert,
-                force_idr,
+                control,
             )?)),
             Backend::Software(_) | Backend::Vaapi(_) => {
-                let _ = (src_fd, src_w, src_h, src_stride_bytes, pix_fmt, y_invert, force_idr, cancel);
+                let _ = (src_fd, src_w, src_h, src_stride_bytes, pix_fmt, y_invert, control, cancel);
                 bail!("DMA-BUF encoding is only available on the RK3588 hardware backend")
             }
         }
@@ -374,7 +393,7 @@ impl VideoEncoder {
         src_stride_bytes: u32,
         pix_fmt: PixelFormat,
         y_invert: bool,
-        force_idr: bool,
+        control: FrameControl,
         cancel: &Arc<AtomicBool>,
     ) -> Result<Option<EncodedFrame>> {
         match &mut self.backend {
@@ -386,7 +405,7 @@ impl VideoEncoder {
                 src_stride_bytes,
                 pix_fmt,
                 y_invert,
-                force_idr,
+                control,
             )?)),
             Backend::Software(sw) => sw.encode(
                 src,
@@ -395,7 +414,7 @@ impl VideoEncoder {
                 src_stride_bytes,
                 pix_fmt,
                 y_invert,
-                force_idr,
+                control.keyframe,
                 cancel,
             ),
             Backend::Vaapi(va) => va.encode(
@@ -405,7 +424,7 @@ impl VideoEncoder {
                 src_stride_bytes,
                 pix_fmt,
                 y_invert,
-                force_idr,
+                control.keyframe,
                 cancel,
             ),
         }
@@ -420,7 +439,7 @@ impl VideoEncoder {
         src_stride_bytes: u32,
         pix_fmt: PixelFormat,
         y_invert: bool,
-        force_idr: bool,
+        control: FrameControl,
     ) -> Result<Option<EncodedFrame>> {
         match &mut self.backend {
             #[cfg(rk3588)]
@@ -431,10 +450,10 @@ impl VideoEncoder {
                 src_stride_bytes,
                 pix_fmt,
                 y_invert,
-                force_idr,
+                control,
             ),
             Backend::Software(_) | Backend::Vaapi(_) => {
-                let _ = (src_fd, src_w, src_h, src_stride_bytes, pix_fmt, y_invert, force_idr);
+                let _ = (src_fd, src_w, src_h, src_stride_bytes, pix_fmt, y_invert, control);
                 bail!("DMA-BUF pipeline encoding is only available on the RK3588 hardware backend")
             }
         }

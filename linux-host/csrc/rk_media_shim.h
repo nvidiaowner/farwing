@@ -48,12 +48,14 @@ int rk_enc_request_idr(RkEncoder *enc);
 int rk_enc_encode_dmabuf(RkEncoder *enc, int src_fd,
                          uint32_t src_w, uint32_t src_h, uint32_t src_stride_bytes,
                          int src_pix_fmt, int y_invert, int force_idr,
+                         int mark_ltr, int use_ltr,
                          RkEncodedPacket *out_pkt);
 
 /* 4K DMA-BUF pipeline. Returns 1 when priming, with no encoded packet. */
 int rk_enc_pipeline_dmabuf(RkEncoder *enc, int src_fd,
                            uint32_t src_w, uint32_t src_h, uint32_t src_stride_bytes,
                            int src_pix_fmt, int y_invert, int force_idr,
+                           int mark_ltr, int use_ltr,
                            RkEncodedPacket *out_pkt);
 
 /* SHM path: convert/scale host memory pointer via RGA3 -> internal NV12 MppBuffer -> RKMPP encode.
@@ -62,12 +64,15 @@ int rk_enc_pipeline_dmabuf(RkEncoder *enc, int src_fd,
 int rk_enc_encode_shm(RkEncoder *enc, const uint8_t *src_ptr,
                       uint32_t src_w, uint32_t src_h, uint32_t src_stride_bytes,
                       int src_pix_fmt, int y_invert, int force_idr,
+                      int mark_ltr, int use_ltr,
                       RkEncodedPacket *out_pkt);
 
 /* Re-encode the last converted NV12 frame (e.g. for PLI on a static desktop).
+ * mark_ltr/use_ltr are -1 for none, otherwise the long-term reference slot.
  * Returns -2 if no frame has been encoded yet.
  */
-int rk_enc_reencode_last(RkEncoder *enc, int force_idr, RkEncodedPacket *out_pkt);
+int rk_enc_reencode_last(RkEncoder *enc, int force_idr,
+                         int mark_ltr, int use_ltr, RkEncodedPacket *out_pkt);
 
 void rk_enc_free_packet(RkEncodedPacket *pkt);
 

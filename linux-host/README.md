@@ -209,13 +209,25 @@ online host are rejected with code `-1`.
 
 The host declares `video.recovery` and writes the 6-byte
 `urn:farwing:rtp-hdrext:frame-meta` extension on the first RTP packet of every
-video frame (`KEY|MARK_LTR` slot 0 on keyframes, monotonic frame ids and a new
-epoch whenever the encoder is recreated). When the controller reports
-unrecoverable loss with SESSION `VideoFeedback{recover}`, the host immediately
-forces an IDR keyframe. Native LTR recovery frames are not produced by the
-current RKMPP/VA-API/software encoders, so recovery currently falls back to a
-keyframe while gaining the earlier loss detection and reliable request channel.
-NACK/PLI/FIR handling remains unchanged.
+video frame with monotonic frame ids and a new epoch whenever the encoder is
+recreated. Controller `VideoFeedback` arrives on the FCT control stream (and
+is also accepted as a SESSION push).
+
+On the RKMPP hardware backend (`native_ltr=true`), the C shim configures two
+long-term reference slots (`MppEncRefCfg` with `max_ltr=2`), keyframes are
+forced as IDR + LTR slot 0, and once the controller acknowledges the current
+epoch a periodic P frame is marked as LTR candidate slot 1. When the
+controller reports unrecoverable loss with `VideoFeedback{recover}`, the next
+frame is encoded as a non-IDR recovery P frame referencing a controller-held
+LTR slot; its frame metadata carries `RECOVERY|REF_LTR` and the referenced
+`frame_id`. If no confirmed slot is available, or the request lands on a
+natural IDR/encoder error, the host replies with a keyframe and reports the
+actual frame type. Hardware decode tests on RK3588 confirm H.264 and HEVC
+recovery frames decode cleanly after dropping the intervening frames.
+
+VA-API and software H.264 backends report `native_ltr=false`; they emit plain
+keyframes and recovery requests fall back to an IDR via the existing
+NACK/PLI/FIR path.
 
 ## Remote diagnostics bundle
 

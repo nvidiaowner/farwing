@@ -1,6 +1,6 @@
 //! Safe Rust bindings to Rockchip RGA3 + RKMPP hardware encoder shim (`csrc/rk_media_shim.c`).
 
-pub use crate::encoder::{EncodedFrame, HwCodec, PixelFormat};
+pub use crate::encoder::{EncodedFrame, FrameControl, HwCodec, PixelFormat};
 use anyhow::{Result, bail};
 use std::ffi::c_int;
 
@@ -40,6 +40,8 @@ mod ffi {
             src_pix_fmt: c_int,
             y_invert: c_int,
             force_idr: c_int,
+            mark_ltr: c_int,
+            use_ltr: c_int,
             out_pkt: *mut RkEncodedPacket,
         ) -> c_int;
         pub fn rk_enc_pipeline_dmabuf(
@@ -51,6 +53,8 @@ mod ffi {
             src_pix_fmt: c_int,
             y_invert: c_int,
             force_idr: c_int,
+            mark_ltr: c_int,
+            use_ltr: c_int,
             out_pkt: *mut RkEncodedPacket,
         ) -> c_int;
         pub fn rk_enc_encode_shm(
@@ -62,11 +66,15 @@ mod ffi {
             src_pix_fmt: c_int,
             y_invert: c_int,
             force_idr: c_int,
+            mark_ltr: c_int,
+            use_ltr: c_int,
             out_pkt: *mut RkEncodedPacket,
         ) -> c_int;
         pub fn rk_enc_reencode_last(
             enc: *mut RkEncoder,
             force_idr: c_int,
+            mark_ltr: c_int,
+            use_ltr: c_int,
             out_pkt: *mut RkEncodedPacket,
         ) -> c_int;
         pub fn rk_enc_flush_pending(enc: *mut RkEncoder, out_pkt: *mut RkEncodedPacket) -> c_int;
@@ -140,7 +148,7 @@ impl RkmppEncoder {
         src_stride_bytes: u32,
         pix_fmt: PixelFormat,
         y_invert: bool,
-        force_idr: bool,
+        control: FrameControl,
     ) -> Result<EncodedFrame> {
         if src_w == 0 || src_h == 0 || src_stride_bytes % 4 != 0 || src_stride_bytes < src_w.saturating_mul(4) {
             bail!("invalid dmabuf geometry {src_w}x{src_h} stride={src_stride_bytes}");
@@ -150,6 +158,7 @@ impl RkmppEncoder {
             len: 0,
             is_idr: 0,
         };
+        let (mark_ltr, use_ltr) = ltr_args(control);
         let rc = unsafe {
             ffi::rk_enc_encode_dmabuf(
                 self.raw,
@@ -159,7 +168,9 @@ impl RkmppEncoder {
                 src_stride_bytes,
                 pix_fmt as c_int,
                 i32::from(y_invert),
-                i32::from(force_idr),
+                i32::from(control.keyframe),
+                mark_ltr,
+                use_ltr,
                 &mut pkt,
             )
         };
@@ -186,7 +197,7 @@ impl RkmppEncoder {
         src_stride_bytes: u32,
         pix_fmt: PixelFormat,
         y_invert: bool,
-        force_idr: bool,
+        control: FrameControl,
     ) -> Result<Option<EncodedFrame>> {
         if src_w == 0 || src_h == 0 || src_stride_bytes % 4 != 0 || src_stride_bytes < src_w.saturating_mul(4) {
             bail!("invalid dmabuf geometry {src_w}x{src_h} stride={src_stride_bytes}");
@@ -196,6 +207,7 @@ impl RkmppEncoder {
             len: 0,
             is_idr: 0,
         };
+        let (mark_ltr, use_ltr) = ltr_args(control);
         let rc = unsafe {
             ffi::rk_enc_pipeline_dmabuf(
                 self.raw,
@@ -205,7 +217,9 @@ impl RkmppEncoder {
                 src_stride_bytes,
                 pix_fmt as c_int,
                 i32::from(y_invert),
-                i32::from(force_idr),
+                i32::from(control.keyframe),
+                mark_ltr,
+                use_ltr,
                 &mut pkt,
             )
         };
@@ -235,7 +249,7 @@ impl RkmppEncoder {
         src_stride_bytes: u32,
         pix_fmt: PixelFormat,
         y_invert: bool,
-        force_idr: bool,
+        control: FrameControl,
     ) -> Result<EncodedFrame> {
         if src_w == 0 || src_h == 0 || src_stride_bytes % 4 != 0 || src_stride_bytes < src_w.saturating_mul(4) {
             bail!("invalid shm geometry {src_w}x{src_h} stride={src_stride_bytes}");
@@ -251,6 +265,7 @@ impl RkmppEncoder {
             len: 0,
             is_idr: 0,
         };
+        let (mark_ltr, use_ltr) = ltr_args(control);
         let rc = unsafe {
             ffi::rk_enc_encode_shm(
                 self.raw,
@@ -260,7 +275,9 @@ impl RkmppEncoder {
                 src_stride_bytes,
                 pix_fmt as c_int,
                 i32::from(y_invert),
-                i32::from(force_idr),
+                i32::from(control.keyframe),
+                mark_ltr,
+                use_ltr,
                 &mut pkt,
             )
         };
@@ -285,7 +302,7 @@ impl RkmppEncoder {
             len: 0,
             is_idr: 0,
         };
-        let rc = unsafe { ffi::rk_enc_reencode_last(self.raw, i32::from(force_idr), &mut pkt) };
+        let rc = unsafe { ffi::rk_enc_reencode_last(self.raw, i32::from(force_idr), -1, -1, &mut pkt) };
         if rc == -2 {
             return Ok(None);
         }
@@ -331,11 +348,75 @@ impl RkmppEncoder {
 }
 
 #[cfg(target_os = "linux")]
+fn ltr_args(control: FrameControl) -> (c_int, c_int) {
+    (
+        control.mark_ltr.map_or(-1, i32::from),
+        control.use_ltr.map_or(-1, i32::from),
+    )
+}
+
+#[cfg(target_os = "linux")]
 impl Drop for RkmppEncoder {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             unsafe { ffi::rk_enc_destroy(self.raw) };
             self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(all(test, rk3588))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rkmpp_ltr_control_produces_keyframe_candidate_and_recovery_frames() {
+        for codec in [HwCodec::H264, HwCodec::Hevc] {
+            let mut enc = RkmppEncoder::new(320, 240, 30, 1_000_000, codec).unwrap();
+            let src = vec![0u8; 320 * 240 * 4];
+            let encode = |enc: &mut RkmppEncoder, control: FrameControl| {
+                enc.encode_shm(&src, 320, 240, 320 * 4, PixelFormat::Xrgb8888, false, control)
+                    .unwrap()
+            };
+            let key = encode(
+                &mut enc,
+                FrameControl {
+                    keyframe: true,
+                    mark_ltr: Some(0),
+                    use_ltr: None,
+                },
+            );
+            assert!(key.is_idr, "{codec:?} keyframe must be IDR");
+            for _ in 0..4 {
+                let frame = encode(&mut enc, FrameControl::default());
+                assert!(!frame.is_idr, "{codec:?} delta must be inter");
+                assert!(!frame.data.is_empty());
+            }
+            let candidate = encode(
+                &mut enc,
+                FrameControl {
+                    keyframe: false,
+                    mark_ltr: Some(1),
+                    use_ltr: None,
+                },
+            );
+            assert!(!candidate.is_idr, "{codec:?} LTR candidate is an inter frame");
+            for _ in 0..8 {
+                let _ = encode(&mut enc, FrameControl::default());
+            }
+            let recovery = encode(
+                &mut enc,
+                FrameControl {
+                    keyframe: false,
+                    mark_ltr: None,
+                    use_ltr: Some(1),
+                },
+            );
+            assert!(
+                !recovery.is_idr,
+                "{codec:?} LTR recovery must not be an IDR keyframe"
+            );
+            assert!(!recovery.data.is_empty());
         }
     }
 }

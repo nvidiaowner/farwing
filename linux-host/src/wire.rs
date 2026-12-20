@@ -647,10 +647,8 @@ impl FrameMeta {
 
 static NEXT_FRAME_EPOCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
-/// Numbers the frames of one encoder epoch. A keyframe is marked as a
-/// long-term reference in slot 0 so the controller can request an early
-/// recovery frame; this host answers recovery requests with an IDR keyframe
-/// until the encoder gains native LTR-recovery support.
+/// Numbers the frames of one encoder epoch and builds frame metadata that
+/// matches the actual encoder output.
 #[derive(Debug, Default)]
 pub struct FrameCounter {
     epoch: u8,
@@ -669,26 +667,62 @@ impl FrameCounter {
         self.epoch
     }
 
-    pub fn next(&mut self, keyframe: bool) -> FrameMeta {
+    fn next_id(&mut self) -> (u8, u16) {
         if !self.started {
             self.restart();
         }
         let frame_id = self.next;
         self.next = self.next.wrapping_add(1);
-        if keyframe {
-            FrameMeta {
-                flags: frame_meta_flags::KEY | frame_meta_flags::MARK_LTR,
-                epoch: self.epoch,
-                frame_id,
-                ref_id: frame_id,
+        (self.epoch, frame_id)
+    }
+
+    pub fn next_keyframe(&mut self, mark_ltr: Option<u8>) -> FrameMeta {
+        let (epoch, frame_id) = self.next_id();
+        let flags = match mark_ltr {
+            Some(slot) => {
+                frame_meta_flags::KEY
+                    | frame_meta_flags::MARK_LTR
+                    | ((slot & 3) << 4)
             }
-        } else {
-            FrameMeta {
-                flags: 0,
-                epoch: self.epoch,
-                frame_id,
-                ref_id: frame_id.wrapping_sub(1),
-            }
+            None => frame_meta_flags::KEY,
+        };
+        FrameMeta {
+            flags,
+            epoch,
+            frame_id,
+            ref_id: frame_id,
+        }
+    }
+
+    pub fn next_delta(&mut self) -> FrameMeta {
+        let (epoch, frame_id) = self.next_id();
+        FrameMeta {
+            flags: 0,
+            epoch,
+            frame_id,
+            ref_id: frame_id.wrapping_sub(1),
+        }
+    }
+
+    /// An ordinary inter frame additionally kept as a long-term reference.
+    pub fn next_mark_ltr(&mut self, slot: u8) -> FrameMeta {
+        let (epoch, frame_id) = self.next_id();
+        FrameMeta {
+            flags: frame_meta_flags::MARK_LTR | ((slot & 3) << 4),
+            epoch,
+            frame_id,
+            ref_id: frame_id.wrapping_sub(1),
+        }
+    }
+
+    /// A recovery frame depending only on the long-term reference `ref_id`.
+    pub fn next_recovery(&mut self, ref_id: u16) -> FrameMeta {
+        let (epoch, frame_id) = self.next_id();
+        FrameMeta {
+            flags: frame_meta_flags::RECOVERY | frame_meta_flags::REF_LTR,
+            epoch,
+            frame_id,
+            ref_id,
         }
     }
 }
@@ -909,16 +943,25 @@ mod tests {
         let mut counter = FrameCounter::default();
         counter.restart();
         let epoch = counter.epoch();
-        let first = counter.next(true);
+        let first = counter.next_keyframe(Some(0));
         assert_eq!(first.flags, frame_meta_flags::KEY | frame_meta_flags::MARK_LTR);
         assert_eq!((first.frame_id, first.ref_id), (0, 0));
-        let second = counter.next(false);
+        let second = counter.next_delta();
         assert_eq!(second.flags, 0);
         assert_eq!(second.epoch, epoch);
         assert_eq!((second.frame_id, second.ref_id), (1, 0));
-        let third = counter.next(true);
-        assert_eq!(third.flags, frame_meta_flags::KEY | frame_meta_flags::MARK_LTR);
-        assert_eq!((third.frame_id, third.ref_id), (2, 2));
+        let mark = counter.next_mark_ltr(1);
+        assert_eq!(mark.flags, frame_meta_flags::MARK_LTR | (1 << 4));
+        assert_eq!((mark.frame_id, mark.ref_id), (2, 1));
+        let recovery = counter.next_recovery(0);
+        assert_eq!(
+            recovery.flags,
+            frame_meta_flags::RECOVERY | frame_meta_flags::REF_LTR
+        );
+        assert_eq!((recovery.frame_id, recovery.ref_id), (3, 0));
+        let third = counter.next_keyframe(None);
+        assert_eq!(third.flags, frame_meta_flags::KEY);
+        assert_eq!((third.frame_id, third.ref_id), (4, 4));
     }
 
     #[test]

@@ -9,7 +9,7 @@
 mod clipboard;
 
 use crate::identity::{DtlsBinding, HostIdentity};
-use crate::encoder::{HwCodec, VideoEncoder};
+use crate::encoder::{FrameControl, HwCodec, VideoEncoder};
 use crate::pointer_input::PointerEmulator;
 use crate::transport::fct::{ControlReceiver, FctControl};
 use crate::transport::{
@@ -452,6 +452,278 @@ impl StreamRuntimeState {
     }
 }
 
+const LTR_SLOTS: usize = 2;
+
+#[derive(Clone, Copy, Debug)]
+struct PendingRecoveryRequest {
+    request: u32,
+    epoch: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RecoveryFeedbackSnapshot {
+    epoch: Option<u8>,
+    held: Vec<u16>,
+    pending: Option<PendingRecoveryRequest>,
+}
+
+/// Controller `VideoFeedback` (FCT control or SESSION push) stored for the
+/// capture/encode thread that owns the encoder LTR slots.
+#[derive(Default)]
+struct RecoveryFeedback {
+    inner: Mutex<RecoveryFeedbackInner>,
+}
+
+#[derive(Default)]
+struct RecoveryFeedbackInner {
+    epoch: Option<u8>,
+    held: Vec<u16>,
+    pending: Option<PendingRecoveryRequest>,
+}
+
+impl RecoveryFeedback {
+    fn on_feedback(&self, fb: &wire::VideoFeedback) {
+        let Ok(epoch) = u8::try_from(fb.epoch) else {
+            return;
+        };
+        if u16::try_from(fb.decoded).is_err() {
+            return;
+        }
+        let held: Vec<u16> = fb
+            .ltr
+            .iter()
+            .filter_map(|value| u16::try_from(*value).ok())
+            .take(4)
+            .collect();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.epoch = Some(epoch);
+        inner.held = held;
+        if fb.recover && fb.request != 0 {
+            inner.pending = Some(PendingRecoveryRequest {
+                request: fb.request,
+                epoch,
+            });
+        }
+    }
+
+    fn snapshot(&self) -> RecoveryFeedbackSnapshot {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        RecoveryFeedbackSnapshot {
+            epoch: inner.epoch,
+            held: inner.held.clone(),
+            pending: inner.pending,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EncodeAction {
+    Normal,
+    Keyframe {
+        request: Option<u32>,
+    },
+    Recovery {
+        slot: u8,
+        ref_id: u16,
+        request: u32,
+    },
+    MarkLtr {
+        slot: u8,
+    },
+}
+
+/// Per-encoder LTR slot bookkeeping and recovery decisions, owned by the
+/// capture/encode thread.
+struct RecoverySenderState {
+    slots: [Option<u16>; LTR_SLOTS],
+    last_recovery_request: u32,
+    frames_since_candidate: u32,
+    candidate_every: u32,
+}
+
+impl RecoverySenderState {
+    fn new() -> Self {
+        Self {
+            slots: [None; LTR_SLOTS],
+            last_recovery_request: 0,
+            frames_since_candidate: 0,
+            candidate_every: 120,
+        }
+    }
+
+    fn reset(&mut self, fps: u32) {
+        self.slots = [None; LTR_SLOTS];
+        self.last_recovery_request = 0;
+        self.frames_since_candidate = 0;
+        self.candidate_every = (fps.clamp(15, 60) * 2).max(30);
+    }
+
+    fn pick_slot(&self, held: &[u16]) -> Option<(u8, u16)> {
+        // Controller's list is newest first; choose the first slot whose
+        // marked frame id the controller confirmed it still holds.
+        for id in held {
+            for (slot, known) in self.slots.iter().enumerate() {
+                if *known == Some(*id) {
+                    return Some((slot as u8, *id));
+                }
+            }
+        }
+        None
+    }
+
+    fn plan(
+        &self,
+        snapshot: &RecoveryFeedbackSnapshot,
+        epoch: u8,
+        supports_ltr: bool,
+        force_idr: bool,
+    ) -> EncodeAction {
+        if force_idr {
+            return EncodeAction::Keyframe { request: None };
+        }
+        if let Some(pending) = snapshot.pending
+            && pending.request != self.last_recovery_request
+            && pending.epoch == epoch
+        {
+            if supports_ltr
+                && let Some((slot, ref_id)) = self.pick_slot(&snapshot.held)
+            {
+                return EncodeAction::Recovery {
+                    slot,
+                    ref_id,
+                    request: pending.request,
+                };
+            }
+            return EncodeAction::Keyframe {
+                request: Some(pending.request),
+            };
+        }
+        if supports_ltr
+            && snapshot.epoch == Some(epoch)
+            && self.frames_since_candidate.saturating_add(1) >= self.candidate_every
+        {
+            return EncodeAction::MarkLtr { slot: 1 };
+        }
+        EncodeAction::Normal
+    }
+
+    fn frame_control(action: EncodeAction, supports_ltr: bool) -> FrameControl {
+        match action {
+            EncodeAction::Keyframe { .. } => FrameControl {
+                keyframe: true,
+                mark_ltr: supports_ltr.then_some(0),
+                use_ltr: None,
+            },
+            EncodeAction::Recovery { slot, .. } => FrameControl {
+                keyframe: false,
+                mark_ltr: None,
+                use_ltr: Some(slot),
+            },
+            EncodeAction::MarkLtr { slot } => FrameControl {
+                keyframe: false,
+                mark_ltr: Some(slot),
+                use_ltr: None,
+            },
+            EncodeAction::Normal => FrameControl::default(),
+        }
+    }
+
+    fn commit(
+        &mut self,
+        counter: &mut wire::FrameCounter,
+        action: EncodeAction,
+        supports_ltr: bool,
+        encoded_is_idr: bool,
+        control_applied: bool,
+    ) -> wire::FrameMeta {
+        if !control_applied {
+            let meta = if encoded_is_idr {
+                self.slots = [None; LTR_SLOTS];
+                self.frames_since_candidate = 0;
+                counter.next_keyframe(None)
+            } else {
+                self.frames_since_candidate = self.frames_since_candidate.saturating_add(1);
+                counter.next_delta()
+            };
+            return meta;
+        }
+        match action {
+            EncodeAction::Keyframe { request } => {
+                if let Some(request) = request {
+                    self.last_recovery_request = request;
+                }
+                if encoded_is_idr {
+                    self.frames_since_candidate = 0;
+                    if supports_ltr {
+                        let meta = counter.next_keyframe(Some(0));
+                        self.slots = [Some(meta.frame_id), None];
+                        meta
+                    } else {
+                        self.slots = [None; LTR_SLOTS];
+                        counter.next_keyframe(None)
+                    }
+                } else if supports_ltr {
+                    tracing::warn!(
+                        "requested keyframe was encoded as an inter frame; treating it as LTR slot 0"
+                    );
+                    let meta = counter.next_mark_ltr(0);
+                    self.slots[0] = Some(meta.frame_id);
+                    self.frames_since_candidate = 0;
+                    meta
+                } else {
+                    self.slots = [None; LTR_SLOTS];
+                    self.frames_since_candidate = self.frames_since_candidate.saturating_add(1);
+                    counter.next_delta()
+                }
+            }
+            EncodeAction::Recovery {
+                slot,
+                ref_id,
+                request,
+            } => {
+                self.last_recovery_request = request;
+                self.frames_since_candidate = 0;
+                if encoded_is_idr {
+                    tracing::debug!(
+                        slot,
+                        ref_id,
+                        "recovery request produced a keyframe instead of a recovery frame"
+                    );
+                    self.slots = [None; LTR_SLOTS];
+                    counter.next_keyframe(None)
+                } else {
+                    counter.next_recovery(ref_id)
+                }
+            }
+            EncodeAction::MarkLtr { slot } => {
+                self.frames_since_candidate = 0;
+                if encoded_is_idr {
+                    // MPP clamps a forced LTR mark on an IDR to slot 0.
+                    let meta = counter.next_keyframe(Some(0));
+                    self.slots = [Some(meta.frame_id), None];
+                    meta
+                } else {
+                    let meta = counter.next_mark_ltr(slot);
+                    if let Some(entry) = self.slots.get_mut(slot as usize) {
+                        *entry = Some(meta.frame_id);
+                    }
+                    meta
+                }
+            }
+            EncodeAction::Normal => {
+                if encoded_is_idr {
+                    self.slots = [None; LTR_SLOTS];
+                    self.frames_since_candidate = 0;
+                    counter.next_keyframe(None)
+                } else {
+                    self.frames_since_candidate = self.frames_since_candidate.saturating_add(1);
+                    counter.next_delta()
+                }
+            }
+        }
+    }
+}
+
 pub struct HostSession {
     pub session_id: String,
     pub attempt_id: String,
@@ -484,6 +756,7 @@ pub struct HostSession {
     state: Mutex<StreamRuntimeState>,
     publish_initial: tokio::sync::Mutex<()>,
     force_idr: Arc<AtomicBool>,
+    video_recovery: Arc<RecoveryFeedback>,
     streaming_enabled: Arc<AtomicBool>,
     input_ready: Arc<AtomicBool>,
     input_tx: std_mpsc::Sender<InputCommand>,
@@ -762,6 +1035,7 @@ impl HostSession {
                 held_buttons: HashSet::new(),
             }),
             force_idr: Arc::new(AtomicBool::new(true)),
+            video_recovery: Arc::new(RecoveryFeedback::default()),
             streaming_enabled: Arc::new(AtomicBool::new(false)),
             input_ready,
             input_tx,
@@ -1558,9 +1832,8 @@ impl HostSession {
             Some(FrameType::Session) => {
                 if let Ok(msg) = SessionMessage::decode(body)
                     && let Some(SessionBody::VideoFeedback(fb)) = msg.body
-                    && fb.recover
                 {
-                    self.force_idr.store(true, Ordering::Release);
+                    self.handle_video_feedback(&fb);
                 }
             }
             _ => {
@@ -1577,6 +1850,20 @@ impl HostSession {
                     }
                 }
             }
+        }
+    }
+
+    fn handle_video_feedback(&self, fb: &wire::VideoFeedback) {
+        self.video_recovery.on_feedback(fb);
+        if fb.recover {
+            tracing::debug!(
+                session = %self.session_id,
+                request = fb.request,
+                epoch = fb.epoch,
+                decoded = fb.decoded,
+                ltr = ?fb.ltr,
+                "controller requested video recovery"
+            );
         }
     }
 
@@ -1797,7 +2084,11 @@ impl HostSession {
                     }
                     return;
                 };
-                self.handle_session_msg(hdr.request_id, msg).await;
+                if let Some(SessionBody::VideoFeedback(fb)) = &msg.body {
+                    self.handle_video_feedback(fb);
+                } else {
+                    self.handle_session_msg(hdr.request_id, msg).await;
+                }
             }
             Some(ft) if hdr.request_id != 0 => {
                 let _ = self
@@ -2499,6 +2790,7 @@ impl HostSession {
 
             let mut encoder: Option<VideoEncoder> = None;
             let mut frame_counter = wire::FrameCounter::default();
+            let mut recovery_state = RecoverySenderState::new();
             let mut encoded_frames: u64 = 0;
             let mut consecutive_errors: u32 = 0;
             let mut capture_mode = None;
@@ -2595,6 +2887,7 @@ impl HostSession {
                     encoder = None;
                     match VideoEncoder::new(out_w, out_h, fps, bitrate_kbps * 1000, codec) {
                         Ok(enc) => {
+                            let native_ltr = enc.supports_native_ltr();
                             tracing::info!(
                                 session = %s.session_id,
                                 codec = enc.codec.name(),
@@ -2602,10 +2895,12 @@ impl HostSession {
                                 height = enc.height,
                                 fps,
                                 bitrate_kbps,
+                                native_ltr,
                                 "video encoder initialized"
                             );
                             encoder = Some(enc);
                             frame_counter.restart();
+                            recovery_state.reset(fps);
                             s.force_idr.store(true, Ordering::Release);
                         }
                         Err(e) => {
@@ -2659,13 +2954,19 @@ impl HostSession {
                 }
 
                 let force_idr = s.force_idr.swap(false, Ordering::AcqRel);
+                let feedback = s.video_recovery.snapshot();
+                let supports_ltr = enc.supports_native_ltr();
+                let epoch = frame_counter.epoch();
+                let action = recovery_state.plan(&feedback, epoch, supports_ltr, force_idr);
+                let control = RecoverySenderState::frame_control(action, supports_ltr);
+                let urgent = control.keyframe || control.use_ltr.is_some();
 
                 // Steady-state streaming uses damage-aware double-buffered prefetch:
                 // - Active motion completes on every 60Hz compositor commit with zero discarded frames.
                 // - Static desktop waits cleanly up to 100ms with zero GPU/VENC waste.
-                // - force_idr or mode changes take an immediate copy so recovery never stalls.
+                // - Keyframe/recovery requests or mode changes take an immediate copy so recovery never stalls.
                 let key = (output, overlay_cursor);
-                let damage_wait = if force_idr || capture_mode != Some(key) {
+                let damage_wait = if urgent || capture_mode != Some(key) {
                     None
                 } else {
                     Some(Duration::from_millis(100))
@@ -2675,7 +2976,7 @@ impl HostSession {
                     &s.capture_cancel,
                     damage_wait,
                 );
-                let (used_dmabuf, encoded) = match captured {
+                let (used_dmabuf, encoded, control_applied) = match captured {
                     Ok(Some(CapturedFrame::DmaBuf {
                         fd,
                         slot,
@@ -2698,7 +2999,11 @@ impl HostSession {
                         {
                             tracing::debug!(%error, "Wayland prefetch skipped");
                         }
-                        (true, enc.pipeline_dmabuf(fd, width, height, stride, format, y_invert, force_idr))
+                        (
+                            true,
+                            enc.pipeline_dmabuf(fd, width, height, stride, format, y_invert, control),
+                            true,
+                        )
                     }
                     Ok(Some(CapturedFrame::Shm {
                         data,
@@ -2718,14 +3023,15 @@ impl HostSession {
                                 stride,
                                 format,
                                 y_invert,
-                                force_idr,
+                                control,
                                 &s.capture_cancel,
                             ),
+                            true,
                         )
                     }
                     Ok(None) => {
                         if let Some(frame) = enc.flush_pending().transpose() {
-                            (wl.using_dmabuf(), frame.map(Some))
+                            (wl.using_dmabuf(), frame.map(Some), false)
                         } else {
                             consecutive_errors = 0;
                             continue;
@@ -2748,7 +3054,7 @@ impl HostSession {
                         }
                         if force_idr {
                             match enc.reencode_last(true) {
-                                Ok(Some(f)) => (wl.using_dmabuf(), Ok(Some(f))),
+                                Ok(Some(f)) => (wl.using_dmabuf(), Ok(Some(f)), false),
                                 _ => {
                                     s.force_idr.store(true, Ordering::Release);
                                     std::thread::sleep(Duration::from_millis(16));
@@ -2806,7 +3112,27 @@ impl HostSession {
                 }
 
                 encoded_frames += 1;
-                let meta = frame_counter.next(encoded.is_idr);
+                let meta = recovery_state.commit(
+                    &mut frame_counter,
+                    action,
+                    supports_ltr,
+                    encoded.is_idr,
+                    control_applied,
+                );
+                if control_applied
+                    && let EncodeAction::Recovery {
+                        slot, ref_id, ..
+                    } = action
+                    && !encoded.is_idr
+                {
+                    tracing::debug!(
+                        session = %s.session_id,
+                        frame_id = meta.frame_id,
+                        ref_id,
+                        slot,
+                        "encoded LTR recovery frame"
+                    );
+                }
                 let rtp_ts = s.timeline.rtp_timestamp();
                 if tx_frame
                     .blocking_send(OutboundFrame {
@@ -2832,6 +3158,161 @@ impl HostSession {
         self.release_control_and_input();
         self.fct.close().await;
         let _ = self.pc.close().await;
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::wire::{FrameCounter, frame_meta_flags};
+
+    fn feedback(
+        epoch: u8,
+        held: &[u16],
+        pending: Option<(u32, u8)>,
+    ) -> RecoveryFeedbackSnapshot {
+        RecoveryFeedbackSnapshot {
+            epoch: Some(epoch),
+            held: held.to_vec(),
+            pending: pending.map(|(request, epoch)| PendingRecoveryRequest { request, epoch }),
+        }
+    }
+
+    #[test]
+    fn ltr_slots_mark_candidate_and_answer_recovery_with_ltr_reference() {
+        let mut counter = FrameCounter::default();
+        counter.restart();
+        let epoch = counter.epoch();
+        let mut state = RecoverySenderState::new();
+        state.reset(60);
+        assert_eq!(state.candidate_every, 120);
+
+        // Forced keyframe: control asks for IDR + LTR slot 0, meta matches.
+        let action = state.plan(&feedback(epoch, &[], None), epoch, true, true);
+        assert_eq!(action, EncodeAction::Keyframe { request: None });
+        let control = RecoverySenderState::frame_control(action, true);
+        assert_eq!(
+            control,
+            FrameControl {
+                keyframe: true,
+                mark_ltr: Some(0),
+                use_ltr: None,
+            }
+        );
+        let key = state.commit(&mut counter, action, true, true, true);
+        assert_eq!(key.flags, frame_meta_flags::KEY | frame_meta_flags::MARK_LTR);
+        assert_eq!((key.frame_id, key.ref_id), (0, 0));
+        assert_eq!(state.slots, [Some(0), None]);
+
+        // Normal delta frame.
+        let action = state.plan(&feedback(epoch, &[0], None), epoch, true, false);
+        assert_eq!(action, EncodeAction::Normal);
+        let delta = state.commit(&mut counter, action, true, false, true);
+        assert_eq!(delta.flags, 0);
+        assert_eq!((delta.frame_id, delta.ref_id), (1, 0));
+
+        // Once the controller acknowledged this epoch, a periodic P frame is
+        // marked as LTR candidate slot 1.
+        state.frames_since_candidate = state.candidate_every - 1;
+        let action = state.plan(&feedback(epoch, &[0], None), epoch, true, false);
+        assert_eq!(action, EncodeAction::MarkLtr { slot: 1 });
+        let control = RecoverySenderState::frame_control(action, true);
+        assert_eq!(control.mark_ltr, Some(1));
+        assert!(!control.keyframe);
+        let mark = state.commit(&mut counter, action, true, false, true);
+        assert_eq!(mark.flags, frame_meta_flags::MARK_LTR | (1 << 4));
+        assert_eq!((mark.frame_id, mark.ref_id), (2, 1));
+        assert_eq!(state.slots, [Some(0), Some(2)]);
+
+        // Controller holds both LTRs (newest first) and requests recovery.
+        let pending = feedback(epoch, &[2, 0], Some((7, epoch)));
+        let action = state.plan(&pending, epoch, true, false);
+        assert_eq!(
+            action,
+            EncodeAction::Recovery {
+                slot: 1,
+                ref_id: 2,
+                request: 7,
+            }
+        );
+        let control = RecoverySenderState::frame_control(action, true);
+        assert_eq!(
+            control,
+            FrameControl {
+                keyframe: false,
+                mark_ltr: None,
+                use_ltr: Some(1),
+            }
+        );
+        let recovery = state.commit(&mut counter, action, true, false, true);
+        assert_eq!(
+            recovery.flags,
+            frame_meta_flags::RECOVERY | frame_meta_flags::REF_LTR
+        );
+        assert_eq!((recovery.frame_id, recovery.ref_id), (3, 2));
+
+        // Same request id is not answered twice; a new request whose held LTR
+        // is unknown falls back to a keyframe.
+        assert_eq!(state.plan(&pending, epoch, true, false), EncodeAction::Normal);
+        let unknown = feedback(epoch, &[99], Some((8, epoch)));
+        assert_eq!(
+            state.plan(&unknown, epoch, true, false),
+            EncodeAction::Keyframe { request: Some(8) }
+        );
+    }
+
+    #[test]
+    fn fallback_backend_and_natural_idr_do_not_claim_ltr_marks() {
+        let mut counter = FrameCounter::default();
+        counter.restart();
+        let epoch = counter.epoch();
+        let mut state = RecoverySenderState::new();
+        state.reset(30);
+
+        // Non-LTR backend: keyframe has no MARK_LTR; recovery request becomes an IDR.
+        let action = state.plan(&feedback(epoch, &[], Some((3, epoch))), epoch, false, false);
+        assert_eq!(action, EncodeAction::Keyframe { request: Some(3) });
+        let control = RecoverySenderState::frame_control(action, false);
+        assert_eq!(
+            control,
+            FrameControl {
+                keyframe: true,
+                mark_ltr: None,
+                use_ltr: None,
+            }
+        );
+        let key = state.commit(&mut counter, action, false, true, true);
+        assert_eq!(key.flags, frame_meta_flags::KEY);
+        assert_eq!(state.slots, [None, None]);
+
+        // An unexpected natural IDR while planning a normal frame clears slots
+        // and is reported as KEY without MARK_LTR.
+        state.slots = [Some(4), Some(5)];
+        let action = state.plan(&feedback(epoch, &[4, 5], None), epoch, true, false);
+        assert_eq!(action, EncodeAction::Normal);
+        let natural = state.commit(&mut counter, action, true, true, true);
+        assert_eq!(natural.flags, frame_meta_flags::KEY);
+        assert_eq!(state.slots, [None, None]);
+
+        // Recovery request encoded as an IDR is reported as a plain keyframe.
+        let mut state = RecoverySenderState::new();
+        state.reset(30);
+        state.slots = [Some(0), Some(1)];
+        let action = state.plan(&feedback(epoch, &[1], Some((9, epoch))), epoch, true, false);
+        assert!(matches!(action, EncodeAction::Recovery { .. }));
+        let idr = state.commit(&mut counter, action, true, true, true);
+        assert_eq!(idr.flags, frame_meta_flags::KEY);
+        assert_eq!(state.slots, [None, None]);
+
+        // Frame produced without applying the planned control must not consume
+        // the pending recovery request.
+        let mut state = RecoverySenderState::new();
+        state.reset(30);
+        state.slots = [Some(0), Some(1)];
+        let action = state.plan(&feedback(epoch, &[1], Some((11, epoch))), epoch, true, false);
+        let fallback = state.commit(&mut counter, action, true, false, false);
+        assert_eq!(fallback.flags, 0);
+        assert_eq!(state.last_recovery_request, 0);
     }
 }
 
