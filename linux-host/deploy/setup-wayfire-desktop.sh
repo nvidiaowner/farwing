@@ -42,7 +42,7 @@ PY
 
 cat > "$profile/wayfire.ini" <<'INI'
 [core]
-plugins = autostart command move resize place decoration animate blur scale wm-actions switcher grid session-lock foreign-toplevel
+plugins = autostart command move resize place decoration animate scale wm-actions switcher grid session-lock foreign-toplevel
 background_color = 0.035 0.063 0.11 1.0
 close_top_view = <alt> KEY_F4
 vwidth = 1
@@ -51,12 +51,6 @@ vheight = 1
 [autostart]
 autostart_wf_shell = false
 panel = waybar -c "$FW_DESKTOP/waybar.json" -s "$FW_DESKTOP/waybar.css"
-
-[blur]
-method = kawase
-kawase_iterations = 2
-kawase_offset = 3
-blur_by_default = all
 
 [decoration]
 active_color = 0.13 0.19 0.29 0.95

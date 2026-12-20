@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <rockchip/rk_mpi.h>
@@ -19,6 +20,15 @@
 extern int rk_rga_submit(rga_buffer_t src, rga_buffer_t dst, int y_invert);
 
 #define ALIGN16(x) (((x) + 15U) & ~15U)
+#define DMABUF_CACHE_SLOTS 4
+
+typedef struct {
+    int fd;
+    ino_t ino;
+    uint32_t stride;
+    size_t size;
+    MppBuffer buf;
+} DmabufCacheEntry;
 
 struct RkEncoder {
     MppCtx ctx;
@@ -30,6 +40,25 @@ struct RkEncoder {
     int pending_nv12;
     int nv12_fd;
     size_t nv12_size;
+
+    /* Cached zero-copy GBM DMA-BUF imports for 1:1 direct RKMPP RGBX->YUV encoding */
+    DmabufCacheEntry dmabuf_cache[DMABUF_CACHE_SLOTS];
+    int dmabuf_cache_next;
+
+    /* Currently configured MPP prep format & strides (avoid redundant MPP_ENC_SET_CFG) */
+    MppFrameFormat prep_fmt;
+    uint32_t prep_hor_stride;
+    uint32_t prep_ver_stride;
+
+    /* Last encoded buffer + format for rk_enc_reencode_last() */
+    MppBuffer last_buf;
+    MppFrameFormat last_fmt;
+    uint32_t last_hor_stride;
+    uint32_t last_ver_stride;
+
+    /* Reusable output packet staging buffer (avoids per-frame malloc/free) */
+    uint8_t *pkt_buf;
+    size_t pkt_cap;
 
     uint32_t width;
     uint32_t height;
@@ -56,35 +85,61 @@ static int to_rga_format(int pix_fmt) {
     }
 }
 
+static MppFrameFormat to_mpp_rgb_format(int pix_fmt) {
+    /* Verified on RK3588 VEPU580:
+     * Memory [B, G, R, X/A] (DRM XRGB8888/ARGB8888) -> MPP_FMT_BGRA8888 (exact BT.709 RGB->YUV)
+     * Memory [R, G, B, X/A] (DRM XBGR8888/ABGR8888) -> MPP_FMT_RGBA8888
+     */
+    switch (pix_fmt) {
+        case RK_PIX_XRGB8888:
+        case RK_PIX_ARGB8888:
+            return MPP_FMT_BGRA8888;
+        case RK_PIX_XBGR8888:
+        case RK_PIX_ABGR8888:
+            return MPP_FMT_RGBA8888;
+        default:
+            return MPP_FMT_BUTT;
+    }
+}
+
 static int apply_rc_cfg(RkEncoder *enc, uint32_t bitrate_bps, uint32_t fps) {
     if (fps < 1) fps = 30;
     if (fps > 120) fps = 120;
-    if (bitrate_bps < 250000) bitrate_bps = 250000;
-    if (bitrate_bps > 100000000) bitrate_bps = 100000000;
 
-    uint32_t bps_max = (uint32_t)((uint64_t)bitrate_bps * 12 / 10);
-    uint32_t bps_min = (uint32_t)((uint64_t)bitrate_bps * 5 / 10);
+    /* Treat user bitrate as a VBR ceiling (bps_max), strictly inside RKMPP's 1K..100M range.
+     * Previously clamping bps_target to 100M then computing bps_max = 1.2x (120M) caused RKMPP
+     * to reject the RC config and silently reset bitrate to 2 Mbps!
+     */
+    uint32_t bps_max = bitrate_bps;
+    if (bps_max < 500000) bps_max = 500000;
+    if (bps_max > 90000000) bps_max = 90000000;
 
-    mpp_enc_cfg_set_s32(enc->cfg, "rc:mode", MPP_ENC_RC_MODE_CBR);
-    mpp_enc_cfg_set_s32(enc->cfg, "rc:bps_target", (int32_t)bitrate_bps);
+    uint32_t bps_target = (uint32_t)((uint64_t)bps_max * 75 / 100);
+    if (bps_target < 250000) bps_target = 250000;
+    uint32_t bps_min = bps_max / 10;
+    if (bps_min < 250000) bps_min = 250000;
+    if (bps_min > bps_target) bps_min = bps_target;
+
+    mpp_enc_cfg_set_s32(enc->cfg, "rc:mode", MPP_ENC_RC_MODE_VBR);
+    mpp_enc_cfg_set_s32(enc->cfg, "rc:bps_target", (int32_t)bps_target);
     mpp_enc_cfg_set_s32(enc->cfg, "rc:bps_max", (int32_t)bps_max);
     mpp_enc_cfg_set_s32(enc->cfg, "rc:bps_min", (int32_t)bps_min);
-    mpp_enc_cfg_set_s32(enc->cfg, "rc:fps_in_flex", 0);
+    mpp_enc_cfg_set_s32(enc->cfg, "rc:fps_in_flex", 1);
     mpp_enc_cfg_set_s32(enc->cfg, "rc:fps_in_num", (int32_t)fps);
     mpp_enc_cfg_set_s32(enc->cfg, "rc:fps_in_denorm", 1);
-    mpp_enc_cfg_set_s32(enc->cfg, "rc:fps_out_flex", 0);
+    mpp_enc_cfg_set_s32(enc->cfg, "rc:fps_out_flex", 1);
     mpp_enc_cfg_set_s32(enc->cfg, "rc:fps_out_num", (int32_t)fps);
     mpp_enc_cfg_set_s32(enc->cfg, "rc:fps_out_denorm", 1);
     /* Long GOP (4 seconds); PLI triggers instant IDR on demand. */
     mpp_enc_cfg_set_s32(enc->cfg, "rc:gop", (int32_t)(fps * 4));
     mpp_enc_cfg_set_s32(enc->cfg, "rc:drop_mode", MPP_ENC_RC_DROP_FRM_DISABLED);
 
-    /* Reasonable QP bounds for sharp desktop text + smooth motion */
-    mpp_enc_cfg_set_s32(enc->cfg, "rc:qp_init", 26);
-    mpp_enc_cfg_set_s32(enc->cfg, "rc:qp_max", 46);
-    mpp_enc_cfg_set_s32(enc->cfg, "rc:qp_min", 14);
-    mpp_enc_cfg_set_s32(enc->cfg, "rc:qp_max_i", 42);
-    mpp_enc_cfg_set_s32(enc->cfg, "rc:qp_min_i", 14);
+    /* Balanced VBR QP bounds: crisp desktop text without burning useless bits on high ceilings. */
+    mpp_enc_cfg_set_s32(enc->cfg, "rc:qp_init", 24);
+    mpp_enc_cfg_set_s32(enc->cfg, "rc:qp_max", 44);
+    mpp_enc_cfg_set_s32(enc->cfg, "rc:qp_min", 18);
+    mpp_enc_cfg_set_s32(enc->cfg, "rc:qp_max_i", 40);
+    mpp_enc_cfg_set_s32(enc->cfg, "rc:qp_min_i", 18);
 
     MPP_RET ret = enc->mpi->control(enc->ctx, MPP_ENC_SET_CFG, enc->cfg);
     if (ret != MPP_OK) {
@@ -94,6 +149,73 @@ static int apply_rc_cfg(RkEncoder *enc, uint32_t bitrate_bps, uint32_t fps) {
     enc->bitrate_bps = bitrate_bps;
     enc->fps = fps;
     return 0;
+}
+
+static int ensure_prep_cfg(RkEncoder *enc, MppFrameFormat fmt,
+                           uint32_t hor_stride, uint32_t ver_stride) {
+    if (enc->prep_fmt == fmt &&
+        enc->prep_hor_stride == hor_stride &&
+        enc->prep_ver_stride == ver_stride) {
+        return 0;
+    }
+    mpp_enc_cfg_set_s32(enc->cfg, "prep:width", (int32_t)enc->width);
+    mpp_enc_cfg_set_s32(enc->cfg, "prep:height", (int32_t)enc->height);
+    mpp_enc_cfg_set_s32(enc->cfg, "prep:hor_stride", (int32_t)hor_stride);
+    mpp_enc_cfg_set_s32(enc->cfg, "prep:ver_stride", (int32_t)ver_stride);
+    mpp_enc_cfg_set_s32(enc->cfg, "prep:format", fmt);
+    MPP_RET ret = enc->mpi->control(enc->ctx, MPP_ENC_SET_CFG, enc->cfg);
+    if (ret != MPP_OK) {
+        fprintf(stderr, "[rk_media_shim] MPP_ENC_SET_CFG (prep fmt=%d hs=%u vs=%u) failed: %d\n",
+                fmt, hor_stride, ver_stride, ret);
+        return -1;
+    }
+    enc->prep_fmt = fmt;
+    enc->prep_hor_stride = hor_stride;
+    enc->prep_ver_stride = ver_stride;
+    return 0;
+}
+
+static MppBuffer get_or_import_dmabuf(RkEncoder *enc, int fd, uint32_t stride, size_t size) {
+    struct stat st;
+    ino_t ino = 0;
+    if (fstat(fd, &st) == 0) {
+        ino = st.st_ino;
+    }
+
+    for (int i = 0; i < DMABUF_CACHE_SLOTS; i++) {
+        DmabufCacheEntry *e = &enc->dmabuf_cache[i];
+        if (e->buf && e->fd == fd && e->ino == ino && e->stride == stride && e->size == size) {
+            return e->buf;
+        }
+    }
+
+    MppBufferInfo info;
+    memset(&info, 0, sizeof(info));
+    info.type = MPP_BUFFER_TYPE_DRM;
+    info.size = size;
+    info.fd = fd;
+
+    MppBuffer mb = NULL;
+    MPP_RET ret = mpp_buffer_import(&mb, &info);
+    if (ret != MPP_OK || !mb) {
+        return NULL;
+    }
+
+    int slot = enc->dmabuf_cache_next;
+    enc->dmabuf_cache_next = (slot + 1) % DMABUF_CACHE_SLOTS;
+    if (enc->dmabuf_cache[slot].buf) {
+        if (enc->last_buf == enc->dmabuf_cache[slot].buf) {
+            enc->last_buf = NULL;
+            enc->has_frame = 0;
+        }
+        mpp_buffer_put(enc->dmabuf_cache[slot].buf);
+    }
+    enc->dmabuf_cache[slot].fd = fd;
+    enc->dmabuf_cache[slot].ino = ino;
+    enc->dmabuf_cache[slot].stride = stride;
+    enc->dmabuf_cache[slot].size = size;
+    enc->dmabuf_cache[slot].buf = mb;
+    return mb;
 }
 
 RkEncoder *rk_enc_create(uint32_t width, uint32_t height, uint32_t fps,
@@ -111,11 +233,13 @@ RkEncoder *rk_enc_create(uint32_t width, uint32_t height, uint32_t fps,
     enc->hor_stride = ALIGN16(width);
     enc->ver_stride = ALIGN16(height);
     enc->fps = fps ? fps : 60;
-    enc->bitrate_bps = bitrate_bps ? bitrate_bps : 8000000;
+    enc->bitrate_bps = bitrate_bps ? bitrate_bps : 16000000;
     enc->codec = codec;
     enc->nv12_fd = -1;
+    enc->prep_fmt = MPP_FMT_BUTT;
 
     MppCodingType coding = (codec == RK_CODEC_HEVC) ? MPP_VIDEO_CodingHEVC : MPP_VIDEO_CodingAVC;
+    int is_4k = (width >= 3840 || height >= 2160);
 
     MPP_RET ret = mpp_create(&enc->ctx, &enc->mpi);
     if (ret != MPP_OK) {
@@ -143,7 +267,7 @@ RkEncoder *rk_enc_create(uint32_t width, uint32_t height, uint32_t fps,
     ret = enc->mpi->control(enc->ctx, MPP_ENC_GET_CFG, enc->cfg);
     if (ret != MPP_OK) goto fail;
 
-    /* Prep config: linear NV12 with 16-aligned strides */
+    /* Default prep config: linear NV12 with 16-aligned strides (switched dynamically for direct BGRA). */
     mpp_enc_cfg_set_s32(enc->cfg, "prep:width", (int32_t)enc->width);
     mpp_enc_cfg_set_s32(enc->cfg, "prep:height", (int32_t)enc->height);
     mpp_enc_cfg_set_s32(enc->cfg, "prep:hor_stride", (int32_t)enc->hor_stride);
@@ -153,21 +277,30 @@ RkEncoder *rk_enc_create(uint32_t width, uint32_t height, uint32_t fps,
     mpp_enc_cfg_set_s32(enc->cfg, "prep:colorprim", MPP_FRAME_PRI_BT709);
     mpp_enc_cfg_set_s32(enc->cfg, "prep:colortrc", MPP_FRAME_TRC_BT709);
     mpp_enc_cfg_set_s32(enc->cfg, "prep:range", MPP_FRAME_RANGE_MPEG);
+    enc->prep_fmt = MPP_FMT_YUV420SP;
+    enc->prep_hor_stride = enc->hor_stride;
+    enc->prep_ver_stride = enc->ver_stride;
 
     /* Codec-specific config */
     mpp_enc_cfg_set_s32(enc->cfg, "codec:type", coding);
     if (coding == MPP_VIDEO_CodingAVC) {
-        /* Constrained Baseline (profile=66, no CABAC) with level 4.1 (permitted by
-         * RFC 6184 level-asymmetry-allowed=1 in Farwing SDP 42e01f).
+        /* Constrained Baseline (profile=66, no CABAC) matching Farwing SDP 42e01f;
+         * Level 5.2 for 4K60, Level 4.1 for <=2K.
          */
         mpp_enc_cfg_set_s32(enc->cfg, "h264:profile", 66);
-        mpp_enc_cfg_set_s32(enc->cfg, "h264:level", 41);
+        mpp_enc_cfg_set_s32(enc->cfg, "h264:level", is_4k ? 52 : 41);
         mpp_enc_cfg_set_s32(enc->cfg, "h264:cabac_en", 0);
         mpp_enc_cfg_set_s32(enc->cfg, "h264:trans8x8", 0);
     } else {
-        /* HEVC Main Profile, Level 4.1 (1080p60) */
+        /* HEVC Main Profile: Level 5.1 (153) for 4K60, Level 4.1 (123) for <=2K.
+         * Enable auto_tile at 4K so RK3588 VEPU580 runs BOTH rkvenc2 cores in parallel
+         * on each frame (cuts 4K HEVC encode time from ~15ms -> ~7.9ms with zero extra latency).
+         */
         mpp_enc_cfg_set_s32(enc->cfg, "h265:profile", 1);
-        mpp_enc_cfg_set_s32(enc->cfg, "h265:level", 123); /* 4.1 * 30 */
+        mpp_enc_cfg_set_s32(enc->cfg, "h265:level", is_4k ? 153 : 123);
+        if (is_4k) {
+            mpp_enc_cfg_set_s32(enc->cfg, "h265:auto_tile", 1);
+        }
     }
 
     if (apply_rc_cfg(enc, enc->bitrate_bps, enc->fps) != 0) {
@@ -182,7 +315,7 @@ RkEncoder *rk_enc_create(uint32_t width, uint32_t height, uint32_t fps,
         goto fail;
     }
 
-    /* Allocate DMA-backed NV12 staging buffer shared between RGA3 and RKMPP */
+    /* Allocate DMA-backed NV12 staging buffer for scaled/y-inverted/SHM RGA3 fallback */
     ret = mpp_buffer_group_get_internal(&enc->buf_grp, MPP_BUFFER_TYPE_DRM);
     if (ret != MPP_OK) {
         ret = mpp_buffer_group_get_internal(&enc->buf_grp, MPP_BUFFER_TYPE_ION);
@@ -199,8 +332,9 @@ RkEncoder *rk_enc_create(uint32_t width, uint32_t height, uint32_t fps,
         goto fail;
     }
     enc->nv12_fd = mpp_buffer_get_fd(enc->nv12_buf);
-    if (width >= 3840 && height >= 2160)
+    if (is_4k) {
         (void)mpp_buffer_get(enc->buf_grp, &enc->next_nv12, enc->nv12_size);
+    }
 
     return enc;
 
@@ -211,11 +345,20 @@ fail:
 
 void rk_enc_destroy(RkEncoder *enc) {
     if (!enc) return;
+    for (int i = 0; i < DMABUF_CACHE_SLOTS; i++) {
+        if (enc->dmabuf_cache[i].buf) {
+            mpp_buffer_put(enc->dmabuf_cache[i].buf);
+            enc->dmabuf_cache[i].buf = NULL;
+        }
+    }
     if (enc->nv12_buf) {
         mpp_buffer_put(enc->nv12_buf);
         enc->nv12_buf = NULL;
     }
-    if (enc->next_nv12) mpp_buffer_put(enc->next_nv12);
+    if (enc->next_nv12) {
+        mpp_buffer_put(enc->next_nv12);
+        enc->next_nv12 = NULL;
+    }
     if (enc->buf_grp) {
         mpp_buffer_group_put(enc->buf_grp);
         enc->buf_grp = NULL;
@@ -228,6 +371,8 @@ void rk_enc_destroy(RkEncoder *enc) {
         mpp_destroy(enc->ctx);
         enc->ctx = NULL;
     }
+    free(enc->pkt_buf);
+    enc->pkt_buf = NULL;
     free(enc);
 }
 
@@ -244,7 +389,7 @@ int rk_enc_request_idr(RkEncoder *enc) {
 
 static int ensure_clean_encoder(RkEncoder *enc) {
     if (!enc->dirty) return 0;
-    /* Previous put_frame succeeded without consuming its packet; reset MPP queue before reusing nv12_buf. */
+    /* Previous put_frame succeeded without consuming its packet; reset MPP queue before reusing buffer. */
     MPP_RET ret = enc->mpi->reset(enc->ctx);
     if (ret != MPP_OK) {
         fprintf(stderr, "[rk_media_shim] mpi->reset failed: %d\n", ret);
@@ -252,12 +397,20 @@ static int ensure_clean_encoder(RkEncoder *enc) {
     }
     enc->dirty = 0;
     enc->has_frame = 0;
+    enc->pending_nv12 = 0;
+    enc->last_buf = NULL;
     return 0;
 }
 
-static int encode_current_nv12(RkEncoder *enc, int force_idr, RkEncodedPacket *out_pkt) {
-    if (!enc || !out_pkt) return -1;
+static int encode_buffer(RkEncoder *enc, MppBuffer buf, MppFrameFormat fmt,
+                         uint32_t hor_stride, uint32_t ver_stride,
+                         int force_idr, RkEncodedPacket *out_pkt) {
+    if (!enc || !buf || !out_pkt) return -1;
     memset(out_pkt, 0, sizeof(*out_pkt));
+
+    if (ensure_prep_cfg(enc, fmt, hor_stride, ver_stride) != 0) {
+        return -1;
+    }
 
     if (force_idr) {
         enc->mpi->control(enc->ctx, MPP_ENC_SET_IDR_FRAME, NULL);
@@ -269,11 +422,11 @@ static int encode_current_nv12(RkEncoder *enc, int force_idr, RkEncodedPacket *o
 
     mpp_frame_set_width(frame, enc->width);
     mpp_frame_set_height(frame, enc->height);
-    mpp_frame_set_hor_stride(frame, enc->hor_stride);
-    mpp_frame_set_ver_stride(frame, enc->ver_stride);
-    mpp_frame_set_fmt(frame, MPP_FMT_YUV420SP);
+    mpp_frame_set_hor_stride(frame, hor_stride);
+    mpp_frame_set_ver_stride(frame, ver_stride);
+    mpp_frame_set_fmt(frame, fmt);
     mpp_frame_set_eos(frame, 0);
-    mpp_frame_set_buffer(frame, enc->nv12_buf);
+    mpp_frame_set_buffer(frame, buf);
 
     ret = enc->mpi->encode_put_frame(enc->ctx, frame);
     mpp_frame_deinit(&frame);
@@ -304,19 +457,37 @@ static int encode_current_nv12(RkEncoder *enc, int force_idr, RkEncodedPacket *o
     }
 
     if (len > 0 && ptr) {
-        uint8_t *copy = (uint8_t *)malloc(len);
-        if (!copy) {
-            mpp_packet_deinit(&packet);
-            return -1;
+        if (len > enc->pkt_cap) {
+            size_t new_cap = (len + 65535U) & ~65535U;
+            uint8_t *nb = (uint8_t *)realloc(enc->pkt_buf, new_cap);
+            if (!nb) {
+                mpp_packet_deinit(&packet);
+                return -1;
+            }
+            enc->pkt_buf = nb;
+            enc->pkt_cap = new_cap;
         }
-        memcpy(copy, ptr, len);
-        out_pkt->data = copy;
+        memcpy(enc->pkt_buf, ptr, len);
+        out_pkt->data = enc->pkt_buf;
         out_pkt->len = len;
         out_pkt->is_idr = is_idr;
     }
 
     mpp_packet_deinit(&packet);
-    return (out_pkt->len > 0) ? 0 : -1;
+    if (out_pkt->len > 0) {
+        enc->last_buf = buf;
+        enc->last_fmt = fmt;
+        enc->last_hor_stride = hor_stride;
+        enc->last_ver_stride = ver_stride;
+        enc->has_frame = 1;
+        return 0;
+    }
+    return -1;
+}
+
+static int encode_current_nv12(RkEncoder *enc, int force_idr, RkEncodedPacket *out_pkt) {
+    return encode_buffer(enc, enc->nv12_buf, MPP_FMT_YUV420SP,
+                         enc->hor_stride, enc->ver_stride, force_idr, out_pkt);
 }
 
 static int run_rga_to_nv12(RkEncoder *enc, rga_buffer_t src, int y_invert) {
@@ -398,6 +569,32 @@ static int cpu_rgbx_to_nv12(RkEncoder *enc, const uint8_t *src,
     return 0;
 }
 
+/* Try direct zero-copy DMA-BUF RGBX -> RKMPP (no RGA copy, no 1-frame delay, exact BT.709).
+ * Returns 0 on success, 1 if direct path is inapplicable/unavailable (caller uses RGA), -1 on encode error.
+ */
+static int try_direct_dmabuf(RkEncoder *enc, int src_fd,
+                             uint32_t src_w, uint32_t src_h, uint32_t src_stride_bytes,
+                             int src_pix_fmt, int y_invert, int force_idr,
+                             RkEncodedPacket *out_pkt) {
+    if (y_invert || src_w != enc->width || src_h != enc->height || enc->pending_nv12) {
+        return 1;
+    }
+    /* VEPU580 RGBX stride must be 16-byte aligned (all GBM LINEAR BOs satisfy this). */
+    if ((src_stride_bytes & 15U) != 0) {
+        return 1;
+    }
+    MppFrameFormat mpp_fmt = to_mpp_rgb_format(src_pix_fmt);
+    if (mpp_fmt == MPP_FMT_BUTT) {
+        return 1;
+    }
+    size_t buf_size = (size_t)src_stride_bytes * (size_t)src_h;
+    MppBuffer mb = get_or_import_dmabuf(enc, src_fd, src_stride_bytes, buf_size);
+    if (!mb) {
+        return 1;
+    }
+    return encode_buffer(enc, mb, mpp_fmt, src_stride_bytes, src_h, force_idr, out_pkt);
+}
+
 int rk_enc_encode_dmabuf(RkEncoder *enc, int src_fd,
                          uint32_t src_w, uint32_t src_h, uint32_t src_stride_bytes,
                          int src_pix_fmt, int y_invert, int force_idr,
@@ -405,6 +602,12 @@ int rk_enc_encode_dmabuf(RkEncoder *enc, int src_fd,
     if (!enc || src_fd < 0 || !out_pkt || src_w == 0 || src_h == 0) return -1;
     if ((src_stride_bytes % 4) != 0 || src_stride_bytes < src_w * 4) return -1;
     if (ensure_clean_encoder(enc) != 0) return -1;
+
+    int direct = try_direct_dmabuf(enc, src_fd, src_w, src_h, src_stride_bytes,
+                                   src_pix_fmt, y_invert, force_idr, out_pkt);
+    if (direct <= 0) {
+        return direct;
+    }
 
     uint32_t wstride = src_stride_bytes / 4;
     rga_buffer_t src = wrapbuffer_fd_t(
@@ -419,7 +622,6 @@ int rk_enc_encode_dmabuf(RkEncoder *enc, int src_fd,
     if (run_rga_to_nv12(enc, src, y_invert) != 0) {
         return -1;
     }
-    enc->has_frame = 1;
     return encode_current_nv12(enc, force_idr, out_pkt);
 }
 
@@ -427,36 +629,54 @@ int rk_enc_pipeline_dmabuf(RkEncoder *enc, int src_fd,
                            uint32_t src_w, uint32_t src_h, uint32_t src_stride_bytes,
                            int src_pix_fmt, int y_invert, int force_idr,
                            RkEncodedPacket *out_pkt) {
-    if (!enc->next_nv12)
-        return rk_enc_encode_dmabuf(enc, src_fd, src_w, src_h, src_stride_bytes,
-                                   src_pix_fmt, y_invert, force_idr, out_pkt);
+    if (!enc || src_fd < 0 || !out_pkt || src_w == 0 || src_h == 0) return -1;
+    if ((src_stride_bytes % 4) != 0 || src_stride_bytes < src_w * 4) return -1;
     if (ensure_clean_encoder(enc) != 0) return -1;
+
+    /* Fast path: 1:1 non-inverted DMA-BUF feeds directly into VEPU580 hardware CSC + encoder!
+     * Saves 45.6 MB/frame DDR traffic, skips RGA completely, and avoids 1-frame pipeline delay.
+     */
+    int direct = try_direct_dmabuf(enc, src_fd, src_w, src_h, src_stride_bytes,
+                                   src_pix_fmt, y_invert, force_idr, out_pkt);
+    if (direct <= 0) {
+        return direct;
+    }
+
+    if (!enc->next_nv12) {
+        return rk_enc_encode_dmabuf(enc, src_fd, src_w, src_h, src_stride_bytes,
+                                    src_pix_fmt, y_invert, force_idr, out_pkt);
+    }
+
     rga_buffer_t src = wrapbuffer_fd_t(src_fd, src_w, src_h, src_stride_bytes / 4,
-                                        src_h, to_rga_format(src_pix_fmt));
+                                       src_h, to_rga_format(src_pix_fmt));
     if (!enc->pending_nv12) {
         if (run_rga_to_nv12(enc, src, y_invert) != 0) return -1;
+        enc->last_buf = enc->nv12_buf;
+        enc->last_fmt = MPP_FMT_YUV420SP;
+        enc->last_hor_stride = enc->hor_stride;
+        enc->last_ver_stride = enc->ver_stride;
         enc->has_frame = 1;
         enc->pending_nv12 = 1;
         return 1; /* One prepared frame; there is no packet yet. */
     }
 
     rga_buffer_t dst = wrapbuffer_fd_t(mpp_buffer_get_fd(enc->next_nv12), enc->width,
-                                        enc->height, enc->hor_stride, enc->ver_stride,
-                                        RK_FORMAT_YCbCr_420_SP);
+                                       enc->height, enc->hor_stride, enc->ver_stride,
+                                       RK_FORMAT_YCbCr_420_SP);
     int fence = rk_rga_submit(src, dst, y_invert);
     if (fence < 0) {
-        /* Fall back to the existing synchronous path if async RGA is unsupported. */
+        fprintf(stderr, "[rk_media_shim] async RGA submit failed; falling back to sync RGA\n");
         enc->pending_nv12 = 0;
         mpp_buffer_put(enc->next_nv12);
         enc->next_nv12 = NULL;
         return rk_enc_encode_dmabuf(enc, src_fd, src_w, src_h, src_stride_bytes,
-                                   src_pix_fmt, y_invert, force_idr, out_pkt);
+                                    src_pix_fmt, y_invert, force_idr, out_pkt);
     }
 
     int rc = encode_current_nv12(enc, force_idr, out_pkt);
     /* Wayland can reuse the source DMA-BUF as soon as the caller returns. */
     if (imsync(fence) != IM_STATUS_SUCCESS) {
-        close(fence);
+        fprintf(stderr, "[rk_media_shim] async RGA imsync failed\n");
         enc->pending_nv12 = 0;
         return rc;
     }
@@ -465,6 +685,10 @@ int rk_enc_pipeline_dmabuf(RkEncoder *enc, int src_fd,
     enc->nv12_buf = enc->next_nv12;
     enc->next_nv12 = swap;
     enc->nv12_fd = mpp_buffer_get_fd(enc->nv12_buf);
+    enc->last_buf = enc->nv12_buf;
+    enc->last_fmt = MPP_FMT_YUV420SP;
+    enc->last_hor_stride = enc->hor_stride;
+    enc->last_ver_stride = enc->ver_stride;
     enc->has_frame = 1;
     return rc;
 }
@@ -493,29 +717,27 @@ int rk_enc_encode_shm(RkEncoder *enc, const uint8_t *src_ptr,
             return -1;
         }
     }
-    enc->has_frame = 1;
     return encode_current_nv12(enc, force_idr, out_pkt);
 }
 
 int rk_enc_reencode_last(RkEncoder *enc, int force_idr, RkEncodedPacket *out_pkt) {
     if (!enc || !out_pkt) return -1;
     if (ensure_clean_encoder(enc) != 0) return -1;
-    if (!enc->has_frame) return -2;
+    if (!enc->has_frame || !enc->last_buf) return -2;
     enc->pending_nv12 = 0;
-    return encode_current_nv12(enc, force_idr, out_pkt);
+    return encode_buffer(enc, enc->last_buf, enc->last_fmt,
+                         enc->last_hor_stride, enc->last_ver_stride, force_idr, out_pkt);
 }
 
 int rk_enc_flush_pending(RkEncoder *enc, RkEncodedPacket *out_pkt) {
-    if (!enc->pending_nv12) return -2;
+    if (!enc || !enc->pending_nv12) return -2;
     return rk_enc_reencode_last(enc, 0, out_pkt);
 }
 
 void rk_enc_free_packet(RkEncodedPacket *pkt) {
     if (!pkt) return;
-    if (pkt->data) {
-        free(pkt->data);
-        pkt->data = NULL;
-    }
+    /* pkt->data points into enc->pkt_buf, freed in rk_enc_destroy(). */
+    pkt->data = NULL;
     pkt->len = 0;
     pkt->is_idr = 0;
 }

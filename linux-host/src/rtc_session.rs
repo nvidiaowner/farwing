@@ -175,15 +175,6 @@ impl DynamicVideoTrack {
         })
     }
 
-    fn bound_mid(&self) -> Option<String> {
-        self.bound
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|b| b.mid.clone())
-            .filter(|m| !m.is_empty())
-    }
-
     fn supports(&self, codec: HwCodec) -> bool {
         let want = match codec {
             HwCodec::Hevc => MIME_TYPE_HEVC,
@@ -194,32 +185,24 @@ impl DynamicVideoTrack {
         })
     }
 
-    /// Write one RTP packet using the bound codec's negotiated PT & SSRC.
-    /// Returns `Ok(bytes_written)` (0 if track is unbound or codec not negotiated).
-    async fn write_rtp_for(&self, codec: HwCodec, mut packet: RtpPacket) -> Result<usize> {
-        let (writer, pt, ssrc) = {
-            let guard = self.bound.read().unwrap();
-            let Some(b) = guard.as_ref() else {
-                return Ok(0);
-            };
-            let want = match codec {
-                HwCodec::Hevc => MIME_TYPE_HEVC,
-                HwCodec::H264 => MIME_TYPE_H264,
-            };
-            let Some(pt) = b
-                .codecs
-                .iter()
-                .find(|c| c.capability.mime_type.eq_ignore_ascii_case(want))
-                .map(|c| c.payload_type)
-            else {
-                return Ok(0);
-            };
-            (Arc::clone(&b.writer), pt, b.ssrc)
+    /// Resolve the bound codec's writer, negotiated PT, SSRC, and MID once per frame.
+    fn resolve_writer(
+        &self,
+        codec: HwCodec,
+    ) -> Option<(Arc<dyn TrackLocalWriter + Send + Sync>, u8, u32, Option<Bytes>)> {
+        let guard = self.bound.read().unwrap();
+        let b = guard.as_ref()?;
+        let want = match codec {
+            HwCodec::Hevc => MIME_TYPE_HEVC,
+            HwCodec::H264 => MIME_TYPE_H264,
         };
-        packet.header.payload_type = pt;
-        packet.header.ssrc = ssrc;
-        let written = writer.write_rtp(&packet).await?;
-        Ok(written)
+        let pt = b
+            .codecs
+            .iter()
+            .find(|c| c.capability.mime_type.eq_ignore_ascii_case(want))
+            .map(|c| c.payload_type)?;
+        let mid = (!b.mid.is_empty()).then(|| Bytes::copy_from_slice(b.mid.as_bytes()));
+        Some((Arc::clone(&b.writer), pt, b.ssrc, mid))
     }
 }
 
@@ -389,11 +372,11 @@ fn pick_codec(
 fn bitrate_for_quality(quality: Quality, custom_kbps: u32, default_kbps: u32) -> u32 {
     match quality {
         Quality::Low => 2_500,
-        Quality::Standard => 6_000,
-        Quality::High => 12_000,
-        Quality::Ultra | Quality::Lossless => 20_000,
-        Quality::Custom => custom_kbps.clamp(1_000, 100_000),
-        Quality::Auto => default_kbps.clamp(2_000, 30_000),
+        Quality::Standard => 8_000,
+        Quality::High => 16_000,
+        Quality::Ultra | Quality::Lossless => 40_000,
+        Quality::Custom => custom_kbps.clamp(1_000, 90_000),
+        Quality::Auto => default_kbps.clamp(2_000, 40_000),
     }
 }
 
@@ -1864,6 +1847,157 @@ impl HostSession {
     }
 
     fn spawn_media_pipeline(self: &Arc<Self>) {
+        struct OutboundFrame {
+            encoded: crate::rkmpp::EncodedFrame,
+            rtp_ts: u32,
+            used_dmabuf: bool,
+        }
+
+        #[derive(Clone, Copy, Default)]
+        struct CachedRtpExts {
+            loaded: bool,
+            two_byte: bool,
+            mid_id: Option<u8>,
+            capture_index_id: Option<u8>,
+            new_frame_id: Option<u8>,
+            color_space_id: Option<u8>,
+        }
+
+        let (tx_frame, mut rx_frame) = mpsc::channel::<OutboundFrame>(2);
+
+        // Dedicated async RTP packetize + SRTP + UDP sender task so network/crypto work
+        // never blocks the Wayland capture + RKMPP hardware encode thread.
+        let s_send = Arc::clone(self);
+        let cancel_send = self.cancel.clone();
+        tokio::spawn(async move {
+            let mut h264_payloader = H264Payloader::default();
+            let seq = AtomicU16::new(rand::random());
+            let capture_index_val = Bytes::copy_from_slice(&1u16.to_be_bytes());
+            let new_frame_val = Bytes::from_static(&[1]);
+            // BT.709 limited SDR: primaries=1, transfer=1, matrix=1, range=1<<4
+            let color_space_val = Bytes::from_static(&[1, 1, 1, 1 << 4]);
+            let mut cached_exts = CachedRtpExts::default();
+            let mut transmitted_frames: u64 = 0;
+
+            loop {
+                let item = tokio::select! {
+                    _ = cancel_send.cancelled() => break,
+                    item = rx_frame.recv() => match item {
+                        Some(item) => item,
+                        None => break,
+                    },
+                };
+
+                let send_codec = item.encoded.codec;
+                let is_idr = item.encoded.is_idr;
+                let mtu = 1160usize;
+                let payloads = match send_codec {
+                    HwCodec::Hevc => wire::hevc_rtp_payloads(mtu, &item.encoded.data),
+                    HwCodec::H264 => h264_payloader
+                        .payload(mtu, &Bytes::from(item.encoded.data))
+                        .map_err(anyhow::Error::from),
+                };
+                let Ok(payloads) = payloads else {
+                    continue;
+                };
+                if payloads.is_empty() {
+                    continue;
+                }
+
+                let Some((writer, pt, ssrc, mid)) = s_send.video_track0.resolve_writer(send_codec) else {
+                    s_send.force_idr.store(true, Ordering::Release);
+                    continue;
+                };
+
+                if !cached_exts.loaded {
+                    let exts = s_send
+                        .video_sender0
+                        .get_parameters()
+                        .await
+                        .rtp_parameters
+                        .header_extensions;
+                    if !exts.is_empty() {
+                        cached_exts.two_byte = exts.iter().any(|e| e.id > 14);
+                        for ext in &exts {
+                            let id = ext.id as u8;
+                            match ext.uri.as_str() {
+                                MID_URI => cached_exts.mid_id = Some(id),
+                                CAPTURE_INDEX_URI => cached_exts.capture_index_id = Some(id),
+                                NEW_FRAME_URI => cached_exts.new_frame_id = Some(id),
+                                COLOR_SPACE_URI => cached_exts.color_space_id = Some(id),
+                                _ => {}
+                            }
+                        }
+                        cached_exts.loaded = true;
+                    }
+                }
+
+                let count = payloads.len();
+                let mut sent_ok = true;
+                for (idx, payload) in payloads.into_iter().enumerate() {
+                    let is_last = idx + 1 == count;
+                    let mut pkt = RtpPacket {
+                        header: RtpHeader {
+                            version: 2,
+                            extension: cached_exts.two_byte,
+                            extension_profile: if cached_exts.two_byte { 0x1000 } else { 0 },
+                            payload_type: pt,
+                            sequence_number: seq.fetch_add(1, Ordering::Relaxed),
+                            timestamp: item.rtp_ts,
+                            ssrc,
+                            marker: is_last,
+                            ..Default::default()
+                        },
+                        payload,
+                    };
+                    if let (Some(id), Some(mid_val)) = (cached_exts.mid_id, mid.as_ref()) {
+                        let _ = pkt.header.set_extension(id, mid_val.clone());
+                    }
+                    if let Some(id) = cached_exts.capture_index_id {
+                        let _ = pkt.header.set_extension(id, capture_index_val.clone());
+                    }
+                    if let Some(id) = cached_exts.new_frame_id {
+                        let _ = pkt.header.set_extension(id, new_frame_val.clone());
+                    }
+                    if is_last && let Some(id) = cached_exts.color_space_id {
+                        let _ = pkt.header.set_extension(id, color_space_val.clone());
+                    }
+
+                    match writer.write_rtp(&pkt).await {
+                        Ok(n) if n > 0 => {
+                            s_send.timeline.packets.fetch_add(1, Ordering::Relaxed);
+                            s_send.timeline.octets.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                        Ok(_) => {
+                            sent_ok = false;
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %e, "write_rtp failed");
+                            sent_ok = false;
+                            break;
+                        }
+                    }
+                }
+
+                if sent_ok {
+                    transmitted_frames += 1;
+                    if transmitted_frames == 1 {
+                        tracing::info!(
+                            session = %s_send.session_id,
+                            codec = send_codec.name(),
+                            is_idr,
+                            dmabuf = item.used_dmabuf,
+                            "first hardware-encoded video frame transmitted"
+                        );
+                    }
+                } else {
+                    s_send.force_idr.store(true, Ordering::Release);
+                }
+            }
+            tracing::info!(session = %s_send.session_id, transmitted_frames, "media RTP sender exited");
+        });
+
         let s = Arc::clone(self);
         let rt = tokio::runtime::Handle::current();
 
@@ -1889,14 +2023,10 @@ impl HostSession {
             rt.spawn(async move { ready.maybe_publish_initial().await });
 
             let mut encoder: Option<RkmppEncoder> = None;
-            let mut h264_payloader = H264Payloader::default();
-            let seq = AtomicU16::new(rand::random());
-            let capture_index: u16 = 1;
-            let mut transmitted_frames: u64 = 0;
+            let mut encoded_frames: u64 = 0;
             let mut consecutive_errors: u32 = 0;
             let mut capture_mode = None;
-            let mut recently_changed = false;
-            let mut fast_until = Instant::now();
+            let mut next_pace_at = Instant::now();
 
             while !s.cancel.is_cancelled() && !s.capture_cancel.load(Ordering::Acquire) {
                 // Mode changes run between frames, even when capture is paused.
@@ -1954,9 +2084,6 @@ impl HostSession {
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
-
-                let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps));
-                let loop_start = Instant::now();
 
                 let (out_w, out_h) = target_size_for_settings((output.0, output.1), max_dec, &settings);
                 let need_recreate = encoder.as_ref().is_none_or(|e| {
@@ -2017,16 +2144,27 @@ impl HostSession {
                     continue;
                 }
 
+                // When target fps is below the Wayland output refresh rate (e.g. 30fps on 60Hz),
+                // pace cleanly on a drift-free deadline. When fps >= output refresh (e.g. 60fps on
+                // 60Hz), let wlr-screencopy's compositor frame clock pace without extra sleep jitter.
+                if fps < output.2 {
+                    let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps));
+                    let now = Instant::now();
+                    if now < next_pace_at {
+                        std::thread::sleep(next_pace_at - now);
+                    }
+                    next_pace_at = (next_pace_at + frame_interval).max(Instant::now());
+                }
+
                 let force_idr = s.force_idr.swap(false, Ordering::AcqRel);
 
-                // Give a primed buffer one frame period to overlap with the next frame,
-                // then send it even when the compositor goes idle. After damage,
-                // use immediate copies briefly to avoid waiting a refresh at every frame.
+                // Steady-state streaming uses damage-aware double-buffered prefetch:
+                // - Active motion completes on every 60Hz compositor commit with zero discarded frames.
+                // - Static desktop waits cleanly up to 100ms with zero GPU/VENC waste.
+                // - force_idr or mode changes take an immediate copy so recovery never stalls.
                 let key = (output, overlay_cursor);
-                let damage_wait = if force_idr || capture_mode != Some(key) || Instant::now() < fast_until {
+                let damage_wait = if force_idr || capture_mode != Some(key) {
                     None
-                } else if recently_changed {
-                    Some(frame_interval)
                 } else {
                     Some(Duration::from_millis(100))
                 };
@@ -2046,14 +2184,17 @@ impl HostSession {
                         y_invert,
                     })) => {
                         capture_mode = Some(key);
-                        recently_changed = true;
-                        if damage_wait.is_some() {
-                            fast_until = Instant::now() + Duration::from_millis(150);
-                        }
-                        if width >= 3840 && height >= 2160 && fps >= 50 && Instant::now() < fast_until {
-                            if let Err(error) = wl.prefetch_next(overlay_cursor, &s.capture_cancel, slot) {
-                                tracing::debug!(%error, "Wayland prefetch skipped");
-                            }
+                        // Overlap next frame's damage-aware Wayland capture on the alternate slot
+                        // while RKMPP encodes the current slot.
+                        if fps >= output.2
+                            && let Err(error) = wl.prefetch_next(
+                                overlay_cursor,
+                                &s.capture_cancel,
+                                slot,
+                                Some(Duration::from_millis(100)),
+                            )
+                        {
+                            tracing::debug!(%error, "Wayland prefetch skipped");
                         }
                         (true, enc.pipeline_dmabuf(fd, width, height, stride, format, y_invert, force_idr))
                     }
@@ -2066,14 +2207,9 @@ impl HostSession {
                         y_invert,
                     })) => {
                         capture_mode = Some(key);
-                        recently_changed = true;
-                        if damage_wait.is_some() {
-                            fast_until = Instant::now() + Duration::from_millis(150);
-                        }
                         (false, enc.encode_shm(data, width, height, stride, format, y_invert, force_idr).map(Some))
                     }
                     Ok(None) => {
-                        recently_changed = false;
                         if let Some(frame) = enc.flush_pending().transpose() {
                             (wl.using_dmabuf(), frame.map(Some))
                         } else {
@@ -2153,103 +2289,20 @@ impl HostSession {
                     }
                 }
 
-                // Packetize into RTP (RFC 7798 for HEVC, RFC 6184 for H.264)
-                let mtu = 1160usize;
-                let payloads = match encoded.codec {
-                    HwCodec::Hevc => wire::hevc_rtp_payloads(mtu, &encoded.data),
-                    HwCodec::H264 => h264_payloader
-                        .payload(mtu, &Bytes::from(encoded.data))
-                        .map_err(anyhow::Error::from),
-                };
-                let Ok(payloads) = payloads else {
-                    continue;
-                };
-                if payloads.is_empty() {
-                    continue;
-                }
-
+                encoded_frames += 1;
                 let rtp_ts = s.timeline.rtp_timestamp();
-                let count = payloads.len();
-                let track = Arc::clone(&s.video_track0);
-                let sender = Arc::clone(&s.video_sender0);
-                let timeline = Arc::clone(&s.timeline);
-                let send_codec = encoded.codec;
-
-                let all_sent = rt.block_on(async {
-                    let exts = sender.get_parameters().await.rtp_parameters.header_extensions;
-                    let two_byte = exts.iter().any(|e| e.id > 14);
-                    let mid = track.bound_mid();
-                    let mut sent_ok = true;
-                    for (idx, payload) in payloads.into_iter().enumerate() {
-                        let mut pkt = RtpPacket {
-                            header: RtpHeader {
-                                version: 2,
-                                extension: two_byte,
-                                extension_profile: if two_byte { 0x1000 } else { 0 },
-                                sequence_number: seq.fetch_add(1, Ordering::Relaxed),
-                                timestamp: rtp_ts,
-                                marker: idx + 1 == count,
-                                ..Default::default()
-                            },
-                            payload,
-                        };
-                        for ext in &exts {
-                            let val = match ext.uri.as_str() {
-                                MID_URI => mid.as_ref().map(|m| Bytes::copy_from_slice(m.as_bytes())),
-                                CAPTURE_INDEX_URI => {
-                                    Some(Bytes::copy_from_slice(&capture_index.to_be_bytes()))
-                                }
-                                NEW_FRAME_URI => Some(Bytes::from_static(&[1])),
-                                COLOR_SPACE_URI if idx + 1 == count => {
-                                    // BT.709 limited SDR: primaries=1, transfer=1, matrix=1, range=1<<4
-                                    Some(Bytes::from_static(&[1, 1, 1, 1 << 4]))
-                                }
-                                _ => None,
-                            };
-                            if let Some(v) = val {
-                                let _ = pkt.header.set_extension(ext.id as u8, v);
-                            }
-                        }
-                        match track.write_rtp_for(send_codec, pkt).await {
-                            Ok(n) if n > 0 => {
-                                timeline.packets.fetch_add(1, Ordering::Relaxed);
-                                timeline.octets.fetch_add(n as u64, Ordering::Relaxed);
-                            }
-                            Ok(_) => {
-                                sent_ok = false;
-                                break;
-                            }
-                            Err(e) => {
-                                tracing::debug!(error = %e, "write_rtp failed");
-                                sent_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    sent_ok
-                });
-
-                if all_sent {
-                    transmitted_frames += 1;
-                    if transmitted_frames == 1 {
-                        tracing::info!(
-                            session = %s.session_id,
-                            codec = send_codec.name(),
-                            is_idr = encoded.is_idr,
-                            dmabuf = used_dmabuf,
-                            "first hardware-encoded video frame transmitted"
-                        );
-                    }
-                } else {
-                    s.force_idr.store(true, Ordering::Release);
-                }
-
-                let elapsed = loop_start.elapsed();
-                if elapsed < frame_interval {
-                    std::thread::sleep(frame_interval - elapsed);
+                if tx_frame
+                    .blocking_send(OutboundFrame {
+                        encoded,
+                        rtp_ts,
+                        used_dmabuf,
+                    })
+                    .is_err()
+                {
+                    break;
                 }
             }
-            tracing::info!(session = %s.session_id, transmitted_frames, "media pipeline exited");
+            tracing::info!(session = %s.session_id, encoded_frames, "media capture/encode pipeline exited");
         });
     }
 

@@ -911,9 +911,18 @@ impl WaylandBackend {
         damage_wait: Option<Duration>,
     ) -> Result<Option<CapturedFrame<'_>>> {
         let pending = match self.prefetched.take() {
-            // An immediate prefetch is not evidence of damage. Recheck when the lease expires.
-            Some((overlay, frame)) if overlay == overlay_cursor && damage_wait.is_none() => frame,
-            _ => self.begin_capture(overlay_cursor, cancel, damage_wait, 0)?,
+            // Reuse a prefetched capture when its cursor and damage modes match.
+            Some((overlay, frame))
+                if overlay == overlay_cursor
+                    && frame.damage_wait.is_some() == damage_wait.is_some() =>
+            {
+                frame
+            }
+            old => {
+                // Drop any mismatched FrameGuard before initiating a new capture request.
+                drop(old);
+                self.begin_capture(overlay_cursor, cancel, damage_wait, 0)?
+            }
         };
         self.finish_capture(pending, overlay_cursor, cancel)
     }
@@ -922,9 +931,15 @@ impl WaylandBackend {
         self.prefetched = None;
     }
 
-    pub fn prefetch_next(&mut self, overlay_cursor: bool, cancel: &AtomicBool, current_slot: usize) -> Result<()> {
+    pub fn prefetch_next(
+        &mut self,
+        overlay_cursor: bool,
+        cancel: &AtomicBool,
+        current_slot: usize,
+        damage_wait: Option<Duration>,
+    ) -> Result<()> {
         // The compositor writes the alternate RGB buffer while MPP encodes this one.
-        let pending = self.begin_capture(overlay_cursor, cancel, None, 1 - current_slot)?;
+        let pending = self.begin_capture(overlay_cursor, cancel, damage_wait, 1 - current_slot)?;
         self.prefetched = Some((overlay_cursor, pending));
         Ok(())
     }

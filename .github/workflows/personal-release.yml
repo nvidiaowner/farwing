@@ -42,7 +42,7 @@ jobs:
       - name: Build and package RK3588 host
         shell: bash
         env:
-          RUSTFLAGS: '-C link-arg=-Wl,-rpath,$ORIGIN/lib'
+          RUSTFLAGS: '-C target-cpu=cortex-a76 -C link-arg=-Wl,-rpath,$ORIGIN/lib'
         run: |
           curl --fail --silent --show-error https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.0 --profile minimal
           export PATH="$HOME/.cargo/bin:$PATH"

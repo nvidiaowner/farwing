@@ -362,7 +362,7 @@ fn run_selftest(
                     dmabuf_frames += 1;
                     if pipeline {
                         if i + 1 < frames {
-                            wl.prefetch_next(true, &cancel, slot)?;
+                            wl.prefetch_next(true, &cancel, slot, None)?;
                         }
                         enc.pipeline_dmabuf(fd, width, height, stride, format, y_invert, force_idr)?
                     } else {
