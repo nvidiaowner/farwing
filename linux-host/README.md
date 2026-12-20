@@ -156,6 +156,9 @@ libopus development package is needed to build the host.
 * Default: if `parec` is in `PATH`, the host records the PulseAudio/PipeWire
   default sink monitor automatically
   (`parec --raw --format=s16le --rate=48000 --channels=2 --device=@DEFAULT_MONITOR@`).
+  `deploy/setup-wayfire-desktop.sh` installs `pulseaudio`, `pulseaudio-utils`
+  and `libasound2-plugins`, enables the user PulseAudio service, and Debian's
+  ALSA→PulseAudio hook routes ALSA applications to the same default sink.
 * Override with `--audio-source '<command>'` or `FARWING_AUDIO_SOURCE`:
   * PulseAudio: `parec --raw --format=s16le --rate=48000 --channels=2 --device=@DEFAULT_MONITOR@`
   * ALSA: `arecord -q -D hw:1,0 -f S16_LE -r 48000 -c 2 -t raw`

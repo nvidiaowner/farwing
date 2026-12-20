@@ -22,6 +22,12 @@ echo "==> Chinese UI translations (Qt/LXQt/pcmanfm-qt)"
 sudo apt-get install -y --no-install-recommends \
     pcmanfm-qt-l10n libfm-qt-l10n qt6-translations-l10n liblxqt-l10n
 
+echo "==> PulseAudio system audio capture (parec default sink monitor)"
+# The ALSA pulse hook from libasound2-plugins routes ALSA apps into
+# PulseAudio, so parec --device=@DEFAULT_MONITOR@ captures desktop sound.
+sudo apt-get install -y --no-install-recommends \
+    pulseaudio pulseaudio-utils libasound2-plugins
+
 echo "==> uinput permission for native touch"
 printf '%s\n' 'KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' \
     | sudo tee /etc/udev/rules.d/60-farwing-uinput.rules >/dev/null
@@ -225,6 +231,8 @@ sleep 1
 rm -f "$XDG_RUNTIME_DIR"/wayland-*
 systemctl --user daemon-reload
 systemctl --user enable allinboom-wayfire.service allinboom-display-watch.service farwing-linux-host.service >/dev/null
+systemctl --user enable pulseaudio.socket pulseaudio.service >/dev/null 2>&1 || true
+systemctl --user restart pulseaudio.socket pulseaudio.service 2>/dev/null || true
 systemctl --user restart allinboom-wayfire.service
 sleep 3
 systemctl --user restart allinboom-display-watch.service
