@@ -1,6 +1,6 @@
 [package]
 name = "farwing-linux-host"
-version = "0.2.15"
+version = "0.2.16"
 edition = "2024"
 rust-version = "1.88"
 description = "Farwing Linux Host (RK3588 RGA/RKMPP hardware, VA-API, software H.264, Wayland)"
@@ -35,6 +35,7 @@ bytes = "1.11.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.6", features = ["derive"] }
 drm-fourcc = "2.2"
+flate2 = "1.1.11"
 futures-util = "0.3"
 gbm = "0.18"
 hex = "0.4"

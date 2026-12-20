@@ -9,6 +9,8 @@
 //! Both feed WebRTC (`farwing-rtc-wire` + FCT v1 for Windows / SCTP for Web) and
 //! Wayland Virtual Input.
 
+mod audio;
+mod clipboard_image;
 mod direct;
 mod encoder;
 mod files;
@@ -123,6 +125,10 @@ enum Command {
         /// Attach to the unified Wayfire session (DRM/NOOP-1 auto output) and manage its display
         #[arg(long)]
         attach_wayland: bool,
+        /// Command producing raw S16LE 48 kHz stereo PCM for desktop audio
+        /// (env FARWING_AUDIO_SOURCE; "none" keeps audio_0 silent; default auto-detects parec)
+        #[arg(long)]
+        audio_source: Option<String>,
         /// Headless Wayland compositor binary to spawn (e.g. wayfire or labwc)
         #[arg(long, default_value = "labwc")]
         compositor: String,
@@ -261,6 +267,7 @@ async fn main() -> Result<()> {
             lan_only,
             existing_wayland,
             attach_wayland,
+            audio_source,
             compositor,
             render_node,
         } => {
@@ -338,6 +345,7 @@ async fn main() -> Result<()> {
                 preferred_codec,
                 default_fps: fps,
                 default_bitrate_kbps: bitrate_kbps,
+                audio_source: audio_source.or_else(|| std::env::var("FARWING_AUDIO_SOURCE").ok()),
             };
 
             let cancel = CancellationToken::new();

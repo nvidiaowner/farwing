@@ -136,6 +136,33 @@ and exchange copied files through the clipboard.
   `.<name>.<task>.downloading` files inside the destination folder, enabling
   resume after a pause or reconnect.
 
+### Clipboard images and large payloads
+
+Image clipboard entries are synchronized in both directions. Local Wayland
+`image/png` data is offered to controllers as Windows `CF_DIBV5`, `CF_DIB`
+and `PNG`; controller images (`PNG`, `CF_DIBV5` or `CF_DIB`) are converted to
+PNG and placed on the Wayland clipboard with `wl-copy --type image/png`.
+Clipboard transfers larger than the initial 4 MiB credit use `FLOW` frames on
+the BULK channel, so screenshots and file clipboard reads can exceed the
+initial window.
+
+## Desktop audio (`audio_0`)
+
+The host sends Opus RTP on the negotiated `audio_0` track. Capture is
+delegated to a command that writes raw **S16LE, 48 kHz, stereo** PCM frames
+(3840 bytes = 20 ms). `libopus.so.0` is loaded at runtime with `dlopen`, so no
+libopus development package is needed to build the host.
+
+* Default: if `parec` is in `PATH`, the host records the PulseAudio/PipeWire
+  default sink monitor automatically
+  (`parec --raw --format=s16le --rate=48000 --channels=2 --device=@DEFAULT_MONITOR@`).
+* Override with `--audio-source '<command>'` or `FARWING_AUDIO_SOURCE`:
+  * PulseAudio: `parec --raw --format=s16le --rate=48000 --channels=2 --device=@DEFAULT_MONITOR@`
+  * ALSA: `arecord -q -D hw:1,0 -f S16_LE -r 48000 -c 2 -t raw`
+  * Disable capture explicitly with `none` or `silent`.
+* If no capture source is available, the host logs a notice once and keeps
+  `audio_0` silent; remote desktop, files and clipboard keep working.
+
 ## RK3588 hardware build
 
 The RK3588 path is unchanged and remains the default on Linux aarch64:

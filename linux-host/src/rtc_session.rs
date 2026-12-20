@@ -44,7 +44,7 @@ use webrtc::api::APIBuilder;
 use webrtc::api::interceptor_registry::{
     configure_nack, configure_twcc_receiver_only, configure_twcc_sender_only,
 };
-use webrtc::api::media_engine::{MIME_TYPE_H264, MIME_TYPE_HEVC, MIME_TYPE_OPUS, MediaEngine};
+use webrtc::api::media_engine::{MIME_TYPE_H264, MIME_TYPE_HEVC, MediaEngine};
 use webrtc::api::setting_engine::{SctpMaxMessageSize, SettingEngine};
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
@@ -133,6 +133,7 @@ pub struct HostMediaConfig {
     pub preferred_codec: Option<HwCodec>,
     pub default_fps: u32,
     pub default_bitrate_kbps: u32,
+    pub audio_source: Option<String>,
 }
 
 /// Shared timeline between RTP video sender and RTCP Sender Report task.
@@ -260,53 +261,6 @@ impl TrackLocal for DynamicVideoTrack {
     }
     fn kind(&self) -> RTPCodecType {
         RTPCodecType::Video
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-/// Minimal silent Opus track so `audio_0` negotiates cleanly.
-struct SilentAudioTrack {
-    id: String,
-    stream_id: String,
-}
-
-impl SilentAudioTrack {
-    fn new(name: &str) -> Arc<Self> {
-        Arc::new(Self {
-            id: name.to_owned(),
-            stream_id: name.to_owned(),
-        })
-    }
-}
-
-#[async_trait::async_trait]
-impl TrackLocal for SilentAudioTrack {
-    async fn bind(&self, t: &TrackLocalContext) -> webrtc::error::Result<RTCRtpCodecParameters> {
-        t.codec_parameters()
-            .iter()
-            .find(|c| c.capability.mime_type.eq_ignore_ascii_case(MIME_TYPE_OPUS))
-            .or_else(|| t.codec_parameters().first())
-            .cloned()
-            .ok_or(webrtc::Error::ErrUnsupportedCodec)
-    }
-
-    async fn unbind(&self, _t: &TrackLocalContext) -> webrtc::error::Result<()> {
-        Ok(())
-    }
-
-    fn id(&self) -> &str {
-        &self.id
-    }
-    fn rid(&self) -> Option<&str> {
-        None
-    }
-    fn stream_id(&self) -> &str {
-        &self.stream_id
-    }
-    fn kind(&self) -> RTPCodecType {
-        RTPCodecType::Audio
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -508,6 +462,8 @@ pub struct HostSession {
     last_offer_gen: AtomicU64,
     pending_candidates: Mutex<Vec<RTCIceCandidateInit>>,
     remote_set: AtomicBool,
+    audio_track: Arc<crate::audio::DynamicAudioTrack>,
+    audio_sender0: Arc<RTCRtpSender>,
     video_track0: Arc<DynamicVideoTrack>,
     video_sender0: Arc<RTCRtpSender>,
     timeline: Arc<MediaTimeline>,
@@ -643,8 +599,9 @@ impl HostSession {
             .context("create RTCPeerConnection")?,
         );
 
-        let audio0 = SilentAudioTrack::new("audio_0");
-        pc.add_track(audio0 as Arc<dyn TrackLocal + Send + Sync>)
+        let audio_track = crate::audio::DynamicAudioTrack::new("audio_0");
+        let audio_sender0 = pc
+            .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal + Send + Sync>)
             .await
             .context("add audio_0 track")?;
 
@@ -749,6 +706,8 @@ impl HostSession {
             last_offer_gen: AtomicU64::new(0),
             pending_candidates: Mutex::new(Vec::new()),
             remote_set: AtomicBool::new(false),
+            audio_track,
+            audio_sender0,
             video_track0: Arc::clone(&video_tracks[0]),
             video_sender0: Arc::clone(&video_senders[0]),
             timeline: MediaTimeline::new(),
@@ -892,8 +851,14 @@ impl HostSession {
                                         let kind = <crate::files::transfer::Flow as prost::Message>::decode(body)
                                             .ok()
                                             .map(|f| f.kind);
-                                        if kind == Some(crate::files::transfer::KIND_FILE) {
-                                            let _ = file_tx.send(msg.data).await;
+                                        match kind {
+                                            Some(crate::files::transfer::KIND_FILE) => {
+                                                let _ = file_tx.send(msg.data).await;
+                                            }
+                                            Some(2) => {
+                                                let _ = clip_tx.send(msg.data).await;
+                                            }
+                                            _ => {}
                                         }
                                     }
                                     _ => {}
@@ -2045,6 +2010,17 @@ impl HostSession {
     }
 
     fn spawn_media_pipeline(self: &Arc<Self>) {
+        {
+            let track = Arc::clone(&self.audio_track);
+            let sender = Arc::clone(&self.audio_sender0);
+            tokio::spawn(crate::audio::run_sender(
+                track,
+                sender,
+                self.cancel.clone(),
+                self.media_cfg.audio_source.clone(),
+                self.session_id.clone(),
+            ));
+        }
         struct OutboundFrame {
             encoded: crate::encoder::EncodedFrame,
             rtp_ts: u32,

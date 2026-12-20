@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "farwing-linux-host"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -884,6 +884,7 @@ dependencies = [
  "farwing-h264",
  "farwing-protocol",
  "farwing-rtc-wire",
+ "flate2",
  "futures-util",
  "gbm",
  "hex",
