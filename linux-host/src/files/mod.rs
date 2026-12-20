@@ -6,11 +6,13 @@
 mod tests;
 
 pub mod manage;
+pub mod multipath;
 pub mod storage;
 pub mod transfer;
 pub mod wire;
 
 use manage::{Store, lock};
+use multipath::{FileLanes, Lane, Paths};
 use std::{
     collections::HashMap,
     sync::{
@@ -20,21 +22,36 @@ use std::{
 };
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
-use transfer::{Credit, INITIAL_WINDOW, ReceiveWindow};
+use transfer::{Credit, INITIAL_WINDOW};
 
 pub use wire::Failure;
 
 pub struct Packet {
     pub data: Vec<u8>,
     pub bulk: bool,
+    pub paths: i32,
+    pub lane: i32,
 }
 
 impl Packet {
     pub fn session(data: Vec<u8>) -> Self {
-        Self { data, bulk: false }
+        Self {
+            data,
+            bulk: false,
+            paths: Paths::Desktop.as_i32(),
+            lane: Lane::DirectOnly.as_i32(),
+        }
     }
     pub fn bulk(data: Vec<u8>) -> Self {
-        Self { data, bulk: true }
+        Self::bulk_routed(data, Paths::Desktop, Lane::DirectOnly)
+    }
+    pub fn bulk_routed(data: Vec<u8>, paths: Paths, lane: Lane) -> Self {
+        Self {
+            data,
+            bulk: true,
+            paths: paths.as_i32(),
+            lane: lane.as_i32(),
+        }
     }
 }
 
@@ -108,7 +125,7 @@ pub enum Event {
 
 pub struct Shared {
     pub credit: Mutex<Credit>,
-    pub window: Mutex<ReceiveWindow>,
+    pub window: Mutex<multipath::OrderedWindow>,
     pub changed: Notify,
     pub cancel: Mutex<Option<(u32, bool)>>,
     pub fault: Mutex<Option<String>>,
@@ -181,15 +198,22 @@ impl Engine {
                 let Some(active) = self.transfers.get(&chunk.stream) else {
                     return Ok(());
                 };
-                if let Err(error) =
-                    lock(&active.shared.window).receive(chunk.data.len())
-                {
-                    *lock(&active.shared.fault) =
-                        Some(format!("controller exceeded receive window: {error}"));
+                let accounted = {
+                    let mut window = lock(&active.shared.window);
+                    window.receive(chunk, |chunk| {
+                        active
+                            .events
+                            .send(Event::Chunk(chunk))
+                            .map_err(|_| anyhow::anyhow!("file transfer ended"))
+                    })
+                };
+                if let Err(error) = accounted {
+                    *lock(&active.shared.fault) = Some(format!(
+                        "controller exceeded receive window or order: {error}"
+                    ));
                     active.shared.stop.cancel();
                     return Ok(());
                 }
-                let _ = active.events.send(Event::Chunk(chunk));
             }
             wire::Frame::Flow(flow) => {
                 if let Some(active) = self.transfers.get(&flow.stream)
@@ -363,7 +387,7 @@ impl Engine {
         let (events, receiver) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             credit: Mutex::new(Credit::new(INITIAL_WINDOW)),
-            window: Mutex::default(),
+            window: Mutex::new(multipath::OrderedWindow::default()),
             changed: Notify::new(),
             cancel: Mutex::new(None),
             fault: Mutex::new(None),
@@ -444,15 +468,80 @@ fn reject_frame(bytes: &[u8]) -> Option<Vec<u8>> {
     wire::failed(header.request_id, &failure).into_iter().next()
 }
 
+/// Send one outgoing file packet over the desktop channels or a secondary
+/// lane according to its path/lane selection.
+async fn forward_file_packet(
+    session: &crate::rtc_session::HostSession,
+    lanes: &Arc<FileLanes>,
+    packet: Packet,
+) -> anyhow::Result<()> {
+    if !packet.bulk {
+        return session.send_session_frame(packet.data).await;
+    }
+    let paths = Paths::from_i32(packet.paths).unwrap_or(Paths::Desktop);
+    let lane = Lane::from_i32(packet.lane);
+    let data = bytes::Bytes::from(packet.data);
+    match paths {
+        Paths::Desktop => {
+            if lane == Lane::PreferRelay
+                && let Some(relay) = lanes.relay()
+                && relay.send(data.clone()).await.is_ok()
+            {
+                return Ok(());
+            }
+            session.send_bulk_frame(data.to_vec()).await
+        }
+        Paths::Direct => {
+            let peer = lanes
+                .direct()
+                .ok_or_else(|| anyhow::anyhow!("direct file lane unavailable"))?;
+            peer.send(data).await
+        }
+        Paths::Relay => {
+            let peer = lanes
+                .relay()
+                .ok_or_else(|| anyhow::anyhow!("relay file lane unavailable"))?;
+            peer.send(data).await
+        }
+        Paths::Both => {
+            let (first, second) = if lane == Lane::PreferRelay {
+                (lanes.relay(), lanes.direct())
+            } else {
+                (lanes.direct(), lanes.relay())
+            };
+            let Some(primary) = first else {
+                return second
+                    .ok_or_else(|| anyhow::anyhow!("no file lane available"))?
+                    .send(data)
+                    .await;
+            };
+            match primary.send(data.clone()).await {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    if let Some(backup) = second {
+                        backup.send(data).await
+                    } else {
+                        Err(error)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Spawn the per-session file worker. `rx` carries FILE frames and bulk
-/// TRANSFER/FLOW frames; outbound frames go back through the session.
+/// TRANSFER/FLOW frames (desktop and secondary lanes); outbound frames go
+/// back through the session.
 pub fn spawn(session: &Arc<crate::rtc_session::HostSession>, mut rx: mpsc::Receiver<bytes::Bytes>) {
     let weak = Arc::downgrade(session);
     let cancel = session.cancel_token();
     let scope = session.session_id.clone();
+    let lanes = Arc::new(FileLanes::default());
     tokio::spawn(async move {
         let mut engine: Option<Engine> = None;
+        let mut lane_setup = tokio::task::JoinSet::new();
         loop {
+            while lane_setup.try_join_next().is_some() {}
             let event: Option<bytes::Bytes> = tokio::select! {
                 _ = cancel.cancelled() => break,
                 event = rx.recv() => event,
@@ -467,6 +556,7 @@ pub fn spawn(session: &Arc<crate::rtc_session::HostSession>, mut rx: mpsc::Recei
                         let _ = s.send_session_frame(packet.data).await;
                     }
                 }
+                lanes.clear();
                 if let Some(bytes) = event
                     && let Some(reply) = reject_frame(&bytes)
                 {
@@ -478,6 +568,7 @@ pub fn spawn(session: &Arc<crate::rtc_session::HostSession>, mut rx: mpsc::Recei
                 let (tx, mut out_rx) = mpsc::unbounded_channel::<Packet>();
                 let fwd_weak = weak.clone();
                 let fwd_cancel = cancel.clone();
+                let fwd_lanes = Arc::clone(&lanes);
                 tokio::spawn(async move {
                     loop {
                         let packet = tokio::select! {
@@ -488,12 +579,7 @@ pub fn spawn(session: &Arc<crate::rtc_session::HostSession>, mut rx: mpsc::Recei
                             },
                         };
                         let Some(s) = fwd_weak.upgrade() else { break };
-                        let result = if packet.bulk {
-                            s.send_bulk_frame(packet.data).await
-                        } else {
-                            s.send_session_frame(packet.data).await
-                        };
-                        if let Err(error) = result {
+                        if let Err(error) = forward_file_packet(&s, &fwd_lanes, packet).await {
                             tracing::debug!(%error, "file frame not sent");
                         }
                     }
@@ -507,12 +593,30 @@ pub fn spawn(session: &Arc<crate::rtc_session::HostSession>, mut rx: mpsc::Recei
                 }
             }
             let Some(bytes) = event else { continue };
+            if let Some((request_id, offer)) = wire::relay_offer(&bytes) {
+                if lane_setup.len() < 2 {
+                    let session = Arc::clone(&s);
+                    let lanes = Arc::clone(&lanes);
+                    let incoming = s.files_sender();
+                    lane_setup.spawn(async move {
+                        multipath::answer_lane(session, request_id, offer, lanes, incoming).await;
+                    });
+                } else {
+                    let failure = Failure::new(wire::code::BUSY, "");
+                    for frame in wire::failed(request_id, &failure) {
+                        let _ = s.send_session_frame(frame).await;
+                    }
+                }
+                continue;
+            }
             if let Some(engine) = engine.as_mut()
                 && let Err(error) = engine.receive(&bytes)
             {
                 tracing::warn!(%error, "invalid file frame ignored");
             }
         }
+        lane_setup.abort_all();
+        lanes.clear();
         if let Some(engine) = engine.take() {
             engine.close().await;
         }

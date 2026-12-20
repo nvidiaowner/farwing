@@ -122,8 +122,16 @@ controllers can browse the host filesystem (common places plus `/`), create,
 rename and delete entries, upload and download files or folders with resume,
 and exchange copied files through the clipboard.
 
-* `FILE` requests and `TRANSFER`/`FLOW` frames share the ordered BULK channel
-  (`FILES` only; independent/dual data lanes are not advertised).
+* `FILE` requests and `TRANSFER`/`FLOW` frames use the ordered BULK channel
+  and, for transfers over 10 MiB, optional secondary WebRTC lanes. The host
+  advertises `files.dual-lane` (legacy desktop + TURN relay) and
+  `files.independent-lanes` (separate direct and relay peers), answers
+  `RelayOffer` with `RelayAnswer` on SESSION (`file-direct`/`file-relay`
+  negotiated data channel 0), assigns one-based chunk `sequence` numbers when
+  a dual path is selected, alternates chunks across both lanes for large
+  files, and reorders upload chunks arriving on different lanes before
+  writing. Clipboard file transfers stay on the desktop BULK channel
+  (`clipboard.file-lanes` is not advertised).
 * Received clipboard files are saved under
   `~/Downloads/Farwing Clipboard/<timestamp>-<offer>/` and then offered to
   local applications as a `text/uri-list` selection via `wl-copy`.

@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use super::{
+    multipath::{Lane, Lanes, Paths},
     storage::{self, FileInfo, PartialFile, MAX_FILES},
     wire::{self, Body, Failure, code},
 };
@@ -380,6 +381,18 @@ pub async fn upload(
     conclude(id, ending, entry, &output, succeeded).await;
 }
 
+async fn requested_paths(output: &Output, request: u32, raw: i32) -> Result<Paths> {
+    match Paths::from_i32(raw) {
+        Some(paths) => Ok(paths),
+        None => {
+            let error: anyhow::Error =
+                Failure::new(code::PROTOCOL, "invalid file data path selection").into();
+            output.fail(request, &error).await?;
+            Err(error)
+        }
+    }
+}
+
 async fn receive_items(
     run: &mut Run,
     output: &Output,
@@ -398,10 +411,7 @@ async fn receive_items(
             return Err(Failure::new(code::PROTOCOL, "data before UploadStart").into());
         }
     };
-    ensure!(
-        request.paths == 0,
-        Failure::new(code::PROTOCOL, "desktop data path required")
-    );
+    let paths = requested_paths(output, start, request.paths).await?;
     let offsets = request.offsets;
     let holdings = &prepared.holdings;
     if offsets.len() != holdings.len()
@@ -421,6 +431,7 @@ async fn receive_items(
         skipped = holdings.iter().filter(|h| h.plan.skip).count(),
         resumed = offsets.iter().sum::<u64>(),
         root = %prepared.record.root.display(),
+        ?paths,
         "host file upload receiving"
     );
     let items = &prepared.items;
@@ -492,7 +503,15 @@ async fn receive_items(
             let credit = super::manage::lock(&run.shared.window).deliver(len);
             if let Some(credit) = credit {
                 output
-                    .send(Packet::bulk(wire::flow(run.id, credit)))
+                    .send(Packet::bulk_routed(
+                        wire::flow(run.id, credit),
+                        paths,
+                        if paths == Paths::Both {
+                            Lane::PreferDirect
+                        } else {
+                            Lane::DirectOnly
+                        },
+                    ))
                     .await?;
             }
             if !chunk.last {
@@ -606,10 +625,7 @@ async fn send_items(
             return Err(Failure::new(code::PROTOCOL, "download received file data").into());
         }
     };
-    ensure!(
-        request.paths == 0,
-        Failure::new(code::PROTOCOL, "desktop data path required")
-    );
+    let paths = requested_paths(output, start, request.paths).await?;
     let plans = request.items;
     let offsets = if plans.len() == items.len() {
         let (root, items, plans) = (root.to_owned(), items.to_vec(), plans.clone());
@@ -645,8 +661,11 @@ async fn send_items(
         items = items.len(),
         skipped = plans.iter().filter(|p| p.skip).count(),
         resumed = offsets.iter().sum::<u64>(),
+        ?paths,
+        dual_lane = request.dual_lane,
         "host file download sending"
     );
+    let mut lanes = Lanes::new(paths == Paths::Both || (request.dual_lane && paths == Paths::Desktop));
     for (index, item) in items.iter().enumerate() {
         if plans[index].skip {
             continue;
@@ -681,7 +700,7 @@ async fn send_items(
             }
             let last = position + len as u64 == item.size;
             super::manage::lock(&run.shared.credit).spend(len)?;
-            let chunk = Chunk {
+            let mut chunk = Chunk {
                 sequence: 0,
                 stream: run.id,
                 kind: KIND_FILE,
@@ -690,7 +709,8 @@ async fn send_items(
                 last,
                 entry,
             };
-            let packet = Packet::bulk(wire::chunk(&chunk));
+            let lane = lanes.route(&mut chunk, item.size);
+            let packet = Packet::bulk_routed(wire::chunk(&chunk), paths, lane);
             tokio::select! {
                 biased;
                 _ = run.shared.stop.cancelled() => return Err(Stopped.into()),

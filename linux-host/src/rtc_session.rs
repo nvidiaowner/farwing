@@ -94,6 +94,8 @@ fn host_features(headless: bool) -> BTreeMap<String, u32> {
         // Host file manager and file transfer over the ordered BULK channel.
         // Independent/dual data lanes are deliberately not advertised.
         peer::feature::FILES,
+        peer::feature::FILES_DUAL_LANE,
+        peer::feature::FILES_INDEPENDENT_LANES,
         // Frame metadata on every video frame plus early recovery requests
         // (answered with an IDR keyframe; see `wire::FrameCounter`).
         peer::feature::VIDEO_RECOVERY,
@@ -1157,6 +1159,18 @@ impl HostSession {
             .unwrap()
             .as_ref()
             .is_some_and(|dc| dc.ready_state() == RTCDataChannelState::Open)
+    }
+
+    pub(crate) fn files_sender(&self) -> mpsc::Sender<Bytes> {
+        self.files_tx.clone()
+    }
+
+    pub(crate) fn lane_ice_servers(&self) -> Vec<RTCIceServer> {
+        self.incoming
+            .ice_servers
+            .iter()
+            .map(convert_ice_server)
+            .collect()
     }
 
     pub(crate) fn diagnostics_allowed(&self) -> bool {

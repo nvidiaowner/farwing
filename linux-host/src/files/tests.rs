@@ -1,9 +1,11 @@
 use super::*;
 use crate::files::storage;
 use crate::files::transfer::{Chunk, Credit, CHUNK, INITIAL_WINDOW};
+use crate::files::multipath::{Lane, Paths};
 use crate::files::wire::{self, Body, Failure, code};
 use farwing_protocol::peer::PeerError;
 use prost::Message as _;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -20,6 +22,7 @@ struct Controller {
     output: mpsc::UnboundedReceiver<Packet>,
     fragments: wire::Reassembly,
     requests: u32,
+    last_route: (i32, i32),
 }
 
 impl Controller {
@@ -30,6 +33,7 @@ impl Controller {
             output,
             fragments: Default::default(),
             requests: 0,
+            last_route: (0, 0),
         }
     }
     fn send(&mut self, frame: &[u8]) {
@@ -48,6 +52,7 @@ impl Controller {
                 .await
                 .expect("engine output")
                 .expect("engine open");
+            self.last_route = (packet.paths, packet.lane);
             match wire::classify(&packet.data).unwrap().expect("file frame") {
                 wire::Frame::Chunk(chunk) => return Out::Chunk(chunk),
                 wire::Frame::Flow(flow) => return Out::Flow(flow.credit),
@@ -245,6 +250,121 @@ async fn upload_then_download_round_trip() {
         let original = if item.dir { Vec::new() } else { std::fs::read(source.join(&item.path)).unwrap() };
         assert_eq!(data, &original, "downloaded {}", item.path);
     }
+    c.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dual_lane_upload_reorders_and_download_sequences() {
+    let base = scratch("dual");
+    let upload_root = base.join("up/tree");
+    std::fs::create_dir_all(&upload_root).unwrap();
+    let upload_data: Vec<u8> = (0..(300 * 1024usize))
+        .map(|i| (i as u8).wrapping_mul(13).wrapping_add(3))
+        .collect();
+    std::fs::write(upload_root.join("big.bin"), &upload_data).unwrap();
+    let (_, folder, items) = storage::scan(&base.join("up/tree"), &CancellationToken::new()).unwrap();
+    let destination = base.join("dst");
+    std::fs::create_dir_all(&destination).unwrap();
+    let mut c = Controller::new(base.join("records"));
+
+    // Upload over the independent dual path: chunks arrive out of order with
+    // one-based sequence numbers and must be reordered before writing.
+    let id = c.request(Body::Upload(wire::Upload {
+        transfer: 10,
+        dir: destination.to_string_lossy().into_owned(),
+        folder: folder.clone(),
+        items: items.iter().map(wire::Item::from).collect(),
+        conflict: wire::conflict::RENAME,
+        key: uuid::Uuid::new_v4().to_string(),
+    }));
+    let Body::Plan(plan) = c.answer(id).await else { panic!("plan expected") };
+    assert_eq!(plan.items.len(), items.len());
+    let id = c.request(Body::UploadStart(wire::UploadStart {
+        transfer: 10,
+        offsets: vec![0; items.len()],
+        paths: Paths::Both.as_i32(),
+    }));
+    assert!(matches!(c.answer(id).await, Body::Done(_)));
+    let mut chunks = Vec::new();
+    for (index, chunk_data) in upload_data.chunks(CHUNK).enumerate() {
+        let offset = (index * CHUNK) as u64;
+        chunks.push(Chunk {
+            sequence: index as u64 + 1,
+            stream: 10,
+            kind: transfer::KIND_FILE,
+            offset,
+            data: chunk_data.to_vec(),
+            last: offset as usize + chunk_data.len() == upload_data.len(),
+            entry: 0,
+        });
+    }
+    for chunk in chunks.into_iter().rev() {
+        c.send(&wire::chunk(&chunk));
+    }
+    let mut saved = 0;
+    while saved < items.len() {
+        match c.next_out().await {
+            Out::Push(Body::ItemDone(done)) => {
+                assert_eq!(done.error, "");
+                saved += 1;
+            }
+            Out::Flow(_) => {}
+            _ => panic!("unexpected output during dual-lane upload"),
+        }
+    }
+    assert_eq!(
+        std::fs::read(destination.join(&folder).join("big.bin")).unwrap(),
+        upload_data
+    );
+
+    // Download a >10 MiB file over Paths::Both: every chunk carries a
+    // one-based sequence and alternates between PreferredDirect/Relay lanes.
+    let download_path = base.join("download/large.bin");
+    std::fs::create_dir_all(download_path.parent().unwrap()).unwrap();
+    let large_data: Vec<u8> = (0..(10 * 1024 * 1024 + 257usize))
+        .map(|i| (i as u8).wrapping_mul(7).wrapping_add(1))
+        .collect();
+    std::fs::write(&download_path, &large_data).unwrap();
+    let id = c.request(Body::Download(wire::Download {
+        transfer: 11,
+        paths: vec![download_path.to_string_lossy().into_owned()],
+        key: uuid::Uuid::new_v4().to_string(),
+    }));
+    let Body::Manifest(manifest) = c.answer(id).await else { panic!("manifest expected") };
+    assert_eq!(manifest.items.len(), 1);
+    let id = c.request(Body::DownloadStart(wire::DownloadStart {
+        transfer: 11,
+        dual_lane: false,
+        paths: Paths::Both.as_i32(),
+        items: vec![wire::ItemPlan::default()],
+    }));
+    let Body::Accepted(accepted) = c.answer(id).await else { panic!("accepted expected") };
+    assert_eq!(accepted.offsets, vec![0]);
+    let mut received = Vec::new();
+    let mut expected_sequence = 1u64;
+    let mut lanes_seen = HashSet::new();
+    let mut completed = false;
+    while !completed {
+        match c.next_out().await {
+            Out::Chunk(chunk) => {
+                assert_eq!(chunk.stream, 11);
+                assert_eq!(chunk.sequence, expected_sequence);
+                expected_sequence += 1;
+                assert_eq!(c.last_route.0, Paths::Both.as_i32());
+                lanes_seen.insert(c.last_route.1);
+                assert_eq!(chunk.offset as usize, received.len());
+                received.extend_from_slice(&chunk.data);
+                let granted = received.len() as u64 + 64 * 1024 * 1024;
+                c.send(&wire::flow(11, granted));
+                completed = chunk.last;
+            }
+            Out::Push(_) | Out::Flow(_) => {}
+            Out::Response(..) => panic!("unexpected response during download"),
+        }
+    }
+    assert_eq!(received, large_data);
+    assert!(lanes_seen.contains(&Lane::PreferDirect.as_i32()));
+    assert!(lanes_seen.contains(&Lane::PreferRelay.as_i32()));
     c.engine.close().await;
 }
 

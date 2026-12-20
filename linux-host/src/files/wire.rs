@@ -346,6 +346,18 @@ pub struct RelayDescription {
     pub direct: bool,
 }
 
+/// A relay offer is sent in a single FILE request frame.
+pub fn relay_offer(bytes: &[u8]) -> Option<(u32, RelayDescription)> {
+    let (header, body) = peer::decode(bytes).ok()?;
+    if header.frame_type() != Some(FrameType::File) || header.flags != 0 || header.request_id == 0 {
+        return None;
+    }
+    match FileMessage::decode(body).ok()?.body {
+        Some(Body::RelayOffer(offer)) => Some((header.request_id, offer)),
+        _ => None,
+    }
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Accepted {
     #[prost(uint64, repeated, tag = "1")]
