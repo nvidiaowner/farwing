@@ -1894,6 +1894,9 @@ impl HostSession {
             let capture_index: u16 = 1;
             let mut transmitted_frames: u64 = 0;
             let mut consecutive_errors: u32 = 0;
+            let mut capture_mode = None;
+            let mut recently_changed = false;
+            let mut fast_until = Instant::now();
 
             while !s.cancel.is_cancelled() && !s.capture_cancel.load(Ordering::Acquire) {
                 // Mode changes run between frames, even when capture is paused.
@@ -2012,30 +2015,62 @@ impl HostSession {
 
                 let force_idr = s.force_idr.swap(false, Ordering::AcqRel);
 
-                let (used_dmabuf, encoded) = match wl.capture_frame(overlay_cursor, &s.capture_cancel)
-                {
-                    Ok(CapturedFrame::DmaBuf {
+                // Give a primed buffer one frame period to overlap with the next frame,
+                // then send it even when the compositor goes idle. After damage,
+                // use immediate copies briefly to avoid waiting a refresh at every frame.
+                let key = (output, overlay_cursor);
+                let damage_wait = if force_idr || capture_mode != Some(key) || Instant::now() < fast_until {
+                    None
+                } else if recently_changed {
+                    Some(frame_interval)
+                } else {
+                    Some(Duration::from_millis(100))
+                };
+                let captured = wl.capture_frame_with_damage(
+                    overlay_cursor,
+                    &s.capture_cancel,
+                    damage_wait,
+                );
+                let (used_dmabuf, encoded) = match captured {
+                    Ok(Some(CapturedFrame::DmaBuf {
                         fd,
                         width,
                         height,
                         stride,
                         format,
                         y_invert,
-                    }) => (
-                        true,
-                        enc.pipeline_dmabuf(fd, width, height, stride, format, y_invert, force_idr),
-                    ),
-                    Ok(CapturedFrame::Shm {
+                    })) => {
+                        capture_mode = Some(key);
+                        recently_changed = true;
+                        if damage_wait.is_some() {
+                            fast_until = Instant::now() + Duration::from_millis(150);
+                        }
+                        (true, enc.pipeline_dmabuf(fd, width, height, stride, format, y_invert, force_idr))
+                    }
+                    Ok(Some(CapturedFrame::Shm {
                         data,
                         width,
                         height,
                         stride,
                         format,
                         y_invert,
-                    }) => (
-                        false,
-                        enc.encode_shm(data, width, height, stride, format, y_invert, force_idr).map(Some),
-                    ),
+                    })) => {
+                        capture_mode = Some(key);
+                        recently_changed = true;
+                        if damage_wait.is_some() {
+                            fast_until = Instant::now() + Duration::from_millis(150);
+                        }
+                        (false, enc.encode_shm(data, width, height, stride, format, y_invert, force_idr).map(Some))
+                    }
+                    Ok(None) => {
+                        recently_changed = false;
+                        if let Some(frame) = enc.flush_pending().transpose() {
+                            (wl.using_dmabuf(), frame.map(Some))
+                        } else {
+                            consecutive_errors = 0;
+                            continue;
+                        }
+                    }
                     Err(e) => {
                         if s.cancel.is_cancelled() || s.capture_cancel.load(Ordering::Acquire) {
                             break;

@@ -19,7 +19,7 @@ jobs:
       - name: Install build dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git build-essential cmake meson ninja-build pkg-config libdrm-dev libgbm-dev libxkbcommon-dev
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential cmake meson ninja-build pkg-config libdrm-dev libgbm-dev libxkbcommon-dev libwayland-dev
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false

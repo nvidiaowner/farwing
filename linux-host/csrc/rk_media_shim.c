@@ -505,6 +505,11 @@ int rk_enc_reencode_last(RkEncoder *enc, int force_idr, RkEncodedPacket *out_pkt
     return encode_current_nv12(enc, force_idr, out_pkt);
 }
 
+int rk_enc_flush_pending(RkEncoder *enc, RkEncodedPacket *out_pkt) {
+    if (!enc->pending_nv12) return -2;
+    return rk_enc_reencode_last(enc, 0, out_pkt);
+}
+
 void rk_enc_free_packet(RkEncodedPacket *pkt) {
     if (!pkt) return;
     if (pkt->data) {

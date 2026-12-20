@@ -833,7 +833,7 @@ impl WaylandBackend {
         Ok(())
     }
 
-    fn dispatch_with_cancel(&mut self, cancel: &AtomicBool, timeout: Duration) -> Result<()> {
+    fn dispatch_with_cancel(&mut self, cancel: &AtomicBool, timeout: Duration) -> Result<bool> {
         self.queue.flush()?;
         let deadline = Instant::now() + timeout;
         loop {
@@ -848,11 +848,16 @@ impl WaylandBackend {
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Ok(false);
+                }
+                let ms = left.as_millis().clamp(1, 50) as i32;
+                let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
                 if rc > 0 {
                     guard.read()?;
                     self.queue.dispatch_pending(&mut self.state)?;
-                    return Ok(());
+                    return Ok(true);
                 } else {
                     drop(guard);
                     if rc < 0 {
@@ -862,12 +867,12 @@ impl WaylandBackend {
                         }
                     }
                     if Instant::now() >= deadline {
-                        bail!("wayland screencopy timed out");
+                        return Ok(false);
                     }
                 }
             } else {
                 self.queue.dispatch_pending(&mut self.state)?;
-                return Ok(());
+                return Ok(true);
             }
         }
     }
@@ -878,6 +883,17 @@ impl WaylandBackend {
         overlay_cursor: bool,
         cancel: &AtomicBool,
     ) -> Result<CapturedFrame<'_>> {
+        self.capture_frame_with_damage(overlay_cursor, cancel, None)?
+            .context("wayland screencopy timed out")
+    }
+
+    /// Await compositor damage when requested. An idle timeout is not a capture error.
+    pub fn capture_frame_with_damage(
+        &mut self,
+        overlay_cursor: bool,
+        cancel: &AtomicBool,
+        damage_wait: Option<Duration>,
+    ) -> Result<Option<CapturedFrame<'_>>> {
         let mgr = self
             .state
             .screencopy_mgr
@@ -891,6 +907,7 @@ impl WaylandBackend {
             .context("wl_output missing")?
             .clone();
         let v3 = self.state.screencopy_version >= 3;
+        let damage_wait = damage_wait.filter(|_| self.state.screencopy_version >= 2);
 
         self.state.dmabuf_offer = None;
         self.state.shm_offer = None;
@@ -910,7 +927,9 @@ impl WaylandBackend {
             if offer_ready {
                 break;
             }
-            self.dispatch_with_cancel(cancel, Duration::from_secs(2))?;
+            if !self.dispatch_with_cancel(cancel, Duration::from_secs(2))? {
+                bail!("wayland screencopy buffer negotiation timed out");
+            }
         }
 
         if self.state.frame_state == FrameState::Failed {
@@ -922,16 +941,28 @@ impl WaylandBackend {
             Some(offer) => self.ensure_dmabuf_slot(offer)?,
             None => false,
         };
-        if used_dmabuf {
-            frame.copy(&self.dmabuf_slot.as_ref().unwrap().wl_buf);
+        let buffer = if used_dmabuf {
+            &self.dmabuf_slot.as_ref().unwrap().wl_buf
         } else {
             let offer = self.state.shm_offer.context("neither dmabuf nor shm buffer offered")?;
             self.ensure_shm_slot(offer)?;
-            frame.copy(&self.shm_slot.as_ref().unwrap().wl_buf);
+            &self.shm_slot.as_ref().unwrap().wl_buf
+        };
+        if damage_wait.is_some() {
+            frame.copy_with_damage(buffer);
+        } else {
+            frame.copy(buffer);
         }
 
+        let deadline = Instant::now() + damage_wait.unwrap_or(Duration::from_secs(2));
         while self.state.frame_state == FrameState::Pending {
-            self.dispatch_with_cancel(cancel, Duration::from_secs(2))?;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || !self.dispatch_with_cancel(cancel, left)? {
+                if damage_wait.is_some() {
+                    return Ok(None);
+                }
+                bail!("wayland screencopy timed out");
+            }
         }
         drop(_guard);
 
@@ -939,31 +970,31 @@ impl WaylandBackend {
             if used_dmabuf {
                 tracing::warn!("DMA-BUF screencopy returned Failed; falling back to wl_shm");
                 self.dmabuf_disabled = true;
-                return self.capture_frame(overlay_cursor, cancel);
+                return self.capture_frame_with_damage(overlay_cursor, cancel, damage_wait);
             }
             bail!("screencopy frame failed");
         }
 
         if used_dmabuf {
             let slot = self.dmabuf_slot.as_ref().unwrap();
-            Ok(CapturedFrame::DmaBuf {
+            Ok(Some(CapturedFrame::DmaBuf {
                 fd: slot.fd.as_raw_fd(),
                 width: slot.offer.width,
                 height: slot.offer.height,
                 stride: slot.stride,
                 format: slot.pixel_format,
                 y_invert: self.state.y_invert,
-            })
+            }))
         } else {
             let slot = self.shm_slot.as_ref().unwrap();
-            Ok(CapturedFrame::Shm {
+            Ok(Some(CapturedFrame::Shm {
                 data: &slot.mmap[..],
                 width: slot.offer.width,
                 height: slot.offer.height,
                 stride: slot.offer.stride,
                 format: slot.pixel_format,
                 y_invert: self.state.y_invert,
-            })
+            }))
         }
     }
 

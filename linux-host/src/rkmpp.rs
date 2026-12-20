@@ -106,6 +106,7 @@ mod ffi {
             force_idr: c_int,
             out_pkt: *mut RkEncodedPacket,
         ) -> c_int;
+        pub fn rk_enc_flush_pending(enc: *mut RkEncoder, out_pkt: *mut RkEncodedPacket) -> c_int;
         pub fn rk_enc_free_packet(pkt: *mut RkEncodedPacket);
     }
 }
@@ -327,6 +328,31 @@ impl RkmppEncoder {
         if rc != 0 || pkt.data.is_null() || pkt.len == 0 {
             unsafe { ffi::rk_enc_free_packet(&mut pkt) };
             bail!("rk_enc_reencode_last failed ({rc})");
+        }
+        let slice = unsafe { std::slice::from_raw_parts(pkt.data, pkt.len) };
+        let data = slice.to_vec();
+        let is_idr = pkt.is_idr != 0;
+        unsafe { ffi::rk_enc_free_packet(&mut pkt) };
+        Ok(Some(EncodedFrame {
+            data,
+            is_idr,
+            codec: self.codec,
+        }))
+    }
+
+    pub fn flush_pending(&mut self) -> Result<Option<EncodedFrame>> {
+        let mut pkt = ffi::RkEncodedPacket {
+            data: std::ptr::null_mut(),
+            len: 0,
+            is_idr: 0,
+        };
+        let rc = unsafe { ffi::rk_enc_flush_pending(self.raw, &mut pkt) };
+        if rc == -2 {
+            return Ok(None);
+        }
+        if rc != 0 || pkt.data.is_null() || pkt.len == 0 {
+            unsafe { ffi::rk_enc_free_packet(&mut pkt) };
+            bail!("rk_enc_flush_pending failed ({rc})");
         }
         let slice = unsafe { std::slice::from_raw_parts(pkt.data, pkt.len) };
         let data = slice.to_vec();
