@@ -13,6 +13,7 @@ mod direct;
 mod encoder;
 mod hid_evdev;
 mod identity;
+mod pointer_input;
 #[cfg(rk3588)]
 mod rkmpp;
 mod rtc_session;

@@ -10,6 +10,7 @@ mod clipboard;
 
 use crate::identity::{DtlsBinding, HostIdentity};
 use crate::encoder::{HwCodec, VideoEncoder};
+use crate::pointer_input::PointerEmulator;
 use crate::transport::fct::{ControlReceiver, FctControl};
 use crate::transport::{
     MAX_DATA_CHANNEL_MESSAGE_SIZE, apply_application_attributes, insert_session_attributes,
@@ -84,11 +85,19 @@ static NEXT_PARTICIPANT_NUM: AtomicU64 = AtomicU64::new(1);
 /// Real features supported by `farwing-linux-host`. Must be non-empty so Windows
 /// `PeerFeatures::known()` (`!self.0.is_empty()`) transitions to business-ready.
 fn host_features(headless: bool) -> BTreeMap<String, u32> {
-    [peer::feature::STREAM_RESOLUTION, peer::feature::DISPLAY_CONFIG, peer::feature::CLIPBOARD]
-        .into_iter()
-        .filter(|name| headless || *name != peer::feature::DISPLAY_CONFIG)
-        .map(|name| (name.to_owned(), 1))
-        .collect()
+    [
+        peer::feature::STREAM_RESOLUTION,
+        peer::feature::DISPLAY_CONFIG,
+        peer::feature::CLIPBOARD,
+        // Touch and pen frames are translated onto the headless Wayland
+        // virtual pointer (see `pointer_input.rs`).
+        peer::feature::TOUCH,
+        peer::feature::PEN,
+    ]
+    .into_iter()
+    .filter(|name| headless || *name != peer::feature::DISPLAY_CONFIG)
+    .map(|name| (name.to_owned(), 1))
+    .collect()
 }
 
 /// Outbound signaling messages emitted by a host RTC session back to direct TLS or WSS.
@@ -506,6 +515,7 @@ pub struct HostSession {
     streaming_enabled: Arc<AtomicBool>,
     input_ready: Arc<AtomicBool>,
     input_tx: std_mpsc::Sender<InputCommand>,
+    pointers: Mutex<PointerEmulator>,
     next_req_id: AtomicU32,
     participant_num_id: u64,
     joined_ms: i64,
@@ -770,6 +780,7 @@ impl HostSession {
             streaming_enabled: Arc::new(AtomicBool::new(false)),
             input_ready,
             input_tx,
+            pointers: Mutex::new(PointerEmulator::default()),
             next_req_id: AtomicU32::new(1),
             participant_num_id,
             joined_ms,
@@ -1254,6 +1265,16 @@ impl HostSession {
                 };
                 self.dispatch_input_if_allowed(msg);
             }
+            Some(FrameType::Touch) => {
+                if bytes.len() <= MAX_INPUT_FRAME {
+                    self.dispatch_pointer_frame_if_allowed(body, true);
+                }
+            }
+            Some(FrameType::Pen) => {
+                if bytes.len() <= MAX_INPUT_FRAME {
+                    self.dispatch_pointer_frame_if_allowed(body, false);
+                }
+            }
             Some(FrameType::Pointer) => {}
             Some(FrameType::Session) => {
                 if let Ok(msg) = SessionMessage::decode(body)
@@ -1357,16 +1378,58 @@ impl HostSession {
         }
     }
 
+    /// TOUCH / PEN frames from the active controller, translated to virtual
+    /// pointer events. Malformed frames cancel every synthesized contact.
+    fn dispatch_pointer_frame_if_allowed(&self, body: &[u8], touch: bool) {
+        let allowed = {
+            let mut st = self.state.lock().unwrap();
+            let allowed = st.controlling
+                && ACTIVE_CONTROLLER_ID.load(Ordering::Acquire) == self.participant_num_id
+                && st.grants.iter().any(|g| g == caps::CONTROL);
+            if allowed {
+                st.last_input_at = Some(Instant::now());
+            }
+            allowed
+        };
+        if !allowed {
+            let _ = self.pointers.lock().unwrap().release_commands();
+            return;
+        }
+        let commands = {
+            let mut pointers = self.pointers.lock().unwrap();
+            let result = if touch {
+                pointers.touch_bytes(body)
+            } else {
+                pointers.pen_bytes(body)
+            };
+            match result {
+                Ok(commands) => commands,
+                Err(error) => {
+                    tracing::debug!(%error, "invalid touch/pen frame; releasing contacts");
+                    pointers.release_commands()
+                }
+            }
+        };
+        for command in commands {
+            let _ = self.input_tx.send(command);
+        }
+    }
+
     fn release_all_input(&self) {
         let mut st = self.state.lock().unwrap();
+        let commands = self.pointers.lock().unwrap().release_commands();
         st.held_keys.clear();
         st.held_buttons.clear();
+        for command in commands {
+            let _ = self.input_tx.send(command);
+        }
         let _ = self.input_tx.send(InputCommand::ReleaseAll);
     }
 
     fn release_control_and_input(&self) {
         let mut st = self.state.lock().unwrap();
         st.controlling = false;
+        let commands = self.pointers.lock().unwrap().release_commands();
         st.held_keys.clear();
         st.held_buttons.clear();
         let _ = ACTIVE_CONTROLLER_ID.compare_exchange(
@@ -1375,6 +1438,9 @@ impl HostSession {
             Ordering::AcqRel,
             Ordering::Relaxed,
         );
+        for command in commands {
+            let _ = self.input_tx.send(command);
+        }
         let _ = self.input_tx.send(InputCommand::ReleaseAll);
     }
 

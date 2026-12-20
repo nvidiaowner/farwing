@@ -17,6 +17,20 @@ Backend selection is automatic (`--encoder auto`). Override with
 render nodes). If software encoding is active, HEVC is not advertised to
 controllers and they fall back to H.264.
 
+## Touch and pen input
+
+`farwing-linux-host` advertises `touch` and `pen` in `HELLO.features`. Native
+Windows controllers and touch browsers then send `TOUCH` / `PEN` frames, which
+the host translates onto the headless compositor's virtual pointer:
+
+- single finger or pen tip: absolute pointer, left button, drag and tap
+- pen barrel button: right click; eraser/tip keeps the left button
+- two fingers: scroll wheel from the centroid movement
+- malformed frames and lost control cancel every emulated button/contact
+
+Wayland exposes no standard virtual-touch protocol, so Linux hosts emulate
+touch through the pointer rather than injecting native multi-touch contacts.
+
 ## Ubuntu quick start (x86_64)
 
 Tested on Ubuntu 26.04 with an Intel N95 (Alder Lake-N UHD Graphics, i915).

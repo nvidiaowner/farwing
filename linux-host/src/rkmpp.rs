@@ -75,6 +75,7 @@ mod ffi {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 pub struct RkmppEncoder {
     raw: *mut ffi::RkEncoder,
     pub width: u32,
