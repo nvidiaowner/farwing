@@ -164,7 +164,10 @@ pub struct AudioRequest {
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct SessionMessage {
-    #[prost(oneof = "SessionBody", tags = "1,2,3,4,5,7,8,10,11,16,17")]
+    #[prost(
+        oneof = "SessionBody",
+        tags = "1,2,3,4,5,7,8,10,11,16,17,26,27"
+    )]
     pub body: Option<SessionBody>,
 }
 
@@ -192,6 +195,12 @@ pub enum SessionBody {
     MicrophonePolicy(MicrophonePolicyRequest),
     #[prost(message, tag = "17")]
     ControlTurn(TurnRequest),
+    /// The host's cameras in detail (H→C push, or answer to CameraRequest).
+    #[prost(message, tag = "26")]
+    Cameras(Cameras),
+    /// A participant's camera parameters or adjustment → Cameras.
+    #[prost(message, tag = "27")]
+    CameraRequest(CameraRequest),
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -598,6 +607,136 @@ pub struct PortDatagram {
     pub stream: u32,
     #[prost(bytes = "vec", tag = "2")]
     pub data: Vec<u8>,
+}
+
+// ============================================================== CAMERAS
+// Wire-compatible with crates/client-core/src/features/stream_control/camera.rs
+// and crates/client-core/src/media/camera.rs (docs/protocol/camera-design.md).
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Cameras {
+    #[prost(message, repeated, tag = "1")]
+    pub cameras: Vec<CameraInfo>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CameraInfo {
+    /// Its display ID in the display list.
+    #[prost(int32, tag = "1")]
+    pub id: i32,
+    #[prost(string, tag = "2")]
+    pub name: String,
+    /// Why it cannot be opened now; empty when it can.
+    #[prost(string, tag = "3")]
+    pub unavailable: String,
+    #[prost(message, repeated, tag = "4")]
+    pub modes: Vec<CameraMode>,
+    /// The owner's parameters (the mode filled in).
+    #[prost(message, optional, tag = "5")]
+    pub owner: Option<CameraParams>,
+    /// This participant's own parameters, if it set any.
+    #[prost(message, optional, tag = "6")]
+    pub custom: Option<CameraParams>,
+    /// The parameters it runs with now, if it runs for this participant.
+    #[prost(message, optional, tag = "7")]
+    pub running: Option<CameraParams>,
+    /// It runs with another participant's parameters: their name.
+    #[prost(string, tag = "8")]
+    pub chosen_by: String,
+    #[prost(message, repeated, tag = "9")]
+    pub controls: Vec<CameraControl>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct CameraMode {
+    #[prost(uint32, tag = "1")]
+    pub width: u32,
+    #[prost(uint32, tag = "2")]
+    pub height: u32,
+    #[prost(uint32, tag = "3")]
+    pub fps_numerator: u32,
+    #[prost(uint32, tag = "4")]
+    pub fps_denominator: u32,
+    /// 0 NV12, 1 YUY2, 2 MJPEG, 3 H.264.
+    #[prost(int32, tag = "5")]
+    pub format: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct CameraParams {
+    #[prost(message, optional, tag = "1")]
+    pub mode: Option<CameraMode>,
+    /// 0 automatic, 1 BT.601, 2 BT.709.
+    #[prost(uint32, tag = "2")]
+    pub matrix: u32,
+    /// 0 automatic, 1 limited, 2 full.
+    #[prost(uint32, tag = "3")]
+    pub range: u32,
+    /// 0: by resolution and rate.
+    #[prost(uint32, tag = "4")]
+    pub bitrate_kbps: u32,
+    #[prost(bool, tag = "5")]
+    pub mirror: bool,
+    #[prost(uint32, tag = "6")]
+    pub quarter_turns: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct CameraControl {
+    #[prost(int32, tag = "1")]
+    pub control: i32,
+    #[prost(int32, tag = "2")]
+    pub minimum: i32,
+    #[prost(int32, tag = "3")]
+    pub maximum: i32,
+    #[prost(int32, tag = "4")]
+    pub step: i32,
+    #[prost(int32, tag = "5")]
+    pub default: i32,
+    #[prost(int32, tag = "6")]
+    pub value: i32,
+    #[prost(bool, tag = "7")]
+    pub can_auto: bool,
+    #[prost(bool, tag = "8")]
+    pub auto: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CameraRequest {
+    #[prost(oneof = "CameraOp", tags = "1,2,3")]
+    pub op: Option<CameraOp>,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum CameraOp {
+    /// Its own parameters for a camera.
+    #[prost(message, tag = "1")]
+    Params(SetCameraParams),
+    /// Back to the owner's parameters (the camera's display ID).
+    #[prost(int32, tag = "2")]
+    Reset(i32),
+    #[prost(message, tag = "3")]
+    Adjust(CameraAdjust),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct SetCameraParams {
+    #[prost(int32, tag = "1")]
+    pub camera: i32,
+    #[prost(message, optional, tag = "2")]
+    pub params: Option<CameraParams>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct CameraAdjust {
+    #[prost(int32, tag = "1")]
+    pub camera: i32,
+    #[prost(int32, tag = "2")]
+    pub control: i32,
+    #[prost(sint32, tag = "3")]
+    pub value: i32,
+    #[prost(bool, tag = "4")]
+    pub auto: bool,
 }
 
 // ===================================================== VIDEO FRAME METADATA

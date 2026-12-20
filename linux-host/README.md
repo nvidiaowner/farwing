@@ -252,6 +252,46 @@ is converted to HTML and placed on the Wayland clipboard as `text/html`;
 `Rich Text Format`/`text/rtf` is placed as `text/rtf`. Images and clipboard
 files retain their existing priority.
 
+## Remote cameras (`camera`)
+
+The host advertises the `camera` capability and device policy, declares the
+`camera` HELLO feature, and accepts `Purpose::Camera` sessions (requiring
+`caps::CAMERA`) alongside desktop sessions that hold the camera grant. It
+lists V4L2 capture nodes from `/dev/video*` in `Displays` (`DisplayKind::Camera`)
+and `Cameras` pushes, answers `CameraRequest` (`Params`/`Reset`/`Adjust` with
+`Cameras`), and switches `video_0` to a camera when `Capture` names its display
+ID. Camera sessions expose no desktop display, and camera frames are encoded at
+the camera mode's resolution and rate through the existing RKMPP/software
+`encode_shm` path with LTR frame control intact.
+
+V4L2 enumeration and capture live in `csrc/camera_shim.c` (multi-planar and
+single-planar MMAP capture; NV12, YUYV and BGR3; standard V4L2 picture
+adjustments). The `rk_hdmirx` HDMI receiver follows the Rockchip BSP/Radxa
+HDMI RX documentation: `/dev/video0` is a Video Capture Multiplanar streaming
+node; its input timing comes from `VIDIOC_QUERY_DV_TIMINGS` (4K sources report
+3840x2160 at ~59.99 fps with a 593.968 MHz pixel clock), and the BSP driver
+exposes/accepts packed BGR3 (`V4L2_PIX_FMT_BGR24`) capture. While the source is
+off or renegotiating timing, `QUERY_DV_TIMINGS` fails and the camera is listed
+unavailable with `No HDMI input signal`; the inventory is re-probed and
+`Displays`/`Cameras` are pushed to the controller within a couple of seconds
+when the signal locks or is unplugged again (hot-plug, no restart).
+
+On RK3588 the BGR3 V4L2 buffers are exported with `VIDIOC_EXPBUF` and passed
+as DMA-BUF fds to `rk_enc_encode_bgr3_dmabuf`, which lets RGA convert BGR3
+straight into the encoder's NV12 MppBuffer before RKMPP encodes it (no CPU
+BGRA round-trip; measured ~10 ms for RGA at 4K). Other sources/formats use the
+CPU conversion path (row-parallel for large frames) and `encode_shm`. MJPEG
+cameras fall back to an uncompressed format when the device offers one; no
+JPEG decoder is linked. Cameras that are busy or permission-denied are listed
+with their reason, and controls the device does not support are omitted.
+
+For hosts without camera hardware (and automated tests), set
+`FARWING_DEV_CAMERA=synthetic` to list a generated 1280x720@30 camera instead of
+the machine's nodes. `farwing-linux-host camera-probe [--frames N] [--json]`
+prints the enumerated cameras and captures test frames from each available
+camera; run it with the environment variable set to exercise the synthetic
+source and the full BGRA conversion path.
+
 ## RK3588 hardware build
 
 The RK3588 path is unchanged and remains the default on Linux aarch64:

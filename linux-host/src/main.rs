@@ -10,6 +10,7 @@
 //! Wayland Virtual Input.
 
 mod audio;
+mod camera;
 mod clipboard_image;
 mod diagnostics;
 mod direct;
@@ -155,6 +156,18 @@ enum Command {
     },
     /// Print device ID, public key, server login status, and trusted devices
     Status,
+    /// Probe local cameras and capture test frames (set FARWING_DEV_CAMERA=synthetic for a generated camera)
+    CameraProbe {
+        /// Frames to read from each available camera
+        #[arg(long, default_value_t = 3)]
+        frames: u32,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Also encode the captured frames through the host video encoder
+        #[arg(long)]
+        encode: bool,
+    },
     /// Run the capture/encode pipeline self-test (RKMPP on RK3588, VA-API or software H.264 elsewhere)
     Selftest {
         #[arg(long, default_value_t = 1920)]
@@ -249,6 +262,9 @@ async fn main() -> Result<()> {
                 st.friend_devices.len(),
                 st.trusted_devices.len()
             );
+        }
+        Command::CameraProbe { frames, json, encode } => {
+            run_camera_probe(frames, json, encode)?;
         }
         Command::Selftest {
             width,
@@ -387,6 +403,255 @@ async fn main() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn run_camera_probe(frames: u32, json: bool, encode: bool) -> Result<()> {
+    use crate::camera::{CameraSource, FRAME_PIXEL_FORMAT, default_mode, display_id, enumerate_cameras};
+    use crate::encoder::{FrameControl, HwCodec, VideoEncoder};
+    let cameras = enumerate_cameras();
+    if json {
+        let list: Vec<_> = cameras
+            .iter()
+            .map(|camera| {
+                serde_json::json!({
+                    "id": camera.id,
+                    "display_id": display_id(&camera.id),
+                    "name": camera.name,
+                    "unavailable": camera.unavailable,
+                    "modes": camera.modes.iter().map(|m| serde_json::json!({
+                        "width": m.width,
+                        "height": m.height,
+                        "fps": m.fps(),
+                        "format": m.format.code(),
+                    })).collect::<Vec<_>>(),
+                    "controls": camera.controls.iter().map(|c| serde_json::json!({
+                        "kind": c.kind,
+                        "min": c.minimum,
+                        "max": c.maximum,
+                        "step": c.step,
+                        "default": c.default_value,
+                        "value": c.value,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&list)?);
+        if cameras.iter().any(|c| c.unavailable.is_none()) {
+            // Capture results go to stderr in JSON mode so stdout stays a list.
+        }
+    } else {
+        println!("Cameras: {}", cameras.len());
+        for camera in &cameras {
+            println!(
+                "camera id={} display_id={} name={:?} unavailable={:?}",
+                camera.id,
+                display_id(&camera.id),
+                camera.name,
+                camera.unavailable.as_deref().unwrap_or("")
+            );
+            for mode in &camera.modes {
+                println!(
+                    "  mode {}x{}@{}fps format={}",
+                    mode.width,
+                    mode.height,
+                    mode.fps(),
+                    mode.format.code()
+                );
+            }
+            for control in &camera.controls {
+                println!(
+                    "  control kind={} range={}..{} step={} default={} value={}",
+                    control.kind,
+                    control.minimum,
+                    control.maximum,
+                    control.step,
+                    control.default_value,
+                    control.value
+                );
+            }
+        }
+    }
+    for camera in &cameras {
+        let Some(mode) = default_mode(&camera.modes) else {
+            if !json {
+                println!(
+                    "capture id={} skipped={}",
+                    camera.id,
+                    camera
+                        .unavailable
+                        .as_deref()
+                        .unwrap_or("no supported capture mode")
+                );
+            }
+            continue;
+        };
+        let mut source = match CameraSource::open(&camera.id, mode) {
+            Ok(source) => source,
+            Err(error) => {
+                if !json {
+                    println!("capture id={} error={error:#}", camera.id);
+                }
+                continue;
+            }
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let encode_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut encoder = if encode {
+            let codec = if HwCodec::Hevc.supported() {
+                HwCodec::Hevc
+            } else {
+                HwCodec::H264
+            };
+            let bitrate_kbps = crate::camera::default_bitrate_kbps(mode.width, mode.height, mode.fps());
+            match VideoEncoder::new(
+                mode.width,
+                mode.height,
+                mode.fps().clamp(15, 60),
+                bitrate_kbps * 1000,
+                codec,
+            ) {
+                Ok(enc) => Some(enc),
+                Err(error) => {
+                    if !json {
+                        println!(
+                            "encode id={} init_error={error:#}",
+                            camera.id
+                        );
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let started = Instant::now();
+        let mut got = 0u32;
+        let mut bytes = 0usize;
+        let mut last_size = (0u32, 0u32);
+        let mut timeouts = 0u32;
+        let mut error = None;
+        let mut encode_ms = 0u128;
+        let mut encoded_ok = 0u32;
+        let mut encoded_bytes = 0usize;
+        for _ in 0..frames {
+            if encoder.is_none() {
+                match source.read_frame(std::time::Duration::from_millis(1000), &cancel) {
+                    Ok(Some(frame)) => {
+                        got += 1;
+                        bytes += frame.bgra.len();
+                        last_size = (frame.width, frame.height);
+                    }
+                    Ok(None) => timeouts += 1,
+                    Err(e) => {
+                        error = Some(format!("{e:#}"));
+                        break;
+                    }
+                }
+                continue;
+            }
+            let enc = encoder.as_mut().unwrap();
+            let allow_dmabuf = enc.supports_bgr3_dmabuf();
+            let control = FrameControl {
+                keyframe: encoded_ok == 0,
+                ..Default::default()
+            };
+            let mut stats: Option<(usize, (u32, u32))> = None;
+            let mut encode_elapsed = std::time::Duration::ZERO;
+            let mut result = None;
+            let read = source.read_frame_with(
+                std::time::Duration::from_millis(1000),
+                &cancel,
+                allow_dmabuf,
+                |view| {
+                    let t0 = Instant::now();
+                    result = Some(match view {
+                        crate::camera::CameraFrameView::Bgr3Dmabuf {
+                            fd,
+                            width,
+                            height,
+                            stride,
+                        } => {
+                            stats = Some((
+                                stride as usize * height as usize,
+                                (width, height),
+                            ));
+                            enc.encode_bgr3_dmabuf(fd, width, height, stride, control)
+                        }
+                        crate::camera::CameraFrameView::Bgra(frame) => {
+                            stats = Some((frame.bgra.len(), (frame.width, frame.height)));
+                            enc.encode_shm(
+                                &frame.bgra,
+                                frame.width,
+                                frame.height,
+                                frame.width * 4,
+                                FRAME_PIXEL_FORMAT,
+                                false,
+                                control,
+                                &encode_cancel,
+                            )
+                        }
+                    });
+                    encode_elapsed += t0.elapsed();
+                    Ok(())
+                },
+            );
+            match read {
+                Ok(true) => {
+                    got += 1;
+                    if let Some((size, dims)) = stats {
+                        bytes += size;
+                        last_size = dims;
+                    }
+                    encode_ms += encode_elapsed.as_millis();
+                    match result {
+                        Some(Ok(Some(encoded))) => {
+                            encoded_ok += 1;
+                            encoded_bytes += encoded.data.len();
+                        }
+                        Some(Ok(None)) => {}
+                        Some(Err(e)) => {
+                            error = Some(format!("encode: {e:#}"));
+                            break;
+                        }
+                        None => {
+                            error = Some("camera callback produced no frame".to_owned());
+                            break;
+                        }
+                    }
+                }
+                Ok(false) => timeouts += 1,
+                Err(e) => {
+                    error = Some(format!("{e:#}"));
+                    break;
+                }
+            }
+        }
+        let elapsed_ms = started.elapsed().as_millis();
+        let line = format!(
+            "capture id={} label={} mode={}x{}@{} got={} timeouts={} bytes={} elapsed_ms={} size={}x{} encode_ok={} encode_ms={} encoded_bytes={} error={:?}",
+            camera.id,
+            source.label(),
+            mode.width,
+            mode.height,
+            mode.fps(),
+            got,
+            timeouts,
+            bytes,
+            elapsed_ms,
+            last_size.0,
+            last_size.1,
+            encoded_ok,
+            encode_ms,
+            encoded_bytes,
+            error
+        );
+        if json {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    }
     Ok(())
 }
 

@@ -34,6 +34,15 @@ fn main() {
     }
 
     if target_os == "linux" {
+        // V4L2 camera probing and mmap capture shim.
+        println!("cargo:rerun-if-changed=csrc/camera_shim.c");
+        println!("cargo:rerun-if-changed=csrc/camera_shim.h");
+        cc::Build::new()
+            .file("csrc/camera_shim.c")
+            .include("csrc")
+            .flag_if_supported("-Wno-unused-parameter")
+            .flag_if_supported("-Wno-unused-variable")
+            .compile("fw_camera_shim");
         // Used directly by the Wayland virtual-keyboard keymap builder.
         println!("cargo:rustc-link-lib=dylib=xkbcommon");
         // Variadic libopus control wrapper for runtime bitrate changes.

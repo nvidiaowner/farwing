@@ -772,6 +772,22 @@ int rk_enc_pipeline_dmabuf(RkEncoder *enc, int src_fd,
     return rc;
 }
 
+int rk_enc_encode_bgr3_dmabuf(RkEncoder *enc, int src_fd,
+                              uint32_t src_w, uint32_t src_h, uint32_t src_stride_bytes,
+                              int force_idr, int mark_ltr, int use_ltr,
+                              RkEncodedPacket *out_pkt) {
+    if (!enc || src_fd < 0 || !out_pkt || src_w == 0 || src_h == 0) return -1;
+    if ((src_stride_bytes % 3) != 0 || src_stride_bytes < src_w * 3) return -1;
+    if (ensure_clean_encoder(enc) != 0) return -1;
+    enc->pending_nv12 = 0;
+    rga_buffer_t src = wrapbuffer_fd_t(src_fd, src_w, src_h, src_stride_bytes / 3, src_h,
+                                       RK_FORMAT_BGR_888);
+    if (run_rga_to_nv12(enc, src, 0) != 0) {
+        return -1;
+    }
+    return encode_current_nv12(enc, force_idr, mark_ltr, use_ltr, out_pkt);
+}
+
 int rk_enc_encode_shm(RkEncoder *enc, const uint8_t *src_ptr,
                       uint32_t src_w, uint32_t src_h, uint32_t src_stride_bytes,
                       int src_pix_fmt, int y_invert, int force_idr,

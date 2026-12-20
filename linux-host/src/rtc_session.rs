@@ -1,5 +1,6 @@
 //! Farwing v3 WebRTC Host Session:
-//! - Strict admission (`Purpose::Desktop` + `caps::VIEW`), live `VIEW` revocation handling
+//! - Strict admission (`Purpose::Desktop` + `caps::VIEW`, or `Purpose::Camera` +
+//!   `caps::CAMERA`), live grant revocation handling
 //! - Non-empty `HELLO.features` (`stream.resolution=1`) so Windows `PeerFeatures::known()` passes
 //! - Supports BOTH Windows FCT v1 (`a=x-farwing-fct:1`, FIFO-ordered ingress) and Browser plain SCTP
 //! - Negotiates HEVC (PT 96, preferred) with H.264 (PT 98) fallback strictly within decoder∩SDP intersection
@@ -8,6 +9,7 @@
 
 mod clipboard;
 
+use crate::camera;
 use crate::identity::{DtlsBinding, HostIdentity};
 use crate::encoder::{FrameControl, HwCodec, VideoEncoder};
 use crate::pointer_input::PointerEmulator;
@@ -107,6 +109,9 @@ fn host_features(headless: bool) -> BTreeMap<String, u32> {
     .into_iter()
     .filter(|name| headless || *name != peer::feature::DISPLAY_CONFIG)
     .map(|name| (name.to_owned(), 1))
+    // `camera`: the host lists cameras, answers CameraRequest and can feed a
+    // camera into a video track (session purpose `camera` or in-session tab).
+    .chain(std::iter::once(("camera".to_owned(), 1)))
     .collect()
 }
 
@@ -407,6 +412,16 @@ enum DisplayOpRequest {
     SetScale(u32),
 }
 
+#[derive(Clone, Debug)]
+struct ActiveCamera {
+    display_id: i32,
+    camera_id: String,
+    mode: camera::Mode,
+    /// Participant's effective parameters (owner defaults are all automatic).
+    params: camera::Params,
+    bitrate_kbps: u32,
+}
+
 struct StreamRuntimeState {
     settings: StreamSettings,
     active_codec: HwCodec,
@@ -420,6 +435,10 @@ struct StreamRuntimeState {
     screen_scale: u32,
     display_op: Option<(DisplayOpRequest, tokio::sync::oneshot::Sender<Result<()>>)>,
     capturing: bool,
+    /// This participant's camera parameters by camera display ID.
+    camera_params: BTreeMap<i32, camera::Params>,
+    /// The camera currently feeding video_0 (None: the desktop source).
+    active_camera: Option<ActiveCamera>,
     displays_rev: u64,
     stream_rev: u64,
     controlling: bool,
@@ -724,6 +743,116 @@ impl RecoverySenderState {
     }
 }
 
+fn effective_camera_mode(cam: &camera::Camera, params: camera::Params) -> Option<camera::Mode> {
+    params
+        .mode
+        .filter(|m| cam.modes.contains(m))
+        .or_else(|| camera::default_mode(&cam.modes))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CameraCaptureKey {
+    mode: Option<camera::Mode>,
+    matrix: Option<camera::Matrix>,
+    full_range: Option<bool>,
+    bitrate_kbps: Option<u32>,
+}
+
+fn camera_capture_key(cam: &camera::Camera, params: camera::Params) -> CameraCaptureKey {
+    CameraCaptureKey {
+        mode: effective_camera_mode(cam, params),
+        matrix: params.matrix,
+        full_range: params.full_range,
+        bitrate_kbps: params.bitrate_kbps,
+    }
+}
+
+fn camera_owner_params(cam: &camera::Camera) -> camera::Params {
+    camera::Params {
+        mode: camera::default_mode(&cam.modes),
+        ..Default::default()
+    }
+}
+
+fn camera_info_wire(
+    cam: &camera::Camera,
+    custom: Option<&camera::Params>,
+    active: Option<&ActiveCamera>,
+) -> wire::CameraInfo {
+    let active_match = active.filter(|a| a.camera_id == cam.id);
+    let running = active_match.map(|a| {
+        let mut p = a.params.to_wire();
+        p.mode = Some(wire::CameraMode {
+            width: a.mode.width,
+            height: a.mode.height,
+            fps_numerator: a.mode.fps_numerator,
+            fps_denominator: a.mode.fps_denominator,
+            format: a.mode.format.code(),
+        });
+        p.bitrate_kbps = a.bitrate_kbps;
+        p
+    });
+    wire::CameraInfo {
+        id: camera::display_id(&cam.id),
+        name: cam.name.clone(),
+        unavailable: cam.unavailable.clone().unwrap_or_default(),
+        modes: cam
+            .modes
+            .iter()
+            .map(|m| wire::CameraMode {
+                width: m.width,
+                height: m.height,
+                fps_numerator: m.fps_numerator,
+                fps_denominator: m.fps_denominator,
+                format: m.format.code(),
+            })
+            .collect(),
+        owner: Some(camera_owner_params(cam).to_wire()),
+        custom: custom.map(camera::Params::to_wire),
+        running,
+        chosen_by: String::new(),
+        controls: cam.controls.iter().map(camera::ControlState::to_wire).collect(),
+    }
+}
+
+fn camera_display_wire(
+    cam: &camera::Camera,
+    custom: Option<&camera::Params>,
+    active: Option<&ActiveCamera>,
+) -> Display {
+    let active_match = active.filter(|a| a.camera_id == cam.id);
+    let effective = custom.copied().unwrap_or_default();
+    let mode = active_match
+        .map(|a| a.mode)
+        .or_else(|| effective.mode.filter(|m| cam.modes.contains(m)))
+        .or_else(|| camera::default_mode(&cam.modes));
+    Display {
+        id: camera::display_id(&cam.id),
+        kind: DisplayKind::Camera as i32,
+        name: cam.name.clone(),
+        primary: false,
+        width: mode.map_or(0, |m| m.width),
+        height: mode.map_or(0, |m| m.height),
+        refresh_hz: mode.map_or(0, |m| m.fps()),
+        hdr: false,
+        modes: mode
+            .map(|m| Size {
+                width: m.width,
+                height: m.height,
+            })
+            .into_iter()
+            .collect(),
+        preferred: None,
+        initial: None,
+        scale: 100,
+        recommended_scale: 100,
+        scales: Vec::new(),
+        track: if active_match.is_some() { 0 } else { -1 },
+        mirror: effective.mirror,
+        quarter_turns: u32::from(effective.quarter_turns),
+    }
+}
+
 pub struct HostSession {
     pub session_id: String,
     pub attempt_id: String,
@@ -779,14 +908,16 @@ fn compute_effective_grants(incoming: &SessionIncoming, grants: &[String]) -> Ve
 /// Strict admission check shared by Direct LAN and Farwing Server entries.
 pub fn check_session_admission(incoming: &SessionIncoming) -> Result<()> {
     ensure!(
-        incoming.purpose == Purpose::Desktop,
-        "only desktop sessions are supported by farwing-linux-host (got {:?})",
+        matches!(incoming.purpose, Purpose::Desktop | Purpose::Camera),
+        "only desktop and camera sessions are supported by farwing-linux-host (got {:?})",
         incoming.purpose
     );
     let grants = compute_effective_grants(incoming, &incoming.grants);
+    let required = incoming.purpose.required_cap();
     ensure!(
-        grants.iter().any(|g| g == caps::VIEW),
-        "session lacks effective VIEW grant"
+        grants.iter().any(|g| g == required),
+        "session lacks effective {} grant",
+        required
     );
     Ok(())
 }
@@ -965,6 +1096,7 @@ impl HostSession {
             media_cfg.default_bitrate_kbps,
         );
 
+        let camera_only = incoming.purpose == Purpose::Camera;
         let participant_num_id = NEXT_PARTICIPANT_NUM.fetch_add(1, Ordering::Relaxed);
         let joined_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1017,7 +1149,9 @@ impl HostSession {
                 screen_refresh: 0,
                 screen_scale: 100,
                 display_op: None,
-                capturing: true,
+                capturing: !camera_only,
+                camera_params: BTreeMap::new(),
+                active_camera: None,
                 displays_rev: 0,
                 stream_rev: 0,
                 controlling: false,
@@ -1048,6 +1182,7 @@ impl HostSession {
 
         session.install_callbacks();
         session.spawn_key_watchdog();
+        session.spawn_camera_watch();
         clipboard::spawn(&session, clipboard_rx);
         crate::files::spawn(&session, files_rx);
         crate::diagnostics::spawn(&session, diag_rx);
@@ -1716,10 +1851,32 @@ impl HostSession {
 
     pub async fn update_permissions(&self, grants: Vec<String>) {
         let effective = compute_effective_grants(&self.incoming, &grants);
-        let revoked_view = !effective.iter().any(|g| g == caps::VIEW);
+        let required = self.incoming.purpose.required_cap();
+        let revoked_required = !effective.iter().any(|g| g == required);
+        let revoked_camera = !effective.iter().any(|g| g == caps::CAMERA);
         let revoked_control = !effective.iter().any(|g| g == caps::CONTROL);
-        self.state.lock().unwrap().grants = effective.clone();
-        if revoked_view {
+        let stop_camera = {
+            let mut st = self.state.lock().unwrap();
+            st.grants = effective.clone();
+            if revoked_camera && st.active_camera.take().is_some() {
+                st.capturing = self.incoming.purpose == Purpose::Desktop;
+                st.active_fps = st.settings.fps.clamp(15, 60);
+                st.active_bitrate_kbps = bitrate_for_quality(
+                    st.settings.quality(),
+                    st.settings.bitrate_kbps,
+                    self.media_cfg.default_bitrate_kbps,
+                );
+                st.capture_label = "wayland-screencopy".to_owned();
+                self.force_idr.store(true, Ordering::Release);
+                true
+            } else if revoked_camera && self.incoming.purpose == Purpose::Camera {
+                st.capturing = false;
+                true
+            } else {
+                false
+            }
+        };
+        if revoked_required {
             let _ = self.signal_tx.send(SignalOut::Ended {
                 session_id: self.session_id.clone(),
                 reason: "permission_revoked".to_owned(),
@@ -1738,6 +1895,17 @@ impl HostSession {
             ))
             .await;
         self.push_participants().await;
+        if stop_camera {
+            let _ = self
+                .send_state(0, SessionBody::Displays(self.build_displays_snapshot()))
+                .await;
+            let _ = self
+                .send_state(0, SessionBody::Stream(self.build_stream_state_snapshot()))
+                .await;
+            let _ = self
+                .send_state(0, SessionBody::Cameras(self.build_cameras_snapshot()))
+                .await;
+        }
     }
 
     // ==================================================== FPP MESSAGE HANDLING
@@ -2218,6 +2386,72 @@ impl HostSession {
     }
 
     fn set_capture(&self, capture: CaptureControl) -> Result<(), Refusal> {
+        if camera::is_camera(capture.screen_id) {
+            let id = capture.screen_id;
+            let allowed = self
+                .state
+                .lock()
+                .unwrap()
+                .grants
+                .iter()
+                .any(|g| g == caps::CAMERA);
+            if !allowed {
+                return Err((error_code::FORBIDDEN, "camera_not_allowed"));
+            }
+            if !capture.start {
+                let mut st = self.state.lock().unwrap();
+                if st.active_camera.as_ref().is_some_and(|c| c.display_id == id) {
+                    st.active_camera = None;
+                    st.capturing = false;
+                    let fps = st.settings.fps.clamp(15, 60);
+                    let bitrate = bitrate_for_quality(
+                        st.settings.quality(),
+                        st.settings.bitrate_kbps,
+                        self.media_cfg.default_bitrate_kbps,
+                    );
+                    st.active_fps = fps;
+                    st.active_bitrate_kbps = bitrate;
+                    st.capture_label = "wayland-screencopy".to_owned();
+                    self.force_idr.store(true, Ordering::Release);
+                }
+                return Ok(());
+            }
+            let cam = camera::find_camera(id).ok_or((error_code::NOT_FOUND, "not_found"))?;
+            if let Some(reason) = &cam.unavailable {
+                tracing::warn!(camera = %cam.name, %reason, "camera is unavailable");
+                return Err((error_code::UNAVAILABLE, "failed"));
+            }
+            let mut st = self.state.lock().unwrap();
+            let params = st.camera_params.get(&id).copied().unwrap_or_default();
+            let mode = effective_camera_mode(&cam, params).ok_or((error_code::UNAVAILABLE, "failed"))?;
+            let bitrate_kbps = params
+                .bitrate_kbps
+                .unwrap_or_else(|| camera::default_bitrate_kbps(mode.width, mode.height, mode.fps()))
+                .clamp(300, 20_000);
+            let display_id = camera::display_id(&cam.id);
+            tracing::info!(
+                session = %self.session_id,
+                camera = %cam.name,
+                width = mode.width,
+                height = mode.height,
+                fps = mode.fps(),
+                bitrate_kbps,
+                "participant camera starts"
+            );
+            st.active_camera = Some(ActiveCamera {
+                display_id,
+                camera_id: cam.id.clone(),
+                mode,
+                params,
+                bitrate_kbps,
+            });
+            st.capturing = true;
+            st.active_fps = mode.fps().clamp(15, 60);
+            st.active_bitrate_kbps = bitrate_kbps;
+            st.capture_label = "camera".to_owned();
+            self.force_idr.store(true, Ordering::Release);
+            return Ok(());
+        }
         let mut st = self.state.lock().unwrap();
         if !st.grants.iter().any(|g| g == caps::VIEW) {
             return Err((error_code::FORBIDDEN, "not_allowed"));
@@ -2225,11 +2459,143 @@ impl HostSession {
         if !matches!(capture.screen_id, -1 | 0) {
             return Err((error_code::BAD_REQUEST, "invalid"));
         }
-        st.capturing = capture.start;
         if capture.start {
+            st.active_camera = None;
+            let fps = st.settings.fps.clamp(15, 60);
+            let bitrate = bitrate_for_quality(
+                st.settings.quality(),
+                st.settings.bitrate_kbps,
+                self.media_cfg.default_bitrate_kbps,
+            );
+            st.active_fps = fps;
+            st.active_bitrate_kbps = bitrate;
+            st.capture_label = "wayland-screencopy".to_owned();
+            st.capturing = true;
             self.force_idr.store(true, Ordering::Release);
+        } else if st.active_camera.is_none() {
+            st.capturing = false;
         }
         Ok(())
+    }
+
+    async fn camera_request(
+        &self,
+        op: wire::CameraOp,
+    ) -> std::result::Result<wire::Cameras, Refusal> {
+        let allowed = self
+            .state
+            .lock()
+            .unwrap()
+            .grants
+            .iter()
+            .any(|g| g == caps::CAMERA);
+        if !allowed {
+            return Err((error_code::FORBIDDEN, "camera_not_allowed"));
+        }
+        match op {
+            wire::CameraOp::Params(set) => {
+                let params = set
+                    .params
+                    .ok_or((error_code::BAD_REQUEST, "invalid"))?;
+                let params = camera::Params::from_wire(&params);
+                let cam = camera::find_camera(set.camera).ok_or((error_code::NOT_FOUND, "not_found"))?;
+                let id = camera::display_id(&cam.id);
+                let mut st = self.state.lock().unwrap();
+                let before = st.camera_params.get(&id).copied().unwrap_or_default();
+                st.camera_params.insert(id, params);
+                let restart = camera_capture_key(&cam, before) != camera_capture_key(&cam, params);
+                if let Some(active) = st.active_camera.as_mut()
+                    && active.camera_id == cam.id
+                {
+                    if restart {
+                        if let Some(mode) = effective_camera_mode(&cam, params) {
+                            let bitrate = params
+                                .bitrate_kbps
+                                .unwrap_or_else(|| {
+                                    camera::default_bitrate_kbps(mode.width, mode.height, mode.fps())
+                                })
+                                .clamp(300, 20_000);
+                            active.mode = mode;
+                            active.params = params;
+                            active.bitrate_kbps = bitrate;
+                            let fps = mode.fps().clamp(15, 60);
+                            st.active_fps = fps;
+                            st.active_bitrate_kbps = bitrate;
+                            st.capture_label = "camera".to_owned();
+                            self.force_idr.store(true, Ordering::Release);
+                        }
+                    } else {
+                        active.params = params;
+                    }
+                }
+                self.force_idr.store(true, Ordering::Release);
+            }
+            wire::CameraOp::Reset(camera_id) => {
+                let cam = camera::find_camera(camera_id).ok_or((error_code::NOT_FOUND, "not_found"))?;
+                let id = camera::display_id(&cam.id);
+                let mut st = self.state.lock().unwrap();
+                let before = st.camera_params.remove(&id).unwrap_or_default();
+                let params = camera::Params::default();
+                let restart = camera_capture_key(&cam, before) != camera_capture_key(&cam, params);
+                if let Some(active) = st.active_camera.as_mut()
+                    && active.camera_id == cam.id
+                {
+                    if restart {
+                        if let Some(mode) = effective_camera_mode(&cam, params) {
+                            let bitrate = camera::default_bitrate_kbps(mode.width, mode.height, mode.fps())
+                                .clamp(300, 20_000);
+                            active.mode = mode;
+                            active.params = params;
+                            active.bitrate_kbps = bitrate;
+                            let fps = mode.fps().clamp(15, 60);
+                            st.active_fps = fps;
+                            st.active_bitrate_kbps = bitrate;
+                            st.capture_label = "camera".to_owned();
+                            self.force_idr.store(true, Ordering::Release);
+                        }
+                    } else {
+                        active.params = params;
+                    }
+                }
+            }
+            wire::CameraOp::Adjust(adjust) => {
+                if !(0..=12).contains(&adjust.control) {
+                    return Err((error_code::BAD_REQUEST, "invalid"));
+                }
+                let cam = camera::find_camera(adjust.camera).ok_or((error_code::NOT_FOUND, "not_found"))?;
+                if let Err(error) =
+                    camera::set_camera_control(&cam.id, adjust.control, adjust.value, adjust.auto)
+                {
+                    tracing::warn!(camera = %cam.name, error = %format!("{error:#}"), "camera adjustment failed");
+                    return Err((error_code::UNAVAILABLE, "failed"));
+                }
+            }
+        }
+        Ok(self.build_cameras_snapshot())
+    }
+
+    fn build_cameras_snapshot(&self) -> wire::Cameras {
+        let (allowed, custom, active) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.grants.iter().any(|g| g == caps::CAMERA),
+                st.camera_params.clone(),
+                st.active_camera.clone(),
+            )
+        };
+        if !allowed {
+            return wire::Cameras {
+                cameras: Vec::new(),
+            };
+        }
+        let cameras = camera::list_cameras()
+            .into_iter()
+            .map(|cam| {
+                let id = camera::display_id(&cam.id);
+                camera_info_wire(&cam, custom.get(&id), active.as_ref())
+            })
+            .collect();
+        wire::Cameras { cameras }
     }
 
     async fn handle_session_msg(&self, req_id: u32, msg: SessionMessage) {
@@ -2238,10 +2604,31 @@ impl HostSession {
         }
         let displays = || SessionBody::Displays(self.build_displays_snapshot());
         let stream = || SessionBody::Stream(self.build_stream_state_snapshot());
+        let mut refresh_displays = false;
+        let mut push_cameras = false;
         let result = match msg.body {
-            Some(SessionBody::Capture(capture)) => self.set_capture(capture).map(|_| displays()),
+            Some(SessionBody::Capture(capture)) => {
+                let is_cam = camera::is_camera(capture.screen_id);
+                match self.set_capture(capture) {
+                    Ok(()) => {
+                        push_cameras = is_cam;
+                        Ok(displays())
+                    }
+                    Err((code, reason)) => Err((code, reason)),
+                }
+            }
             Some(SessionBody::Display(req)) => self.configure_display(req).await.map(|_| displays()),
             Some(SessionBody::StreamRequest(req)) => self.configure_stream(req).map(|_| stream()),
+            Some(SessionBody::CameraRequest(req)) => match req.op {
+                Some(op) => match self.camera_request(op).await {
+                    Ok(cameras) => {
+                        refresh_displays = true;
+                        Ok(SessionBody::Cameras(cameras))
+                    }
+                    Err((code, reason)) => Err((code, reason)),
+                },
+                None => Err((error_code::BAD_REQUEST, "invalid")),
+            },
             Some(SessionBody::ControlTurn(turn)) => {
                 let frame = match self.control_turn(turn.take) {
                     Ok(()) => wire::encode_response(FrameType::Session, req_id, &SessionMessage { body: None }),
@@ -2256,10 +2643,18 @@ impl HostSession {
         };
         match result {
             Ok(body) => {
-                let refresh = matches!(body, SessionBody::Displays(_));
+                let refresh = matches!(body, SessionBody::Displays(_)) || refresh_displays;
                 let _ = self.send_state(req_id, body).await;
+                if refresh_displays {
+                    let _ = self.send_state(0, displays()).await;
+                }
                 if refresh {
                     let _ = self.send_state(0, stream()).await;
+                }
+                if push_cameras || refresh_displays {
+                    let _ = self
+                        .send_state(0, SessionBody::Cameras(self.build_cameras_snapshot()))
+                        .await;
                 }
             }
             Err((code, reason)) => {
@@ -2284,7 +2679,7 @@ impl HostSession {
                 && session_open
                 && st.screen_width != 0
                 && !st.initial_published
-                && st.grants.iter().any(|g| g == caps::VIEW)
+                && st.grants.iter().any(|g| g == caps::VIEW || g == caps::CAMERA)
         };
         if !ready {
             return;
@@ -2302,6 +2697,14 @@ impl HostSession {
             return;
         }
         if self.push_participants_checked().await.is_err() {
+            return;
+        }
+        if grants.iter().any(|g| g == caps::CAMERA)
+            && self
+                .send_state(0, SessionBody::Cameras(self.build_cameras_snapshot()))
+                .await
+                .is_err()
+        {
             return;
         }
 
@@ -2380,16 +2783,20 @@ impl HostSession {
     fn build_displays_snapshot(&self) -> Displays {
         let mut st = self.state.lock().unwrap();
         st.displays_rev += 1;
+        let camera_allowed = st.grants.iter().any(|g| g == caps::CAMERA);
+        let view_allowed = st.grants.iter().any(|g| g == caps::VIEW);
+        let active_camera = st.active_camera.clone();
+        let custom = st.camera_params.clone();
         let track = if st.capturing { 0 } else { -1 };
         let current = Size { width: st.screen_width, height: st.screen_height };
         let mut modes = vec![current];
         if self.media_cfg.headless {
             modes.extend(HEIGHTS.map(widescreen).into_iter().filter(|m| *m != current));
         }
-        Displays {
-            revision: st.displays_rev,
-            active: track,
-            displays: vec![Display {
+        let mut displays = Vec::new();
+        if self.incoming.purpose == Purpose::Desktop && view_allowed {
+            let desktop_track = if st.capturing && active_camera.is_none() { 0 } else { -1 };
+            displays.push(Display {
                 id: 0,
                 kind: DisplayKind::Fallback as i32,
                 name: format!(
@@ -2412,10 +2819,25 @@ impl HostSession {
                 } else {
                     vec![st.screen_scale]
                 },
-                track,
+                track: desktop_track,
                 mirror: false,
                 quarter_turns: 0,
-            }],
+            });
+        }
+        if camera_allowed {
+            for cam in camera::list_cameras() {
+                let id = camera::display_id(&cam.id);
+                displays.push(camera_display_wire(
+                    &cam,
+                    custom.get(&id),
+                    active_camera.as_ref(),
+                ));
+            }
+        }
+        Displays {
+            revision: st.displays_rev,
+            active: track,
+            displays,
         }
     }
 
@@ -2455,7 +2877,7 @@ impl HostSession {
         let tracks = if st.capturing {
             vec![TrackState {
                 track: 0,
-                screen: 0,
+                screen: st.active_camera.as_ref().map_or(0, |cam| cam.display_id),
                 codec: wire_codec,
                 chroma444: false,
                 hdr: false,
@@ -2503,6 +2925,70 @@ impl HostSession {
                 };
                 if release {
                     s.release_all_input();
+                }
+            }
+        });
+    }
+
+    fn spawn_camera_watch(self: &Arc<Self>) {
+        let s = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut last: Option<Vec<camera::Camera>> = None;
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(s) = s.upgrade() else { break };
+                if s.cancel.is_cancelled() {
+                    break;
+                }
+                let (published, allowed) = {
+                    let st = s.state.lock().unwrap();
+                    (
+                        st.initial_published,
+                        st.grants.iter().any(|g| g == caps::CAMERA),
+                    )
+                };
+                if !published || !allowed {
+                    last = None;
+                    continue;
+                }
+                let Ok(list) = tokio::task::spawn_blocking(camera::list_cameras).await else {
+                    continue;
+                };
+                if last.as_ref() == Some(&list) {
+                    continue;
+                }
+                last = Some(list.clone());
+                let mut stopped = false;
+                {
+                    let mut st = s.state.lock().unwrap();
+                    if let Some(active) = &st.active_camera {
+                        let still_ok = list
+                            .iter()
+                            .any(|c| c.id == active.camera_id && c.unavailable.is_none());
+                        if !still_ok {
+                            tracing::warn!(
+                                session = %s.session_id,
+                                camera = %active.camera_id,
+                                "active camera became unavailable; stopping capture"
+                            );
+                            st.active_camera = None;
+                            st.capturing = false;
+                            st.capture_label = "wayland-screencopy".to_owned();
+                            s.force_idr.store(true, Ordering::Release);
+                            stopped = true;
+                        }
+                    }
+                }
+                let _ = s
+                    .send_state(0, SessionBody::Displays(s.build_displays_snapshot()))
+                    .await;
+                let _ = s
+                    .send_state(0, SessionBody::Cameras(s.build_cameras_snapshot()))
+                    .await;
+                if stopped {
+                    let _ = s
+                        .send_state(0, SessionBody::Stream(s.build_stream_state_snapshot()))
+                        .await;
                 }
             }
         });
@@ -2794,6 +3280,8 @@ impl HostSession {
             let mut encoded_frames: u64 = 0;
             let mut consecutive_errors: u32 = 0;
             let mut capture_mode = None;
+            let mut camera_source: Option<camera::CameraSource> = None;
+            let mut camera_source_key: Option<(i32, camera::Mode)> = None;
             let mut next_pace_at = Instant::now();
 
             while !s.cancel.is_cancelled() && !s.capture_cancel.load(Ordering::Acquire) {
@@ -2857,7 +3345,16 @@ impl HostSession {
                     continue;
                 }
 
-                let (capturing, codec, max_dec, fps, bitrate_kbps, settings, overlay_cursor) = {
+                let (
+                    capturing,
+                    codec,
+                    max_dec,
+                    base_fps,
+                    base_bitrate_kbps,
+                    settings,
+                    overlay_cursor,
+                    active_camera,
+                ) = {
                     let st = s.state.lock().unwrap();
                     (
                         st.capturing,
@@ -2869,16 +3366,31 @@ impl HostSession {
                         // In active Control mode, the Farwing client draws its own zero-latency
                         // local cursor; only composite the host cursor when watching.
                         st.settings.cursor && !st.controlling,
+                        st.active_camera.clone(),
                     )
                 };
 
                 if !capturing {
+                    camera_source = None;
+                    camera_source_key = None;
                     wl.discard_prefetch();
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
 
-                let (out_w, out_h) = target_size_for_settings((output.0, output.1), max_dec, &settings);
+                let (out_w, out_h, fps, bitrate_kbps) = if let Some(cam) = &active_camera {
+                    // Camera mode: encoder size and rate follow the camera mode
+                    // (no desktop quality downscaling, camera-design.md §7).
+                    (
+                        cam.mode.width,
+                        cam.mode.height,
+                        cam.mode.fps().clamp(15, 60),
+                        cam.bitrate_kbps,
+                    )
+                } else {
+                    let (w, h) = target_size_for_settings((output.0, output.1), max_dec, &settings);
+                    (w, h, base_fps, base_bitrate_kbps)
+                };
                 let need_recreate = encoder.as_ref().is_none_or(|e| {
                     e.codec != codec || e.width != out_w || e.height != out_h
                 });
@@ -2944,7 +3456,7 @@ impl HostSession {
                 // When target fps is below the Wayland output refresh rate (e.g. 30fps on 60Hz),
                 // pace cleanly on a drift-free deadline. When fps >= output refresh (e.g. 60fps on
                 // 60Hz), let wlr-screencopy's compositor frame clock pace without extra sleep jitter.
-                if fps < output.2 {
+                if active_camera.is_none() && fps < output.2 {
                     let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps));
                     let now = Instant::now();
                     if now < next_pace_at {
@@ -2959,114 +3471,229 @@ impl HostSession {
                 let epoch = frame_counter.epoch();
                 let action = recovery_state.plan(&feedback, epoch, supports_ltr, force_idr);
                 let control = RecoverySenderState::frame_control(action, supports_ltr);
-                let urgent = control.keyframe || control.use_ltr.is_some();
 
-                // Steady-state streaming uses damage-aware double-buffered prefetch:
-                // - Active motion completes on every 60Hz compositor commit with zero discarded frames.
-                // - Static desktop waits cleanly up to 100ms with zero GPU/VENC waste.
-                // - Keyframe/recovery requests or mode changes take an immediate copy so recovery never stalls.
-                let key = (output, overlay_cursor);
-                let damage_wait = if urgent || capture_mode != Some(key) {
-                    None
-                } else {
-                    Some(Duration::from_millis(100))
-                };
-                let captured = wl.capture_frame_with_damage(
-                    overlay_cursor,
-                    &s.capture_cancel,
-                    damage_wait,
-                );
-                let (used_dmabuf, encoded, control_applied) = match captured {
-                    Ok(Some(CapturedFrame::DmaBuf {
-                        fd,
-                        slot,
-                        width,
-                        height,
-                        stride,
-                        format,
-                        y_invert,
-                    })) => {
-                        capture_mode = Some(key);
-                        // Overlap next frame's damage-aware Wayland capture on the alternate slot
-                        // while RKMPP encodes the current slot.
-                        if fps >= output.2
-                            && let Err(error) = wl.prefetch_next(
-                                overlay_cursor,
-                                &s.capture_cancel,
-                                slot,
-                                Some(Duration::from_millis(100)),
-                            )
-                        {
-                            tracing::debug!(%error, "Wayland prefetch skipped");
+                let (used_dmabuf, encoded, control_applied, camera_label) =
+                    if let Some(cam) = active_camera.as_ref() {
+                        capture_mode = None;
+                        let cam_key = (cam.display_id, cam.mode);
+                        if camera_source_key != Some(cam_key) {
+                            camera_source = None;
+                            camera_source_key = None;
+                            match camera::CameraSource::open(&cam.camera_id, cam.mode) {
+                                Ok(source) => {
+                                    tracing::info!(
+                                        session = %s.session_id,
+                                        camera = %cam.camera_id,
+                                        width = cam.mode.width,
+                                        height = cam.mode.height,
+                                        fps = cam.mode.fps(),
+                                        label = source.label(),
+                                        dmabuf = enc.supports_bgr3_dmabuf(),
+                                        "camera capture initialized"
+                                    );
+                                    camera_source = Some(source);
+                                    camera_source_key = Some(cam_key);
+                                }
+                                Err(error) => {
+                                    consecutive_errors += 1;
+                                    tracing::warn!(
+                                        session = %s.session_id,
+                                        error = %format!("{error:#}"),
+                                        consecutive_errors,
+                                        "camera capture open failed"
+                                    );
+                                    std::thread::sleep(Duration::from_millis(100));
+                                    continue;
+                                }
+                            }
                         }
-                        (
-                            true,
-                            enc.pipeline_dmabuf(fd, width, height, stride, format, y_invert, control),
-                            true,
-                        )
-                    }
-                    Ok(Some(CapturedFrame::Shm {
-                        data,
-                        width,
-                        height,
-                        stride,
-                        format,
-                        y_invert,
-                    })) => {
-                        capture_mode = Some(key);
-                        (
-                            false,
-                            enc.encode_shm(
+                        let source = camera_source.as_mut().unwrap();
+                        let allow_dmabuf = enc.supports_bgr3_dmabuf();
+                        let mut encoded_result: Option<
+                            Result<Option<crate::encoder::EncodedFrame>>,
+                        > = None;
+                        let read = source.read_frame_with(
+                            Duration::from_millis(150),
+                            &s.capture_cancel,
+                            allow_dmabuf,
+                            |view| {
+                                encoded_result = Some(match view {
+                                    camera::CameraFrameView::Bgr3Dmabuf {
+                                        fd,
+                                        width,
+                                        height,
+                                        stride,
+                                    } => enc.encode_bgr3_dmabuf(fd, width, height, stride, control),
+                                    camera::CameraFrameView::Bgra(frame) => enc.encode_shm(
+                                        &frame.bgra,
+                                        frame.width,
+                                        frame.height,
+                                        frame.width * 4,
+                                        camera::FRAME_PIXEL_FORMAT,
+                                        false,
+                                        control,
+                                        &s.capture_cancel,
+                                    ),
+                                });
+                                Ok(())
+                            },
+                        );
+                        match read {
+                            Ok(true) => {
+                                consecutive_errors = 0;
+                                let label = source.label();
+                                let encoded = encoded_result.unwrap_or_else(|| {
+                                    Err(anyhow::anyhow!(
+                                        "camera callback produced no frame"
+                                    ))
+                                });
+                                (false, encoded, true, Some(label))
+                            }
+                            Ok(false) => {
+                                if s.cancel.is_cancelled()
+                                    || s.capture_cancel.load(Ordering::Acquire)
+                                {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(5));
+                                continue;
+                            }
+                            Err(error) => {
+                                if s.cancel.is_cancelled()
+                                    || s.capture_cancel.load(Ordering::Acquire)
+                                {
+                                    break;
+                                }
+                                consecutive_errors += 1;
+                                tracing::debug!(
+                                    session = %s.session_id,
+                                    error = %error,
+                                    consecutive_errors,
+                                    "camera frame skipped"
+                                );
+                                std::thread::sleep(Duration::from_millis(50));
+                                continue;
+                            }
+                        }
+                    } else {
+                        camera_source = None;
+                        camera_source_key = None;
+                        let urgent = control.keyframe || control.use_ltr.is_some();
+                        // Steady-state streaming uses damage-aware double-buffered prefetch:
+                        // - Active motion completes on every 60Hz compositor commit with zero discarded frames.
+                        // - Static desktop waits cleanly up to 100ms with zero GPU/VENC waste.
+                        // - Keyframe/recovery requests or mode changes take an immediate copy so recovery never stalls.
+                        let key = (output, overlay_cursor);
+                        let damage_wait = if urgent || capture_mode != Some(key) {
+                            None
+                        } else {
+                            Some(Duration::from_millis(100))
+                        };
+                        let captured = wl.capture_frame_with_damage(
+                            overlay_cursor,
+                            &s.capture_cancel,
+                            damage_wait,
+                        );
+                        match captured {
+                            Ok(Some(CapturedFrame::DmaBuf {
+                                fd,
+                                slot,
+                                width,
+                                height,
+                                stride,
+                                format,
+                                y_invert,
+                            })) => {
+                                capture_mode = Some(key);
+                                // Overlap next frame's damage-aware Wayland capture on the alternate slot
+                                // while RKMPP encodes the current slot.
+                                if fps >= output.2
+                                    && let Err(error) = wl.prefetch_next(
+                                        overlay_cursor,
+                                        &s.capture_cancel,
+                                        slot,
+                                        Some(Duration::from_millis(100)),
+                                    )
+                                {
+                                    tracing::debug!(%error, "Wayland prefetch skipped");
+                                }
+                                (
+                                    true,
+                                    enc.pipeline_dmabuf(
+                                        fd, width, height, stride, format, y_invert, control,
+                                    ),
+                                    true,
+                                    None,
+                                )
+                            }
+                            Ok(Some(CapturedFrame::Shm {
                                 data,
                                 width,
                                 height,
                                 stride,
                                 format,
                                 y_invert,
-                                control,
-                                &s.capture_cancel,
-                            ),
-                            true,
-                        )
-                    }
-                    Ok(None) => {
-                        if let Some(frame) = enc.flush_pending().transpose() {
-                            (wl.using_dmabuf(), frame.map(Some), false)
-                        } else {
-                            consecutive_errors = 0;
-                            continue;
-                        }
-                    }
-                    Err(e) => {
-                        if s.cancel.is_cancelled() || s.capture_cancel.load(Ordering::Acquire) {
-                            break;
-                        }
-                        consecutive_errors += 1;
-                        tracing::debug!(error = %e, consecutive_errors, "screencopy frame skipped");
-                        if consecutive_errors >= 30 {
-                            tracing::error!(session = %s.session_id, "Wayland capture failed persistently; ending session");
-                            let _ = s.signal_tx.send(SignalOut::Ended {
-                                session_id: s.session_id.clone(),
-                                reason: "media_failed".to_owned(),
-                            });
-                            s.cancel.cancel();
-                            break;
-                        }
-                        if force_idr {
-                            match enc.reencode_last(true) {
-                                Ok(Some(f)) => (wl.using_dmabuf(), Ok(Some(f)), false),
-                                _ => {
-                                    s.force_idr.store(true, Ordering::Release);
+                            })) => {
+                                capture_mode = Some(key);
+                                (
+                                    false,
+                                    enc.encode_shm(
+                                        data,
+                                        width,
+                                        height,
+                                        stride,
+                                        format,
+                                        y_invert,
+                                        control,
+                                        &s.capture_cancel,
+                                    ),
+                                    true,
+                                    None,
+                                )
+                            }
+                            Ok(None) => {
+                                if let Some(frame) = enc.flush_pending().transpose() {
+                                    (wl.using_dmabuf(), frame.map(Some), false, None)
+                                } else {
+                                    consecutive_errors = 0;
+                                    continue;
+                                }
+                            }
+                            Err(e) => {
+                                if s.cancel.is_cancelled()
+                                    || s.capture_cancel.load(Ordering::Acquire)
+                                {
+                                    break;
+                                }
+                                consecutive_errors += 1;
+                                tracing::debug!(error = %e, consecutive_errors, "screencopy frame skipped");
+                                if consecutive_errors >= 30 {
+                                    tracing::error!(session = %s.session_id, "Wayland capture failed persistently; ending session");
+                                    let _ = s.signal_tx.send(SignalOut::Ended {
+                                        session_id: s.session_id.clone(),
+                                        reason: "media_failed".to_owned(),
+                                    });
+                                    s.cancel.cancel();
+                                    break;
+                                }
+                                if force_idr {
+                                    match enc.reencode_last(true) {
+                                        Ok(Some(f)) => {
+                                            (wl.using_dmabuf(), Ok(Some(f)), false, None)
+                                        }
+                                        _ => {
+                                            s.force_idr.store(true, Ordering::Release);
+                                            std::thread::sleep(Duration::from_millis(16));
+                                            continue;
+                                        }
+                                    }
+                                } else {
                                     std::thread::sleep(Duration::from_millis(16));
                                     continue;
                                 }
                             }
-                        } else {
-                            std::thread::sleep(Duration::from_millis(16));
-                            continue;
                         }
-                    }
-                };
+                    };
 
                 let encoded = match encoded {
                     Ok(None) => {
@@ -3099,7 +3726,9 @@ impl HostSession {
                 };
 
                 // Record real observed capture mode into StreamState label.
-                let actual_label = if used_dmabuf {
+                let actual_label = if let Some(label) = camera_label {
+                    label
+                } else if used_dmabuf {
                     "wayland-dmabuf"
                 } else {
                     "wayland-shm"
@@ -3313,6 +3942,196 @@ mod recovery_tests {
         let fallback = state.commit(&mut counter, action, true, false, false);
         assert_eq!(fallback.flags, 0);
         assert_eq!(state.last_recovery_request, 0);
+    }
+}
+
+#[cfg(test)]
+mod camera_session_tests {
+    use super::*;
+    use farwing_protocol::realtime::{ControllerInfo, RelayAccess};
+
+    fn incoming(purpose: Purpose, grants: &[&str]) -> SessionIncoming {
+        SessionIncoming {
+            participant_id: "participant".into(),
+            attempt_id: "attempt".into(),
+            visit: String::new(),
+            purpose,
+            relation: Relation::Own,
+            grants: grants.iter().map(|g| (*g).to_owned()).collect(),
+            controller: ControllerInfo {
+                device_id: "device".into(),
+                alias: "Controller".into(),
+                user_id: String::new(),
+                username: "user".into(),
+                nickname: "Nick".into(),
+                platform: farwing_protocol::Platform::Windows,
+                version: "test".into(),
+                public_key: "key".into(),
+                caps_limit: None,
+            },
+            options: Default::default(),
+            ice_servers: Vec::new(),
+            force_relay: false,
+            relay: RelayAccess {
+                allowed: true,
+                reason: None,
+            },
+            forward: false,
+            budget_kbps: 0,
+        }
+    }
+
+    #[test]
+    fn session_admission_separates_desktop_and_camera_purposes() {
+        assert!(check_session_admission(&incoming(Purpose::Desktop, &["view"])).is_ok());
+        assert!(check_session_admission(&incoming(Purpose::Camera, &["camera"])).is_ok());
+        assert!(
+            check_session_admission(&incoming(Purpose::Camera, &[])).is_err(),
+            "a camera session needs the camera grant"
+        );
+        assert!(
+            check_session_admission(&incoming(Purpose::Desktop, &["camera"])).is_err(),
+            "a desktop session needs view, not camera"
+        );
+        assert!(
+            check_session_admission(&incoming(Purpose::Files, &["files"])).is_err(),
+            "other purposes are not hosted"
+        );
+
+        let mut camera = incoming(Purpose::Camera, &["camera", "listen", "unknown"]);
+        camera.controller.caps_limit = Some(vec!["camera".into(), "listen".into()]);
+        let effective = compute_effective_grants(&camera, &camera.grants);
+        assert_eq!(effective, vec!["camera".to_owned()]);
+        camera.controller.caps_limit = Some(vec!["listen".into()]);
+        assert!(check_session_admission(&camera).is_err());
+    }
+
+    #[test]
+    fn camera_info_and_displays_follow_owner_custom_and_running_params() {
+        let mode720 = camera::Mode {
+            width: 1280,
+            height: 720,
+            fps_numerator: 30,
+            fps_denominator: 1,
+            format: camera::Format::Yuy2,
+        };
+        let mode1080 = camera::Mode {
+            width: 1920,
+            height: 1080,
+            fps_numerator: 30,
+            fps_denominator: 1,
+            format: camera::Format::Nv12,
+        };
+        let cam = camera::Camera {
+            id: "/dev/video-test".into(),
+            name: "Test Camera".into(),
+            modes: vec![mode1080, mode720],
+            unavailable: None,
+            controls: vec![camera::ControlState {
+                kind: 0,
+                minimum: 0,
+                maximum: 255,
+                step: 1,
+                default_value: 128,
+                value: 140,
+                can_auto: true,
+                auto_mode: false,
+            }],
+        };
+        let display_id = camera::display_id(&cam.id);
+        let params = camera::Params {
+            mode: Some(mode720),
+            matrix: Some(camera::Matrix::Bt709),
+            full_range: Some(false),
+            bitrate_kbps: Some(3000),
+            mirror: true,
+            quarter_turns: 1,
+        };
+        let active = ActiveCamera {
+            display_id,
+            camera_id: cam.id.clone(),
+            mode: mode720,
+            params,
+            bitrate_kbps: 3000,
+        };
+
+        let info = camera_info_wire(&cam, Some(&params), Some(&active));
+        assert_eq!(info.id, display_id);
+        assert!(camera::is_camera(info.id));
+        assert_eq!(info.unavailable, "");
+        assert_eq!(info.modes.len(), 2);
+        assert_eq!(info.owner.unwrap().mode.unwrap().width, 1920);
+        assert_eq!(info.custom.unwrap().bitrate_kbps, 3000);
+        let running = info.running.unwrap();
+        assert_eq!(running.mode.unwrap().width, 1280);
+        assert_eq!(running.mode.unwrap().format, 1);
+        assert_eq!(running.bitrate_kbps, 3000);
+        assert!(running.mirror && running.quarter_turns == 1);
+        assert_eq!(running.matrix, 2);
+        assert_eq!(running.range, 1);
+        assert_eq!(info.controls.len(), 1);
+        assert_eq!(info.controls[0].value, 140);
+        assert!(info.controls[0].can_auto);
+
+        let display = camera_display_wire(&cam, Some(&params), Some(&active));
+        assert_eq!(display.kind, DisplayKind::Camera as i32);
+        assert_eq!((display.width, display.height, display.refresh_hz), (1280, 720, 30));
+        assert_eq!(display.track, 0);
+        assert!(display.mirror && display.quarter_turns == 1);
+
+        let idle = camera_display_wire(&cam, None, None);
+        assert_eq!((idle.width, idle.height, idle.refresh_hz), (1920, 1080, 30));
+        assert_eq!(idle.track, -1);
+        assert!(!idle.mirror && idle.quarter_turns == 0);
+
+        // Another camera's running state never claims this camera's track.
+        let other = ActiveCamera {
+            display_id: display_id,
+            camera_id: "/dev/video-other".into(),
+            ..active
+        };
+        assert_eq!(camera_display_wire(&cam, None, Some(&other)).track, -1);
+        assert!(camera_info_wire(&cam, None, Some(&other)).running.is_none());
+
+        // Capture restarts only for capture-affecting fields, not mirroring.
+        let base = camera::Params {
+            mode: Some(mode720),
+            ..Default::default()
+        };
+        let mirror_only = camera::Params {
+            mirror: true,
+            quarter_turns: 2,
+            ..base
+        };
+        assert_eq!(
+            camera_capture_key(&cam, base),
+            camera_capture_key(&cam, mirror_only)
+        );
+        let unsupported = camera::Params {
+            mode: Some(camera::Mode {
+                width: 640,
+                height: 480,
+                fps_numerator: 15,
+                fps_denominator: 1,
+                format: camera::Format::Nv12,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_camera_mode(&cam, unsupported).map(|m| (m.width, m.height)),
+            Some((1920, 1080)),
+            "an unsupported custom mode falls back to the owner default"
+        );
+        assert_ne!(
+            camera_capture_key(&cam, base),
+            camera_capture_key(
+                &cam,
+                camera::Params {
+                    bitrate_kbps: Some(4000),
+                    ..base
+                }
+            )
+        );
     }
 }
 

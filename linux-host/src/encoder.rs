@@ -384,6 +384,39 @@ impl VideoEncoder {
         }
     }
 
+    pub fn supports_bgr3_dmabuf(&self) -> bool {
+        match &self.backend {
+            #[cfg(rk3588)]
+            Backend::Rk(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Encode a V4L2 BGR24 (BGR3) DMA-BUF directly through RGA -> RKMPP.
+    pub fn encode_bgr3_dmabuf(
+        &mut self,
+        src_fd: i32,
+        src_w: u32,
+        src_h: u32,
+        src_stride_bytes: u32,
+        control: FrameControl,
+    ) -> Result<Option<EncodedFrame>> {
+        match &mut self.backend {
+            #[cfg(rk3588)]
+            Backend::Rk(rk) => Ok(Some(rk.encode_bgr3_dmabuf(
+                src_fd,
+                src_w,
+                src_h,
+                src_stride_bytes,
+                control,
+            )?)),
+            _ => {
+                let _ = (src_fd, src_w, src_h, src_stride_bytes, control);
+                bail!("BGR3 DMA-BUF encoding is only available on the RK3588 hardware backend")
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn encode_shm(
         &mut self,

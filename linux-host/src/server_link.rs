@@ -235,7 +235,7 @@ impl ServerApi {
             power: true,
             wol: false,
             assist: false,
-            camera: false,
+            camera: true,
             listen: false,
             max_participants: 1,
         }
@@ -493,7 +493,7 @@ async fn run_presence_once(
         tracing::warn!(error = %format!("{error:#}"), "device init failed");
     }
     match api.update_policy(&account.access_token).await {
-        Ok(()) => tracing::info!("device policy updated (control, files, ports, power)"),
+        Ok(()) => tracing::info!("device policy updated (control, files, ports, power, camera)"),
         Err(error) => tracing::warn!(error = %format!("{error:#}"), "device policy update failed"),
     }
     if let Err(error) = api.refresh_access_caches(&account.access_token).await {

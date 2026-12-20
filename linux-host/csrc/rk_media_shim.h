@@ -58,6 +58,15 @@ int rk_enc_pipeline_dmabuf(RkEncoder *enc, int src_fd,
                            int mark_ltr, int use_ltr,
                            RkEncodedPacket *out_pkt);
 
+/* Camera/HDMI-RX path: BGR24 (V4L2 BGR3) packed DMA-BUF converted by RGA
+ * directly into the internal NV12 MppBuffer -> RKMPP encode. Synchronous:
+ * the caller may return/requeue the source V4L2 buffer afterwards.
+ */
+int rk_enc_encode_bgr3_dmabuf(RkEncoder *enc, int src_fd,
+                              uint32_t src_w, uint32_t src_h, uint32_t src_stride_bytes,
+                              int force_idr, int mark_ltr, int use_ltr,
+                              RkEncodedPacket *out_pkt);
+
 /* SHM path: convert/scale host memory pointer via RGA3 -> internal NV12 MppBuffer -> RKMPP encode.
  * Falls back to CPU BGRA/RGBA->NV12 if RGA rejects unaligned virtual address.
  */
