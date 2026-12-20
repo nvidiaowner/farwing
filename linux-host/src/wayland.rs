@@ -18,7 +18,7 @@ use gbm::{BufferObject, BufferObjectFlags, Device as GbmDevice};
 use memmap2::MmapMut;
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
+use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
     wl_buffer, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
 };
@@ -1441,8 +1442,8 @@ impl WaylandBackend {
                         if !self.held_buttons.insert(evbtn) {
                             return;
                         }
-                    } else {
-                        self.held_buttons.remove(&evbtn);
+                    } else if !self.held_buttons.remove(&evbtn) {
+                        return;
                     }
                     let state = if down {
                         wl_pointer::ButtonState::Pressed
@@ -1502,9 +1503,47 @@ impl WaylandBackend {
     }
 
     pub fn flush(&mut self) -> Result<()> {
+        if let Some(guard) = self.queue.prepare_read() {
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(ref e)) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
         self.queue.dispatch_pending(&mut self.state)?;
-        self.conn.flush()?;
-        Ok(())
+        match self.conn.flush() {
+            Ok(()) => Ok(()),
+            // A non-blocking Wayland socket can temporarily report EAGAIN when the
+            // compositor has not drained its receive queue yet. The queued requests
+            // stay buffered in libwayland and are sent by a later flush; treating
+            // EAGAIN as fatal used to stop the input worker permanently (and drop
+            // pending button releases, leaking Wayfire's pressed-button count).
+            Err(WaylandError::Io(ref e)) if e.kind() == ErrorKind::WouldBlock => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn flush_until_sent(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.conn.flush() {
+                Ok(()) => break,
+                Err(WaylandError::Io(ref e))
+                    if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -1515,7 +1554,7 @@ pub fn spawn_input_worker(
     rx: std_mpsc::Receiver<InputCommand>,
     ready: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
+    let run = move || {
         let mut backend = match WaylandBackend::connect(&render_node) {
             Ok(b) => {
                 ready.store(b.vptr.is_some() || b.vkbd.is_some(), Ordering::Release);
@@ -1538,6 +1577,10 @@ pub fn spawn_input_worker(
             }
         }
         backend.apply_input(InputCommand::ReleaseAll);
-        let _ = backend.flush();
-    })
+        backend.flush_until_sent(Duration::from_millis(50));
+    };
+    std::thread::Builder::new()
+        .name("farwing-wl-input".into())
+        .spawn(run)
+        .expect("spawn farwing-wl-input thread")
 }
