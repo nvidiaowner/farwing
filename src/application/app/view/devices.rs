@@ -33,6 +33,7 @@ enum Action {
     Details,
     Connect { view_only: bool },
     Audio,
+    Tool(super::port_mapping::DeviceTool),
 }
 
 impl DeviceCenterApp {
@@ -133,11 +134,24 @@ impl DeviceCenterApp {
                     },
                 );
             }
+            let controller = self
+                .devices
+                .as_ref()
+                .map(|list| list.current_device.device_id.as_str())
+                .unwrap_or_default();
+            let logout = self.logout_pending;
             for entry in &rows {
                 let selected = self.selected_device_id.as_deref() == Some(&entry.device.device_id);
                 if let Some(action) = ui
                     .push_id(&entry.device.device_id, |ui| {
-                        own_row(ui, entry, selected, &mut self.center_ui.wallpapers)
+                        own_row(
+                            ui,
+                            entry,
+                            selected,
+                            controller,
+                            logout,
+                            &mut self.center_ui.wallpapers,
+                        )
                     })
                     .inner
                 {
@@ -162,6 +176,7 @@ impl DeviceCenterApp {
                     self.selected_device_id = Some(id);
                     self.start_viewer_mode(true, true);
                 }
+                Action::Tool(tool) => self.open_tool(id, tool),
             }
         }
     }
@@ -278,6 +293,8 @@ fn own_row(
     ui: &mut egui::Ui,
     entry: &Entry,
     selected: bool,
+    controller: &str,
+    logout: bool,
     wallpapers: &mut crate::application::wallpaper::Wallpapers,
 ) -> Option<Action> {
     let device = &entry.device;
@@ -330,6 +347,16 @@ fn own_row(
                 }
                 if audio.clicked() {
                     action = Some(Action::Audio);
+                }
+            }
+            if device.platform.is_desktop() && !controller.is_empty() {
+                for tool in [
+                    super::port_mapping::DeviceTool::Ports,
+                    super::port_mapping::DeviceTool::Files,
+                ] {
+                    if tool.button(ui, device, controller, logout, None) {
+                        action = Some(Action::Tool(tool));
+                    }
                 }
             }
             if ui

@@ -80,6 +80,7 @@ fn person_card(
 /// What was asked for one of a friend's devices.
 pub(super) enum DeviceAction {
     Connect { view_only: bool },
+    Tool(super::port_mapping::DeviceTool),
     Details,
 }
 
@@ -402,6 +403,7 @@ impl DeviceCenterApp {
                 self.selected_device_id = Some(id);
                 self.start_viewer_mode(view_only, false);
             }
+            Some((id, DeviceAction::Tool(tool))) => self.open_tool(id, tool),
             Some((id, DeviceAction::Details)) => self.open_details(id),
             None => {}
         }

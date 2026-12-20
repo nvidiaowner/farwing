@@ -5,7 +5,6 @@ pub mod viewer;
 
 use super::MAX_CUSTOM_BITRATE_MBPS;
 use super::display::RemoteScreen;
-use crate::features::remote_input::MouseMode;
 use crate::i18n::t;
 use crate::media::{ConnectionMediaProfile, FrameRateChoice, LocalDisplayInfo};
 use farwing_protocol::session::{self, ConnectOptions, Decoder, LocalDisplay, StreamSettings};
@@ -206,8 +205,8 @@ pub fn connect_options(
         settings: preferences.settings,
         display: profile.local_display,
         codec: profile.codec.preferred(),
-        // The host draws the cursor unless this viewer controls with a local or smart pointer.
-        cursor: !device.control_enabled || device.mouse_mode == MouseMode::Remote,
+        // Keep the host cursor until this viewer is ready to draw its own.
+        cursor: true,
         weak_network: device.weak_network,
         cinema: device.cinema,
     }
@@ -228,6 +227,7 @@ pub fn connect_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::features::remote_input::MouseMode;
     use crate::features::viewing_settings::DevicePreferences;
     use crate::media::ConnectionMediaOptions;
 
@@ -258,7 +258,7 @@ mod tests {
         };
         let offer = connect_options(&[decoder], profile, preferences, true, true);
         let stream = offer.stream.unwrap();
-        assert!(offer.e2ee_only && stream.hdr && stream.cinema && !stream.cursor);
+        assert!(offer.e2ee_only && stream.hdr && stream.cinema && stream.cursor);
         assert_eq!(stream.bitrate_kbps, 45_000);
         assert_eq!(stream.resolution_height, Some(1440));
         assert_eq!(offer.display.unwrap().width, profile.local_display.width);

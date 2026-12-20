@@ -168,21 +168,17 @@ pub(crate) struct App {
     pub cant_reach_service: &'static str,
 
     // Being accessed
-    /// Participant count, first names
-    pub several_accessing: fn(usize, &[String]) -> String,
+    pub being_controlled: &'static str,
+    pub disconnect_remote: &'static str,
+    pub disconnect_all: &'static str,
+    pub several_accessing: fn(usize) -> String,
     /// Duration
     pub connected_for: fn(&str) -> String,
     pub previously_connected_for: fn(&str) -> String,
     pub connected: &'static str,
-    pub visitor_accessing: &'static str,
     pub being_accessed: &'static str,
     pub confirming_host: &'static str,
     pub connection_lost: &'static str,
-    pub kind_visitor: &'static str,
-    pub kind_friend_device: &'static str,
-    pub kind_trusted_device: &'static str,
-    pub kind_share: &'static str,
-    pub kind_own_device: &'static str,
     pub remote_device: &'static str,
     /// Last digits of the device ID
     pub device_short: fn(&str) -> String,
@@ -473,26 +469,16 @@ pub(crate) const ZH_CN: App = App {
     service_not_ready: "后台服务未就绪",
     cant_reach_service: "无法连接后台服务",
 
-    several_accessing: |count, names| {
-        let shown: Vec<&str> = names.iter().take(2).map(String::as_str).collect();
-        format!(
-            "{count} 人正在访问 · {}{}",
-            shown.join("、"),
-            if count > 2 { " 等" } else { "" }
-        )
-    },
+    being_controlled: "本机被控中",
+    disconnect_remote: "断开远控",
+    disconnect_all: "断开所有远控",
+    several_accessing: |count| format!("{count} 台设备已连接"),
     connected_for: |duration| format!("已连接 {duration}"),
     previously_connected_for: |duration| format!("此前已连接 {duration}"),
     connected: "已连接",
-    visitor_accessing: "访客正在访问",
-    being_accessed: "正在被远程访问",
+    being_accessed: "本机正被远程访问",
     confirming_host: "正在确认被控状态",
     connection_lost: "连接已中断",
-    kind_visitor: "访客",
-    kind_friend_device: "好友设备",
-    kind_trusted_device: "受信任设备",
-    kind_share: "共享屏幕的观众",
-    kind_own_device: "自有设备",
     remote_device: "远程设备",
     device_short: |id| format!("设备 {id}"),
     relation_own: "本账号",
@@ -764,26 +750,16 @@ pub(crate) const EN: App = App {
     service_not_ready: "Background service not ready",
     cant_reach_service: "Can't reach the background service",
 
-    several_accessing: |count, names| {
-        let shown: Vec<&str> = names.iter().take(2).map(String::as_str).collect();
-        format!(
-            "{count} people connected · {}{}",
-            shown.join(", "),
-            if count > 2 { " and others" } else { "" }
-        )
-    },
+    being_controlled: "This device is being controlled",
+    disconnect_remote: "Disconnect",
+    disconnect_all: "Disconnect all",
+    several_accessing: |count| format!("{count} devices connected"),
     connected_for: |duration| format!("Connected {duration}"),
     previously_connected_for: |duration| format!("Was connected {duration}"),
     connected: "Connected",
-    visitor_accessing: "A visitor is connected",
     being_accessed: "Remote access in progress",
     confirming_host: "Confirming host status",
     connection_lost: "Connection lost",
-    kind_visitor: "Visitor",
-    kind_friend_device: "Friend's device",
-    kind_trusted_device: "Trusted device",
-    kind_share: "Watching your share",
-    kind_own_device: "Own device",
     remote_device: "Remote device",
     device_short: |id| format!("Device {id}"),
     relation_own: "Same account",

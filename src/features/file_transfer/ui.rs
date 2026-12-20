@@ -2,11 +2,11 @@ use super::{model::FileEntry, service::*};
 use crate::ui::{controls, theme, window_manager};
 use crate::i18n::t;
 use anyhow::Result;
-use egui::{RichText, vec2};
+use egui::vec2;
 use std::sync::Arc;
 mod browser;
 mod queue;
-use crate::ui::controls::files::{self, Icon};
+use crate::ui::controls::files;
 use browser::Pane;
 
 pub(crate) fn open(
@@ -53,38 +53,36 @@ pub(crate) fn open_for_paste(
             theme::configure(ctx);
             let _enter = runtime.enter();
             let previous = handle.snapshot();
-            let home = super::storage::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| ":/".into());
             let local = if let Some((local, _)) = &folders {
                 local.clone()
-            } else if !previous.local.path.is_empty() {
-                previous.local.path.clone()
-            } else if std::path::Path::new(&home).is_dir() {
-                home
+            } else if previous.local.path.is_empty() {
+                super::storage::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads)
+                    .filter(|p| p.is_dir())
+                    .map_or_else(|| ":/".into(), |p| p.to_string_lossy().into_owned())
             } else {
-                ":/".into()
+                previous.local.path
             };
             let remote = if let Some((_, remote)) = folders {
                 remote
             } else if previous.remote.path.is_empty() {
                 ":/".into()
             } else {
-                previous.remote.path.clone()
+                previous.remote.path
             };
-            let _ = handle.send(Command::Browse(false, local.clone()));
+            let error = handle.send(Command::Browse(false, local.clone())).err().map(|e| e.to_string());
             Box::new(Window {
                 client,
+                local_name: crate::platform::windows::device_profile::computer_name()
+                    .unwrap_or_else(|_| t().features.transfer_this_pc.into()),
                 alias: device.alias,
                 handle,
                 local: Pane::new(local, false),
                 remote: Pane::new(remote, true),
-                ready: false,
                 connection_generation: 0,
                 dialog: None,
-                error: None,
+                error,
                 policy: 2,
-                mutation: 0,
+                mutation: previous.mutation,
                 split: 0.5,
                 queue: queue::Queue::default(),
                 active_remote: false,
@@ -102,11 +100,11 @@ pub(crate) fn open_for_paste(
 }
 struct Window {
     client: Arc<crate::account::client::AuthenticatedClient>,
+    local_name: String,
     alias: String,
     handle: Handle,
     local: Pane,
     remote: Pane,
-    ready: bool,
     connection_generation: u64,
     dialog: Option<Dialog>,
     error: Option<String>,
@@ -125,8 +123,9 @@ enum Dialog {
     Cancel(String),
 }
 enum Action {
+    RefreshBoth,
+    Connect,
     Browse(String),
-    History(String),
     Transfer,
     Create,
     Rename(FileEntry),
@@ -139,66 +138,19 @@ impl crate::ui::App for Window {
             return;
         }
         let s = self.handle.snapshot();
-        if s.connected && (!self.ready || self.connection_generation != s.connection_generation) {
-            self.ready = true;
-            self.connection_generation = s.connection_generation;
+        if self.mutation != s.mutation {
+            self.refresh(s.connected);
+            self.mutation = s.mutation;
+        } else if s.connected && self.connection_generation != s.connection_generation {
             self.submit(Command::Browse(true, self.remote.path.clone()));
         }
-        if !s.connected {
-            self.ready = false;
+        if s.connected {
+            self.connection_generation = s.connection_generation;
         }
-        if self.mutation != s.mutation {
-            self.refresh();
-        }
-        self.mutation = s.mutation;
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::bg_color())
-                    .inner_margin(theme::FILES_MARGIN),
-            )
+            .frame(egui::Frame::new().fill(theme::bg_color()).inner_margin(theme::FILES_MARGIN))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.;
-                ui.horizontal(|ui| {
-                    let (icon, _) = ui.allocate_exact_size(vec2(26., 30.), egui::Sense::hover());
-                    files::paint_icon(ui.painter(), icon, Icon::Computer, theme::muted_color());
-                    ui.label(RichText::new(&self.alias).strong());
-                    ui.add_space(8.);
-                    ui.label(
-                        RichText::new(if s.connected {
-                            format!("● {}", t().features.transfer_connected)
-                        } else if s.connecting {
-                            t().features.transfer_connecting.to_owned()
-                        } else {
-                            t().features.transfer_not_connected.to_owned()
-                        })
-                        .size(theme::SMALL)
-                        .color(if s.connected {
-                            theme::green_color()
-                        } else {
-                            theme::muted_color()
-                        }),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                !s.connecting,
-                                controls::quiet_button(if s.connected {
-                                    t().features.transfer_refresh_both
-                                } else {
-                                    t().features.transfer_reconnect
-                                }),
-                            )
-                            .clicked()
-                        {
-                            if s.connected {
-                                self.refresh();
-                            } else {
-                                self.submit(Command::Connect);
-                            }
-                        }
-                    });
-                });
                 if let Some(error) = self.error.take() {
                     crate::ui::controls::notice(
                         ui.ctx(),
@@ -215,17 +167,11 @@ impl crate::ui::App for Window {
                     crate::ui::controls::DialogIcon::Error,
                     s.error.as_deref(),
                 );
-                ui.add_space(4.);
                 let area = ui.available_rect_before_wrap();
-                let queue_height = if self.queue.collapsed {
-                    38.
-                } else {
-                    self.queue.height.clamp(
-                        140.,
-                        (area.height() - theme::FILES_PANE_MIN_HEIGHT - theme::FILES_SPLITTER)
-                            .max(140.),
-                    )
-                };
+                let max_queue =
+                    (area.height() - theme::FILES_PANE_MIN_HEIGHT - theme::FILES_SPLITTER).max(140.);
+                let queue_height =
+                    if self.queue.collapsed { 38. } else { self.queue.height.clamp(140., max_queue) };
                 let panes = egui::Rect::from_min_max(
                     area.min,
                     area.right_bottom() - vec2(0., queue_height + theme::FILES_SPLITTER),
@@ -237,8 +183,7 @@ impl crate::ui::App for Window {
                     egui::pos2(divider_x - theme::FILES_SPLITTER / 2., panes.top()),
                     egui::pos2(divider_x + theme::FILES_SPLITTER / 2., panes.bottom()),
                 );
-                let split_response =
-                    files::divider(ui, divider, ui.id().with("file-pane-divider"), true);
+                let split_response = files::divider(ui, divider, ui.id().with("file-pane-divider"), true);
                 if split_response.dragged()
                     && let Some(pos) = split_response.interact_pointer_pos()
                 {
@@ -247,55 +192,31 @@ impl crate::ui::App for Window {
                 let left = egui::Rect::from_min_max(panes.min, divider.left_bottom());
                 let right = egui::Rect::from_min_max(divider.right_top(), panes.max);
                 let keyboard = self.dialog.is_none();
-                let a = browser::show(
-                    ui,
-                    left,
-                    &mut self.local,
-                    &s.local,
-                    false,
-                    &self.alias,
-                    s.connected,
-                    !s.operation_busy,
-                    &mut self.active_remote,
-                    keyboard,
-                );
-                let b = browser::show(
-                    ui,
-                    right,
-                    &mut self.remote,
-                    &s.remote,
-                    true,
-                    &self.alias,
-                    s.connected,
-                    s.connected && !s.operation_busy,
-                    &mut self.active_remote,
-                    keyboard,
-                );
-                if let Some(a) = a {
-                    self.action(false, a, &s);
-                }
-                if let Some(b) = b {
-                    self.action(true, b, &s);
+                for (remote, rect) in [(false, left), (true, right)] {
+                    let (pane, name) = if remote {
+                        (&mut self.remote, &self.alias)
+                    } else {
+                        (&mut self.local, &self.local_name)
+                    };
+                    if let Some(action) =
+                        browser::show(ui, rect, pane, &s, remote, name, &mut self.active_remote, keyboard)
+                    {
+                        self.action(remote, action, &s);
+                    }
                 }
                 let separator = egui::Rect::from_min_size(
                     panes.left_bottom(),
                     vec2(panes.width(), theme::FILES_SPLITTER),
                 );
-                let response =
-                    files::divider(ui, separator, ui.id().with("file-queue-divider"), false);
+                let response = files::divider(ui, separator, ui.id().with("file-queue-divider"), false);
                 if response.dragged()
                     && let Some(pos) = response.interact_pointer_pos()
                 {
                     self.queue.collapsed = false;
-                    self.queue.height = (area.bottom() - pos.y).clamp(
-                        140.,
-                        (area.height() - theme::FILES_PANE_MIN_HEIGHT - theme::FILES_SPLITTER)
-                            .max(140.),
-                    );
+                    self.queue.height = (area.bottom() - pos.y).clamp(140., max_queue);
                 }
                 let queue_rect = egui::Rect::from_min_max(separator.left_bottom(), area.max);
-                if let Some(action) = queue::show(ui, queue_rect, &mut self.queue, &s, &self.alias)
-                {
+                if let Some(action) = queue::show(ui, queue_rect, &mut self.queue, &s, &self.alias) {
                     match action {
                         queue::Action::Command(c) => self.submit(c),
                         queue::Action::Cancel(key) => self.dialog = Some(Dialog::Cancel(key)),
@@ -304,85 +225,43 @@ impl crate::ui::App for Window {
                 ui.allocate_rect(area, egui::Sense::hover());
             });
         self.dialog(ui.ctx());
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(150));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
     }
 }
 impl Window {
     fn submit(&mut self, c: Command) {
-        self.error = self.handle.send(c).err().map(|e| e.to_string());
+        if let Err(error) = self.handle.send(c) {
+            self.error = Some(error.to_string());
+        }
     }
-    fn refresh(&mut self) {
+    fn refresh(&mut self, connected: bool) {
         self.submit(Command::Browse(false, self.local.path.clone()));
-        if self.ready {
+        if connected {
             self.submit(Command::Browse(true, self.remote.path.clone()));
         }
     }
     fn action(&mut self, remote: bool, a: Action, s: &Snapshot) {
         match a {
-            Action::Browse(path) => {
-                let pane = if remote {
-                    &mut self.remote
-                } else {
-                    &mut self.local
-                };
-                pane.visit(&path);
-                self.submit(Command::Browse(remote, path));
-            }
-            Action::History(path) => self.submit(Command::Browse(remote, path)),
+            Action::RefreshBoth => self.refresh(s.connected),
+            Action::Connect => self.submit(Command::Connect),
+            Action::Browse(path) => self.submit(Command::Browse(remote, path)),
             Action::Create => {
-                self.dialog = Some(Dialog::Create(
-                    remote,
-                    if remote {
-                        self.remote.path.clone()
-                    } else {
-                        self.local.path.clone()
-                    },
-                    String::new(),
-                ))
+                let source = if remote { &s.remote } else { &s.local };
+                self.dialog = Some(Dialog::Create(remote, source.path.clone(), String::new()));
             }
             Action::Rename(e) => self.dialog = Some(Dialog::Rename(remote, e.full_path, e.name)),
             Action::Delete(e) => self.dialog = Some(Dialog::Delete(remote, e)),
             Action::Transfer => {
                 let pane = if remote { &self.remote } else { &self.local };
-                let entries = if remote {
-                    &s.remote.entries
-                } else {
-                    &s.local.entries
-                };
-                let target = if remote {
-                    &self.local.path
-                } else {
-                    &self.remote.path
-                };
-                let destination = if remote { &s.local } else { &s.remote };
-                if destination.busy || destination.error.is_some() || destination.path.is_empty() {
-                    self.error = Some(t().features.transfer_destination_unavailable.into());
-                    return;
-                }
-                if target == ":/" {
-                    self.error = Some(t().features.transfer_destination_not_open.into());
-                    return;
-                }
-                let records = entries
+                let (source, target) = if remote { (&s.remote, &s.local) } else { (&s.local, &s.remote) };
+                let direction = if remote { Direction::Download } else { Direction::Upload };
+                let records = source
+                    .entries
                     .iter()
                     .filter(|e| pane.selection.contains(&e.full_path))
-                    .map(|e| {
-                        Record::new(
-                            if remote {
-                                Direction::Download
-                            } else {
-                                Direction::Upload
-                            },
-                            e.full_path.clone(),
-                            target.clone(),
-                            self.policy,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                if !records.is_empty() {
-                    self.dialog = Some(Dialog::Transfer(records));
-                }
+                    .map(|e| Record::new(direction, e.full_path.clone(), target.path.clone(), self.policy))
+                    .collect();
+                self.dialog = Some(Dialog::Transfer(records));
             }
         }
     }
@@ -468,14 +347,7 @@ fn operation_prompt(ctx: &egui::Context, d: &mut Dialog, policy: &mut i32) -> (b
                             ui.selectable_value(policy, 3, text.transfer_conflict_skip);
                         });
                 }
-                Dialog::Create(_, path, name) => {
-                    ui.label(path.as_str());
-                    ui.add_sized(
-                        [ui.available_width(), theme::CONTROL_HEIGHT],
-                        controls::singleline(name, theme::CONTROL_HEIGHT),
-                    );
-                }
-                Dialog::Rename(_, path, name) => {
+                Dialog::Create(_, path, name) | Dialog::Rename(_, path, name) => {
                     ui.label(path.as_str());
                     ui.add_sized(
                         [ui.available_width(), theme::CONTROL_HEIGHT],

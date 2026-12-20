@@ -59,6 +59,7 @@ pub struct StreamControlSnapshot {
     pub auto_quality_label: String,
     pub true_color_supported: bool,
     pub mouse_preference: MouseMode,
+    pub(crate) control_intent: bool,
     pub mouse_mode: MouseMode,
     pub mouse_pending: bool,
     /// Control awaits the host's user (asked for this connection).
@@ -142,11 +143,8 @@ struct StreamControlState {
     features: Option<crate::account::feature_ability::FeaturePolicy>,
     remote_notice: Option<(Instant, u64, String, bool)>,
     remote_notices: u64,
-    /// A control-token take awaiting the host's answer: its sequence and
-    /// whether it restores the previous control state (automatic).
-    /// A take awaiting the host: its sequence, whether automatic, whether
-    /// it asks the host's user.
-    turn_request: Option<(i64, bool, bool)>,
+    /// A take awaiting the host: its sequence and whether it asks the host's user.
+    turn_request: Option<(i64, bool)>,
     device_preferences: crate::features::viewing_settings::DevicePreferences,
     device_preferences_loaded: bool,
     device_preference_updates:
@@ -450,9 +448,10 @@ impl StreamControlHandle {
                 .is_some_and(|limits| limits.lossless),
             lan: state.lan,
             mouse_preference: state.device_preferences.mouse_mode,
+            control_intent: state.control_intent,
             mouse_mode: state.mouse.mode(),
-            mouse_pending: state.mouse.waiting_for_neutral() || state.mouse.transport_recovering(),
-            control_asking: state.turn_request.is_some_and(|(_, _, ask)| ask),
+            mouse_pending: state.mouse.transport_recovering(),
+            control_asking: state.turn_request.is_some_and(|(_, ask)| ask),
             mouse_error: state.mouse.error(),
             cursor_pending: state.cursor_pending.is_some(),
             cursor_error: state.cursor_error.clone(),

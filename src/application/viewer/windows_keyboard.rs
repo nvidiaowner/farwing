@@ -154,7 +154,6 @@ struct Router {
     /// default input context must be restored.
     ime: BTreeMap<u64, bool>,
     diagnostic_seen: u64,
-    neutral_wait_since: std::time::Instant,
     configuration: u64,
     native: NativeKeys,
     scope: u64,
@@ -176,7 +175,6 @@ impl Default for Router {
             consumed: [false; 256],
             ime: BTreeMap::new(),
             diagnostic_seen: 0,
-            neutral_wait_since: std::time::Instant::now(),
             configuration: crate::application::viewer_shortcuts::revision(),
             native: NativeKeys::default(),
             scope: 1,
@@ -500,10 +498,6 @@ impl Router {
             self.isolated[i] = hook_held && !sampled && !activation_modifier(i as u16);
             self.blocked[i] = self.dispatch_down[i];
         }
-        for i in [1, 2, 4, 5, 6] {
-            self.dispatch_down[i] = down(i as u16);
-            self.sampled[i] = self.dispatch_down[i];
-        }
         let isolated = self.isolated.iter().filter(|held| **held).count();
         if isolated != 0 {
             tracing::debug!(
@@ -518,16 +512,11 @@ impl Router {
         // Called on the foreground GUI thread, never from the low-level hook
         // (whose callback precedes the async-state update). Do not overtake
         // ordered key edges, synthesize input, or clear a hook-owned hold.
-        if !self.pending.is_empty()
-            || !self
-                .target
-                .as_ref()
-                .is_some_and(|t| t.input.waiting_for_neutral())
-        {
+        if !self.pending.is_empty() {
             return;
         }
         let mut released = 0;
-        for i in 0..256 {
+        for i in 8..255 {
             if self.sampled[i] && !down(i as u16) {
                 self.sampled[i] = false;
                 self.dispatch_down[i] = false;
@@ -541,33 +530,6 @@ impl Router {
                 "activation input snapshot releases reconciled"
             );
         }
-        self.finish_neutral();
-    }
-
-    /// Return whether this edge belonged to the blocked activation, including
-    /// the final UP. Only a later edge may be sent after both devices are neutral.
-    fn finish_neutral(&self) -> bool {
-        let Some(target) = &self.target else {
-            return false;
-        };
-        if !target.input.waiting_for_neutral() {
-            return false;
-        }
-        if !self
-            .dispatch_down
-            .iter()
-            .zip(self.isolated)
-            .any(|(down, isolated)| *down && !isolated)
-        {
-            target.input.confirm_neutral(target.activation);
-            if !target.input.waiting_for_neutral() {
-                tracing::info!(
-                    elapsed_ms = self.neutral_wait_since.elapsed().as_millis() as u64,
-                    "keyboard and mouse activation wait cleared"
-                );
-            }
-        }
-        true
     }
 
     fn suspend_desktop(&mut self) {
@@ -662,7 +624,6 @@ impl Router {
                     self.consumed[i] = false;
                     self.isolated[i] = false;
                 }
-                self.finish_neutral();
             } else {
                 self.event(edge.key, edge.scan, edge.down, edge.injected);
             }
@@ -734,7 +695,6 @@ impl Router {
             // Observed release retires the old press even if its GUI owner was
             // revoked. It must never be dispatched into the new acquisition.
             self.retire_key(i);
-            self.finish_neutral();
         }
         matches!(route, Route::Hook(_))
     }
@@ -871,7 +831,6 @@ impl Router {
             }
             self.native.observe(edge, previous.route, previous.scope);
             self.retire_key(i);
-            self.finish_neutral();
         }
         true
     }
@@ -928,7 +887,6 @@ impl Router {
             // Repeats inherited from the previous owner must not execute a
             // newly bound local shortcut/plugin either. UP only ends quarantine.
             self.blocked[index] = down;
-            self.finish_neutral();
             return was_consumed;
         }
         let Some(target) = &mut self.target else {
@@ -1008,11 +966,6 @@ impl Router {
                 return true;
             }
         }
-        if self.finish_neutral() {
-            self.blocked[index] = down;
-            self.diagnostic(8, injected, "waiting_for_keyboard_mouse_neutral");
-            return was_consumed;
-        }
         if self.blocked[index] {
             self.diagnostic(3, injected, "quarantined_key");
             if !down {
@@ -1029,7 +982,7 @@ impl Router {
                 if allowed {
                     "quarantined_modifier"
                 } else {
-                    "outside_input_area"
+                    "local_surface_owns_input"
                 },
             );
             self.blocked[index] = true;
@@ -1075,7 +1028,6 @@ pub(super) fn set_target(owner: u64, input: &RemoteInput, intercept_shortcuts: b
         }
         r.clear();
         r.diagnostic_seen = 0;
-        r.neutral_wait_since = std::time::Instant::now();
         // Keys held before activation belong to the previous local surface.
         let (ignored_snapshot_states, intercepted_keys) =
             r.snapshot_keys(|key| unsafe { GetAsyncKeyState(i32::from(key)) } < 0);
@@ -1084,10 +1036,6 @@ pub(super) fn set_target(owner: u64, input: &RemoteInput, intercept_shortcuts: b
             held_modifiers = blocked_modifiers(&r.blocked),
             ignored_snapshot_states,
             intercepted_keys,
-            held_mouse_buttons = [1, 2, 4, 5, 6]
-                .into_iter()
-                .filter(|i| r.dispatch_down[*i])
-                .count(),
             "keyboard input owner activated"
         );
         r.target = Some(Target {
@@ -1097,27 +1045,7 @@ pub(super) fn set_target(owner: u64, input: &RemoteInput, intercept_shortcuts: b
             activation,
             intercept_shortcuts,
         });
-        r.finish_neutral();
     });
-}
-
-pub(super) fn observe_mouse_buttons(owner: u64, flags: u16) -> bool {
-    with_router(|r| {
-        if r.target.as_ref().is_none_or(|t| t.owner != owner) {
-            return false;
-        }
-        for (index, key) in [1, 2, 4, 5, 6].into_iter().enumerate() {
-            if flags & (1 << (2 * index)) != 0 {
-                r.dispatch_down[key] = true;
-                r.sampled[key] = false;
-            }
-            if flags & (2 << (2 * index)) != 0 {
-                r.dispatch_down[key] = false;
-                r.sampled[key] = false;
-            }
-        }
-        r.finish_neutral()
-    })
 }
 
 pub(super) fn clear(owner: u64) {
@@ -1256,7 +1184,6 @@ fn desktop_switch_retires_held_keys_without_revoking_control() {
     input.set_keyboard_platform(farwing_protocol::Platform::Windows);
     input.set_ready(true);
     input.enable(MouseMode::Smart, false).unwrap();
-    input.confirm_neutral(input.activation_generation());
     router.windows.insert(1, input.clone());
     let key = crate::platform::windows::input::keyboard::KEYBOARD | 0x04;
     assert!(input.key(1, key, true));

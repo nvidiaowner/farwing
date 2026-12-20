@@ -79,7 +79,6 @@ mod tests {
         mouse.set_keyboard_platform(farwing_protocol::Platform::Windows);
         mouse.set_ready(true);
         mouse.enable(MouseMode::Smart, false).unwrap();
-        mouse.confirm_neutral(mouse.activation_generation());
 
         // An unsupported receive format sets the same output error that an
         // unavailable playback device reports to the viewer.

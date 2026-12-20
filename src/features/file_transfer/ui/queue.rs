@@ -1,4 +1,5 @@
 use super::{Command, Direction, Snapshot, TaskState, size, theme};
+use crate::features::file_transfer::model::entry;
 use crate::i18n::t;
 use crate::ui::controls::{
     self,
@@ -36,15 +37,8 @@ fn group(state: TaskState) -> usize {
 
 // Fixed statistic/action columns share exactly the same edges in the header and every row.
 fn columns(rect: Rect) -> [Rect; 6] {
-    let flexible = (rect.width() - 290.).max(380.);
-    let widths = [
-        flexible * 0.31,
-        flexible * 0.25,
-        flexible * 0.44,
-        100.,
-        90.,
-        100.,
-    ];
+    let flexible = rect.width() - 298.;
+    let widths = [flexible * 0.30, flexible * 0.34, flexible * 0.36, 112., 96., 90.];
     let mut left = rect.left();
     widths.map(|width| {
         let r = Rect::from_min_size(pos2(left, rect.top()), vec2(width, rect.height()));
@@ -53,49 +47,33 @@ fn columns(rect: Rect) -> [Rect; 6] {
     })
 }
 
-pub(super) fn show(
-    ui: &mut Ui,
-    rect: Rect,
-    q: &mut Queue,
-    s: &Snapshot,
-    alias: &str,
-) -> Option<Action> {
+pub(super) fn show(ui: &mut Ui, rect: Rect, q: &mut Queue, s: &Snapshot, alias: &str) -> Option<Action> {
     let mut action = None;
     let mut child = ui.new_child(UiBuilder::new().id_salt("queue").max_rect(rect));
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
     let ui = &mut child;
+    files::panel(ui, rect, false);
+    controls::configure(ui.style_mut(), theme::COMPACT_HEIGHT);
     ui.spacing_mut().item_spacing = vec2(6., 0.);
     let mut counts = [0; 4];
     for r in &s.records {
         counts[group(r.state)] += 1;
     }
-    let header = Rect::from_min_size(rect.min, vec2(rect.width(), 38.));
+    let header = Rect::from_min_size(rect.min + vec2(8., 1.), vec2(rect.width() - 16., 38.));
     ui.scope_builder(
-        UiBuilder::new()
-            .max_rect(header)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        UiBuilder::new().max_rect(header).layout(egui::Layout::left_to_right(egui::Align::Center)),
         |ui| {
-            if files::icon(
-                ui,
-                if q.collapsed {
-                    Icon::Expand
-                } else {
-                    Icon::Collapse
-                },
-                if q.collapsed {
-                    t().features.transfer_expand_queue
-                } else {
-                    t().features.transfer_collapse_queue
-                },
-                true,
-            )
-            .clicked()
-            {
+            let text = &t().features;
+            let (icon, hint) = if q.collapsed {
+                (Icon::Expand, text.transfer_expand_queue)
+            } else {
+                (Icon::Collapse, text.transfer_collapse_queue)
+            };
+            if files::icon(ui, icon, hint, true).clicked() {
                 q.collapsed = !q.collapsed;
             }
-            ui.label(egui::RichText::new(t().features.transfer_queue).strong());
+            ui.label(egui::RichText::new(text.transfer_queue).strong());
             ui.add_space(8.);
-            let text = &t().features;
             for (filter, label, count) in [
                 (None, text.transfer_filter_all, s.records.len()),
                 (Some(0), text.transfer_filter_active, counts[0]),
@@ -103,10 +81,7 @@ pub(super) fn show(
                 (Some(2), text.transfer_state_done, counts[2]),
                 (Some(3), text.transfer_state_failed, counts[3]),
             ] {
-                if ui
-                    .selectable_label(q.filter == filter, format!("{label} {count}"))
-                    .clicked()
-                {
+                if ui.selectable_label(q.filter == filter, format!("{label} {count}")).clicked() {
                     q.filter = filter;
                     q.collapsed = false;
                 }
@@ -137,9 +112,9 @@ pub(super) fn show(
     if q.collapsed {
         return action;
     }
-    let table = Rect::from_min_max(header.left_bottom(), rect.max);
-    files::panel(ui, table, false);
+    let table = Rect::from_min_max(header.left_bottom(), rect.max - vec2(8., 2.));
     let headings = Rect::from_min_size(table.min + vec2(1., 1.), vec2(table.width() - 2., 28.));
+    ui.painter().rect_filled(headings, theme::CONTROL_RADIUS, theme::bg_color());
     let text = &t().features;
     for (col, label) in columns(headings).iter().zip([
         text.transfer_column_file,
@@ -155,10 +130,7 @@ pub(super) fn show(
         [headings.left_bottom(), headings.right_bottom()],
         egui::Stroke::new(1., theme::line_color()),
     );
-    let body = Rect::from_min_max(
-        headings.left_bottom() + vec2(1., 1.),
-        table.max - vec2(2., 2.),
-    );
+    let body = Rect::from_min_max(headings.left_bottom() + vec2(1., 1.), table.max - vec2(2., 2.));
     let records = s
         .records
         .iter()
@@ -192,17 +164,9 @@ pub(super) fn show(
                         .rsplit(['\\', '/'])
                         .next()
                         .unwrap_or(&r.source);
-                    let icon = Rect::from_center_size(
-                        cols[0].left_center() + vec2(18., 0.),
-                        vec2(18., 18.),
-                    );
-                    controls::file_icons::paint(
-                        ui.painter(),
-                        icon,
-                        name,
-                        if r.folder.is_empty() { 4 } else { 0 },
-                        "",
-                    );
+                    let icon = Rect::from_center_size(cols[0].left_center() + vec2(18., 0.), vec2(18., 18.));
+                    let kind = if r.folder.is_empty() { entry::FILE } else { entry::DIRECTORY };
+                    controls::file_icons::paint(ui.painter(), icon, name, kind, "");
                     let mut name_rect = cols[0].shrink2(vec2(10., 0.));
                     name_rect.min.x += 24.;
                     files::text(ui, name_rect, name, theme::text_color(), false);
@@ -210,86 +174,61 @@ pub(super) fn show(
                         "{}\n→ {}{}",
                         r.source,
                         r.destination,
-                        r.error
-                            .as_ref()
-                            .map(|e| format!("\n{e}"))
-                            .unwrap_or_default()
+                        r.error.as_ref().map(|e| format!("\n{e}")).unwrap_or_default()
                     ));
-                    let dir = if r.direction == Direction::Upload {
-                        format!("{} → {alias}", text.transfer_local)
+                    let (from, to) = if r.direction == Direction::Upload {
+                        (text.transfer_local, alias)
                     } else {
-                        format!("{alias} → {}", text.transfer_local)
+                        (alias, text.transfer_local)
                     };
+                    let paths = cols[1].shrink2(vec2(10., 5.));
+                    let top = Rect::from_min_max(paths.min, paths.right_center());
+                    let bottom = Rect::from_min_max(paths.left_center(), paths.max);
+                    files::text(ui, top, &format!("{from} · {}", r.source), theme::muted_color(), false);
                     files::text(
                         ui,
-                        cols[1].shrink2(vec2(10., 0.)),
-                        &dir,
-                        theme::muted_color(),
+                        bottom,
+                        &format!("→ {to} · {}", r.destination),
+                        theme::text_color(),
                         false,
                     );
                     let p = s.progress.get(&r.key).cloned().unwrap_or_default();
-                    let bytes = if r.state == TaskState::Done {
-                        r.total
-                    } else {
-                        p.bytes.max(r.completed_bytes()).max(r.confirmed)
-                    };
+                    let bytes = p.bytes.max(r.completed_bytes()).max(r.confirmed);
                     let progress = cols[2].shrink2(vec2(10., 5.));
                     let percent = if r.total == 0 {
                         if r.state == TaskState::Done { 1. } else { 0. }
                     } else {
                         (bytes as f32 / r.total as f32).clamp(0., 1.)
                     };
-                    let state = if r.state == TaskState::Running {
-                        format!(
-                            "{:.0}% · {} / {}",
-                            percent * 100.,
-                            size(bytes),
-                            size(r.total)
-                        )
-                    } else {
-                        format!("{} · {} / {}", r.state.label(), size(bytes), size(r.total))
+                    let state = match r.state {
+                        TaskState::Running => {
+                            format!("{:.0}% · {} / {}", percent * 100., size(bytes), size(r.total))
+                        }
+                        TaskState::Done => format!("{} · {}", r.state.label(), size(r.total)),
+                        _ => format!("{} · {} / {}", r.state.label(), size(bytes), size(r.total)),
                     };
                     files::text(
                         ui,
                         Rect::from_min_size(progress.min, vec2(progress.width(), 22.)),
                         &state,
-                        if r.state == TaskState::Failed {
-                            theme::red_color()
-                        } else {
-                            theme::muted_color()
+                        match r.state {
+                            TaskState::Failed => theme::red_color(),
+                            TaskState::Done => theme::green_color(),
+                            _ => theme::text_color(),
                         },
                         false,
                     );
-                    let bar = Rect::from_min_size(
-                        progress.min + vec2(0., 28.),
-                        vec2(progress.width(), 3.),
-                    );
-                    ui.painter().rect_filled(bar, 2, theme::surface_color());
+                    let bar = Rect::from_min_size(progress.min + vec2(0., 28.), vec2(progress.width(), 3.));
+                    ui.painter().rect_filled(bar, 2, theme::sidebar_color());
                     ui.painter().rect_filled(
                         Rect::from_min_size(bar.min, vec2(bar.width() * percent, 3.)),
                         2,
-                        if r.state == TaskState::Done {
-                            theme::green_color()
-                        } else {
-                            theme::accent_color()
-                        },
+                        if r.state == TaskState::Done { theme::green_color() } else { theme::accent_color() },
                     );
                     let running = r.state == TaskState::Running;
-                    files::text(
-                        ui,
-                        cols[3].shrink2(vec2(10., 0.)),
-                        &if running {
-                            format!("{}/s", size(p.speed as u64))
-                        } else {
-                            "—".into()
-                        },
-                        theme::muted_color(),
-                        false,
-                    );
+                    let speed = if running { format!("{}/s", size(p.speed as u64)) } else { "—".into() };
                     let remaining = if running && p.speed > 0. && r.total > bytes {
-                        let seconds = ((r.total - bytes) as f64 / p.speed)
-                            .ceil()
-                            .min(u64::MAX as f64) as u64;
+                        let seconds = ((r.total - bytes) as f64 / p.speed).ceil() as u64;
                         if seconds >= 3600 {
                             (text.transfer_eta_hours)(seconds / 3600, (seconds % 3600) / 60)
                         } else if seconds >= 60 {
@@ -300,13 +239,9 @@ pub(super) fn show(
                     } else {
                         "—".into()
                     };
-                    files::text(
-                        ui,
-                        cols[4].shrink2(vec2(10., 0.)),
-                        &remaining,
-                        theme::muted_color(),
-                        false,
-                    );
+                    for (col, value) in [(cols[3], speed), (cols[4], remaining)] {
+                        files::text(ui, col.shrink2(vec2(10., 0.)), &value, theme::muted_color(), false);
+                    }
                     ui.scope_builder(
                         UiBuilder::new()
                             .id_salt(&r.key)
@@ -318,28 +253,20 @@ pub(super) fn show(
                                     action = Some(Action::Command(Command::Pause(r.key.clone())));
                                 }
                             } else if matches!(r.state, TaskState::Paused | TaskState::Failed) {
-                                if files::icon(ui, Icon::Resume, text.transfer_resume, s.connected).clicked() {
+                                if files::icon(ui, Icon::Resume, text.transfer_resume, s.connected).clicked()
+                                {
                                     action = Some(Action::Command(Command::Resume(r.key.clone())));
                                 }
                             } else {
-                                ui.allocate_space(vec2(
-                                    theme::COMPACT_HEIGHT,
-                                    theme::COMPACT_HEIGHT,
-                                ));
+                                ui.allocate_space(vec2(theme::COMPACT_HEIGHT, theme::COMPACT_HEIGHT));
                             }
-                            let complete = group(r.state) == 2;
-                            if files::icon(
-                                ui,
-                                Icon::Close,
-                                if complete {
-                                    text.transfer_remove_record
-                                } else {
-                                    text.transfer_cancel_transfer
-                                },
-                                true,
-                            )
-                            .clicked()
-                            {
+                            let complete = r.state.finished();
+                            let hint = if complete {
+                                text.transfer_remove_record
+                            } else {
+                                text.transfer_cancel_transfer
+                            };
+                            if files::icon(ui, Icon::Close, hint, true).clicked() {
                                 action = Some(if complete {
                                     Action::Command(Command::Remove(r.key.clone()))
                                 } else {

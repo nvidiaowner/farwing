@@ -76,15 +76,6 @@ impl DeviceCenterApp {
                             Sense::hover(),
                         );
                         self.draw_version(ui, rect);
-                        if self.host.as_ref().is_some_and(|h| h.status().connected) {
-                            ui.label(
-                                RichText::new(t().center.being_controlled)
-                                    .size(theme::TINY)
-                                    .color(green_color()),
-                            );
-                            let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 3.0, green_color());
-                        }
                     });
                 });
             });

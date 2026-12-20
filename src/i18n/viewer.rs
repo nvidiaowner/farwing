@@ -375,13 +375,7 @@ pub(crate) struct Viewer {
     pub mic_hint_waiting: &'static str,
     pub mic_on: &'static str,
     pub mic_unavailable: &'static str,
-    pub control_recovering: &'static str,
-    pub control_asking: &'static str,
-    pub release_all_keys: &'static str,
-    /// Shortcut
-    pub release_control: fn(&str) -> String,
-    pub control_keyboard_mouse: &'static str,
-    pub control_mouse: &'static str,
+    pub retry_control: &'static str,
     pub exit_fullscreen: &'static str,
 
     // File drag and drop (windows_drag.rs)
@@ -771,12 +765,7 @@ pub(crate) const ZH_CN: Viewer = Viewer {
     mic_hint_waiting: "麦克风：正在等待远端确认",
     mic_on: "麦克风已开启",
     mic_unavailable: "麦克风不可用",
-    control_recovering: "正在恢复键鼠控制",
-    control_asking: "等待对方同意",
-    release_all_keys: "正在等待松开全部按键",
-    release_control: |key| format!("退出控制（{key}）"),
-    control_keyboard_mouse: "开启键鼠控制",
-    control_mouse: "开启鼠标控制",
+    retry_control: "重试控制",
     exit_fullscreen: "退出全屏",
 
     drag_preparing: "正在准备文件…",
@@ -1159,12 +1148,7 @@ pub(crate) const EN: Viewer = Viewer {
     mic_hint_waiting: "Microphone: waiting for the remote device",
     mic_on: "Microphone on",
     mic_unavailable: "Microphone unavailable",
-    control_recovering: "Restoring keyboard and mouse control",
-    control_asking: "Waiting for the other side",
-    release_all_keys: "Waiting for all keys and buttons to be released",
-    release_control: |key| format!("Release control ({key})"),
-    control_keyboard_mouse: "Control keyboard and mouse",
-    control_mouse: "Control mouse",
+    retry_control: "Retry control",
     exit_fullscreen: "Exit full screen",
 
     drag_preparing: "Preparing files…",

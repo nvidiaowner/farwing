@@ -589,6 +589,13 @@ impl DeviceCenterApp {
     pub(super) fn draw_center(&mut self, ui: &mut egui::Ui) {
         self.center_ui.wallpapers.poll(ui.ctx());
         self.finish_pairing(ui.ctx());
+        let host_status = self.host.as_ref().map(|h| h.status());
+        if let Some(status) = host_status.as_ref()
+            && let Some(action) =
+                controlled_caption::banner(ui, status, self.devices.as_ref(), self.catalog.as_ref())
+        {
+            self.participant_action(ui.ctx(), action);
+        }
         if self.needs_login() {
             if self.login_restoring {
                 self.loading_page(ui);
@@ -605,7 +612,7 @@ impl DeviceCenterApp {
         self.reconcile_device_details();
         // First, so it spans the whole width under the sidebar too.
         self.draw_status_bar(ui);
-        self.draw_navigation(ui, access);
+        self.draw_navigation(ui, access, host_status.as_ref());
         let locked = self.center_ui.page.needs_account() && access != Access::Account;
         if self.center_ui.page != Page::Settings
             || self.center_ui.settings_tab != settings::SettingsTab::Shortcuts
@@ -651,7 +658,12 @@ impl DeviceCenterApp {
             });
     }
 
-    fn draw_navigation(&mut self, ui: &mut egui::Ui, access: Access) {
+    fn draw_navigation(
+        &mut self,
+        ui: &mut egui::Ui,
+        access: Access,
+        host: Option<&crate::features::host::Status>,
+    ) {
         let locked = |page: Page| page.needs_account() && access != Access::Account;
         // An exact size: a remembered one shrinks for good after any frame
         // narrower than the sidebar (a minimised or restored window).
@@ -736,11 +748,7 @@ impl DeviceCenterApp {
                 ) {
                     self.center_ui.page = Page::Chat;
                 }
-                let connected = self
-                    .host
-                    .as_ref()
-                    .map(|h| h.status().connections.len())
-                    .filter(|count| *count > 0);
+                let connected = host.filter(|s| s.session_active).map(|s| s.participants().len());
                 if nav_item(
                     ui,
                     Icon::Host,
@@ -803,10 +811,7 @@ impl DeviceCenterApp {
                 ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
                     self.draw_account_footer(ui);
                     ui.add_space(8.0);
-                    let active = self
-                        .host
-                        .as_ref()
-                        .is_some_and(|h| h.status().session_active);
+                    let active = host.is_some_and(|s| s.session_active);
                     self.center_ui.components.button(ui, active);
                 });
             });

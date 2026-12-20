@@ -298,16 +298,6 @@ impl Handle {
         state.status.message = t().features.host_offline.into();
         self.desired.send_replace(state.access.request());
     }
-    pub(crate) fn disconnect(&self) {
-        let session = lock(&self.ownership)
-            .status
-            .connection
-            .as_ref()
-            .map(|c| c.session_id.clone());
-        if let Some(session) = session {
-            self.disconnect_session(&session);
-        }
-    }
     pub(crate) fn disconnect_session(&self, session: &str) -> bool {
         let managed = crate::platform::windows::host_service::resident::managed();
         let done = disconnect_session(&mut lock(&self.ownership), session, managed);
@@ -358,6 +348,12 @@ impl Handle {
             .zip(state.participants.values())
         {
             connection.elapsed_seconds = participant.connected_since.map(|at| at.elapsed().as_secs());
+        }
+        if !state.participants.is_empty() {
+            // The hub may call back into access. Mirror its token only at the owner;
+            // the device center keeps the value supplied by the resident.
+            drop(state);
+            status.controller = farwing_client_core::features::host::participants::holder();
         }
         status
     }
@@ -481,6 +477,28 @@ mod tests {
         assert!(block(&handle, "first", false));
         assert!(first.granted(CONTROL));
         assert!(!block(&handle, "missing", true));
+    }
+
+    #[test]
+    fn disconnect_all_targets_each_shown_session_without_disabling_access() {
+        let (handle, lease) = allowed();
+        let first = lease.peer_lease().unwrap();
+        let second = lease.peer_lease().unwrap();
+        first.bind_session("first");
+        second.bind_session("second");
+        for session in ["first", "second"] {
+            assert!(disconnect_session(&mut lock(&handle.ownership), session, true));
+        }
+        for session in ["first", "second"] {
+            let Some(RemoteAction::Disconnect(id)) = handle.take_remote_action() else {
+                panic!()
+            };
+            assert_eq!(id, session);
+            assert!(disconnect_session(&mut lock(&handle.ownership), &id, false));
+            assert!(!first.requested());
+            assert_eq!(second.requested(), session == "first");
+        }
+        assert!(!handle.status().session_active && handle.allowed());
     }
 
     #[test]

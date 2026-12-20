@@ -41,7 +41,6 @@ pub(crate) enum ViewerCaptionIcon {
     Annotation,
     OneToOne,
     MiniWindow,
-    Mouse,
     Microphone,
     Quality,
     Participants,
@@ -226,24 +225,6 @@ fn paint_caption_icon(
                 ),
                 0.5,
                 color,
-            );
-        }
-        ViewerCaptionIcon::Mouse => {
-            let body = egui::Rect::from_center_size(center, egui::vec2(11.0, 16.0));
-            painter.rect_stroke(body, 5.0, stroke, egui::StrokeKind::Inside);
-            painter.line_segment(
-                [
-                    center + egui::vec2(0.0, -6.0),
-                    center + egui::vec2(0.0, -2.0),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    center + egui::vec2(-4.5, -1.0),
-                    center + egui::vec2(4.5, -1.0),
-                ],
-                stroke,
             );
         }
         ViewerCaptionIcon::Quality => {

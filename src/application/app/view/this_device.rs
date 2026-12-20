@@ -460,34 +460,33 @@ impl DeviceCenterApp {
 
     /// What the host owner chose for a participant.
     pub(super) fn participant_action(&mut self, ctx: &egui::Context, action: ParticipantAction) {
+        let Some(host) = &self.host else { return };
         match action {
+            ParticipantAction::Disconnect(sessions) => {
+                for session in sessions {
+                    host.disconnect_session(&session);
+                }
+            }
+            ParticipantAction::BlockControl(session, blocked) => {
+                host.block_control(&session, blocked);
+            }
             ParticipantAction::Trust {
                 device_id,
                 public_key,
                 name,
             } => {
-                let host = self.host.clone();
-                let grants = host
-                    .as_ref()
-                    .map(|h| h.assistance.settings().grants())
-                    .unwrap_or_default();
                 self.direct.perform(
                     ctx,
-                    host.as_ref(),
+                    Some(host),
                     Action::Trust {
                         paired: false,
                         device_id,
                         public_key,
                         name: name.clone(),
-                        grants,
+                        grants: host.assistance.settings().grants(),
                     },
                     (t().center.now_trusted)(&name),
                 );
-            }
-            other => {
-                if let Some(host) = &self.host {
-                    other.apply(host);
-                }
             }
         }
     }

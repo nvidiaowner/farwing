@@ -1217,9 +1217,6 @@ impl DeviceCenterApp {
 }
 
 impl crate::ui::App for DeviceCenterApp {
-    fn title_bar_alert(&self) -> Option<crate::ui::chrome::TitleBarAlert> {
-        self.controlled_caption()
-    }
     fn exit_ready(&self) -> bool {
         self.exit_ready
     }

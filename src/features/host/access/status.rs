@@ -9,6 +9,9 @@ pub(crate) struct Status {
     /// Every participant connected to this host.
     #[serde(default)]
     pub connections: Vec<ConnectionInfo>,
+    /// Local participant key holding the keyboard and mouse token.
+    #[serde(default)]
+    pub controller: Option<u64>,
     pub ended_connection: Option<EndedConnection>,
     #[serde(default)]
     pub power_message: Option<String>,
@@ -46,11 +49,19 @@ pub(crate) struct Status {
 }
 
 impl Status {
+    pub(crate) fn participants(&self) -> &[ConnectionInfo] {
+        if self.connections.is_empty() {
+            self.connection.as_slice()
+        } else {
+            &self.connections
+        }
+    }
+
     pub(crate) fn disconnect_target(&self) -> Option<&str> {
-        self.connection
-            .as_ref()
-            .filter(|c| self.session_active && !c.observation_lost && !c.session_id.is_empty())
-            .map(|c| c.session_id.as_str())
+        match self.participants() {
+            [c] if self.session_active && c.disconnectable() => Some(&c.session_id),
+            _ => None,
+        }
     }
 }
 
@@ -81,6 +92,12 @@ pub(crate) struct ConnectionInfo {
     /// The participant's device key (empty when unknown).
     #[serde(default)]
     pub public_key: String,
+}
+
+impl ConnectionInfo {
+    pub(crate) fn disconnectable(&self) -> bool {
+        !self.observation_lost && !self.session_id.is_empty()
+    }
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]

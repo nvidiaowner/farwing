@@ -120,7 +120,7 @@ impl StreamControlHandle {
             // Local revocation never waits for remote settings.
             state.mouse.disable();
             if was_controlling {
-                self.request_turn_locked(&mut state, false, false, false);
+                self.request_turn_locked(&mut state, false, false);
             }
         } else {
             ensure_ready(&state)?;
@@ -135,7 +135,7 @@ impl StreamControlHandle {
             let (relative, _) = mouse_policy(&state, mode);
             state.mouse.enable(mode, relative)?;
             if !was_controlling {
-                self.request_turn_locked(&mut state, true, false, ask);
+                self.request_turn_locked(&mut state, true, ask);
             }
         }
         state.restore_input_pending = false;
@@ -161,8 +161,8 @@ impl StreamControlHandle {
         Ok(())
     }
 
-    /// Called only by a focused viewer after its first frame and outside local
-    /// menus/transitions. One attempt per restored connection, not a retry loop.
+    /// Called by a foreground desktop viewer (outside camera and mini window).
+    /// One attempt per restored connection, not a retry loop.
     pub(crate) fn restore_input_control(&self) -> Result<()> {
         let mut state = lock(&self.shared);
         let recovering = state.mouse.transport_recovering();
@@ -182,14 +182,6 @@ impl StreamControlHandle {
         {
             return Ok(());
         }
-        // Several participants take control by hand on transport recovery;
-        // explicit Control entry takes control immediately.
-        if recovering && self.participants.others_present() && !self.participants.holds_control() {
-            state.restore_input_pending = false;
-            state.mouse.disable();
-            self.refresh_mouse_policy(&mut state);
-            return Ok(());
-        }
         let mode = if recovering {
             let Some(mode) = state.mouse.recovered_mode() else {
                 return Ok(());
@@ -202,9 +194,7 @@ impl StreamControlHandle {
         state.restore_input_pending = false;
         let (relative, _) = mouse_policy(&state, mode);
         state.mouse.enable(mode, relative)?;
-        // Opening Control is explicit. Transport recovery leaves another
-        // participant's control alone.
-        self.request_turn_locked(&mut state, true, recovering, false);
+        self.request_turn_locked(&mut state, true, false);
         if recovering {
             tracing::info!("remote input control restored after transport recovery");
         }

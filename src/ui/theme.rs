@@ -38,11 +38,7 @@ pub fn red_color() -> Color32 {
     if light_mode() { Color32::from_rgb(172, 52, 65) } else { Color32::from_rgb(241, 125, 132) }
 }
 pub const DANGER_FILL: Color32 = Color32::from_rgb(161, 56, 67);
-pub const CONTROLLED_TITLE_BG: Color32 = Color32::from_rgb(85, 34, 43);
-pub const CONTROLLED_TITLE_LINE: Color32 = Color32::from_rgb(140, 59, 72);
-pub const CONTROLLED_TITLE_TEXT: Color32 = Color32::from_rgb(255, 235, 238);
-pub const CONTROLLED_TITLE_BRAND_MAX: f32 = 210.0;
-pub const CONTROLLED_TITLE_GAP: f32 = 12.0;
+pub const CONTROLLED_BG: Color32 = Color32::from_rgb(30, 91, 180);
 pub fn hover_color() -> Color32 {
     if light_mode() { Color32::from_rgb(222, 231, 245) } else { Color32::from_rgb(44, 54, 69) }
 }

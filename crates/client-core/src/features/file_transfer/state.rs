@@ -20,6 +20,10 @@ pub enum TaskState {
     Skipped,
 }
 impl TaskState {
+    pub fn finished(self) -> bool {
+        matches!(self, Self::Done | Self::Cancelled | Self::Skipped)
+    }
+
     pub fn label(self) -> &'static str {
         let text = &t().features;
         match self {

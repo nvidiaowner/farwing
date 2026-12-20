@@ -1,7 +1,29 @@
 use super::*;
 use crate::i18n::t;
+use farwing_protocol::caps;
+
+#[derive(Clone, Copy)]
+pub(super) enum DeviceTool {
+    Files,
+    Ports,
+}
+
+impl DeviceTool {
+    pub(super) fn capability(self) -> &'static str {
+        match self {
+            Self::Files => caps::FILES,
+            Self::Ports => caps::PORTS,
+        }
+    }
+}
 
 impl DeviceCenterApp {
+    pub(super) fn open_tool(&mut self, id: String, tool: DeviceTool) {
+        match tool {
+            DeviceTool::Files => self.open_file_transfer(id),
+            DeviceTool::Ports => self.open_port_mapping(id),
+        }
+    }
     pub(in crate::application::app) fn open_file_transfer(&mut self, id: String) {
         if self.logout_pending {
             return;

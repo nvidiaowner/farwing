@@ -546,6 +546,17 @@ pub(super) fn cleanup(root: &Path, key: &str, items: &[PartialFile]) -> Result<(
     }
     Ok(())
 }
+pub(super) fn locations() -> impl Iterator<Item = FileEntry> {
+    crate::platform::windows::file_locations::known_folders()
+        .into_iter()
+        .map(|(path, name, icon)| FileEntry {
+            entry_type: entry::DIRECTORY,
+            name: name.into(),
+            full_path: path.to_string_lossy().into_owned(),
+            icon_type: icon.into(),
+            ..Default::default()
+        })
+}
 pub(super) fn local_list(path: &str) -> Result<Vec<FileEntry>> {
     if path == ":/" {
         let mut entries: Vec<_> = ('A'..='Z')
@@ -560,17 +571,7 @@ pub(super) fn local_list(path: &str) -> Result<Vec<FileEntry>> {
                 })
             })
             .collect();
-        entries.extend(
-            crate::platform::windows::file_locations::known_folders()
-                .into_iter()
-                .map(|(path, name, icon)| FileEntry {
-                    entry_type: entry::DIRECTORY,
-                    name: name.into(),
-                    full_path: path.to_string_lossy().into_owned(),
-                    icon_type: icon.into(),
-                    ..Default::default()
-                }),
-        );
+        entries.extend(locations());
         return Ok(entries);
     }
     let root = canonical_dir(std::path::Path::new(path))?;
@@ -606,17 +607,21 @@ pub(super) fn local_list(path: &str) -> Result<Vec<FileEntry>> {
         });
         ensure!(entries.len() <= MAX_FILES, "{}", t().features.transfer_too_many_entries);
     }
-    entries.sort_by(|a, b| {
-        (a.entry_type >= entry::FILE, a.name.to_lowercase())
-            .cmp(&(b.entry_type >= entry::FILE, b.name.to_lowercase()))
-    });
+    entries.sort_by_cached_key(|e| (e.entry_type >= entry::FILE, e.name.to_lowercase()));
     Ok(entries)
 }
+#[cfg(feature = "controller")]
+pub(super) const MAX_RECORDS: usize = 256;
 #[cfg(feature = "controller")]
 #[derive(Clone)]
 pub(crate) struct Store(PathBuf);
 #[cfg(feature = "controller")]
 impl Store {
+    #[cfg(test)]
+    pub(super) fn test_file(path: PathBuf) -> Self {
+        Self(path)
+    }
+
     pub(crate) fn new(account: &str, device: &str) -> Result<Self> {
         crate::account::api::validate_device_id(device)?;
         ensure!(!account.is_empty(), "{}", t().features.transfer_account_unknown);
@@ -638,7 +643,7 @@ impl Store {
         f.take(64 * 1024 * 1024 + 1).read_to_end(&mut b)?;
         ensure!(b.len() <= 64 * 1024 * 1024, "{}", t().features.transfer_history_too_large);
         let records: Vec<Record> = serde_json::from_slice(&b)?;
-        ensure!(records.len() <= 256, "{}", t().features.transfer_history_too_long);
+        ensure!(records.len() <= MAX_RECORDS, "{}", t().features.transfer_history_too_long);
         for r in &records {
             ensure!(uuid::Uuid::parse_str(&r.key).is_ok(), "{}", t().features.transfer_record_id_invalid);
             validate_manifest(&r.files)?;
@@ -648,9 +653,10 @@ impl Store {
         }
         Ok(records)
     }
-    pub(super) fn save(&self, r: &[Record]) -> Result<()> {
-        ensure!(r.len() <= 256, "{}", t().features.transfer_records_full);
-        let b = serde_json::to_vec(r)?;
+    pub(super) fn save(&self, records: &[std::sync::Arc<Record>]) -> Result<()> {
+        use serde::Serializer;
+        let mut b = Vec::new();
+        serde_json::Serializer::new(&mut b).collect_seq(records.iter().map(|r| r.as_ref()))?;
         ensure!(b.len() <= 64 * 1024 * 1024, "{}", t().features.transfer_records_too_large);
         crate::storage::write_bytes(&self.0, &b)
     }

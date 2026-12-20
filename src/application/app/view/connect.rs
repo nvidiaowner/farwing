@@ -449,6 +449,7 @@ impl DeviceCenterApp {
                 self.selected_device_id = Some(id);
                 self.start_viewer_mode(view_only, false);
             }
+            Some((id, super::friends::DeviceAction::Tool(tool))) => self.open_tool(id, tool),
             Some((id, super::friends::DeviceAction::Details)) => self.open_details(id),
             None => {}
         }
@@ -489,10 +490,29 @@ impl DeviceCenterApp {
             detail: &detail,
             selected,
         };
+        let controller = self
+            .devices
+            .as_ref()
+            .map(|list| list.current_device.device_id.clone());
+        let logout = self.logout_pending;
         let mut action = None;
         let actions = |ui: &mut egui::Ui| {
             if let Some(view_only) = device_list::connection_buttons(ui, issue.as_deref()) {
                 action = Some(DeviceAction::Connect { view_only });
+            }
+            if device.platform.is_desktop()
+                && let Some(controller) = controller.as_deref()
+            {
+                for tool in [
+                    super::port_mapping::DeviceTool::Ports,
+                    super::port_mapping::DeviceTool::Files,
+                ] {
+                    if device.granted(tool.capability())
+                        && tool.button(ui, device, controller, logout, None)
+                    {
+                        action = Some(DeviceAction::Tool(tool));
+                    }
+                }
             }
             if ui
                 .add(crate::ui::controls::secondary(t().common.details))

@@ -552,13 +552,22 @@ pub(super) fn show_stream_control_window(
         mic.error.as_deref(),
     );
     let snapshot = handle.snapshot();
-    crate::ui::controls::observe_notice(
-        ctx,
-        "remote-input-error",
-        t().viewer.control_stopped,
-        crate::ui::controls::DialogIcon::Error,
-        snapshot.mouse_error.as_deref(),
-    );
+    if snapshot.control_intent {
+        if crate::ui::controls::observe_notice_action(
+            ctx,
+            "remote-input-error",
+            t().viewer.control_stopped,
+            crate::ui::controls::DialogIcon::Error,
+            snapshot.mouse_error.as_deref(),
+            t().viewer.retry_control,
+        ) == Some(true)
+        {
+            crate::ui::controls::clear_notice(ctx, "remote-input-error");
+            handle.set_control_intent(true);
+        }
+    } else {
+        crate::ui::controls::clear_notice(ctx, "remote-input-error");
+    }
     state.display.select_screen(screen_id);
     crate::ui::controls::progress_notice(
         ctx,
@@ -1252,9 +1261,8 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", t().viewer.clip
                                     Some(t().features.remote_input_system_command_windows_only)
                                 } else if snapshot.mouse_pending
                                     || snapshot.mouse_mode == MouseMode::View
-                                    || handle.mouse().waiting_for_neutral()
                                 {
-                                    Some(t().features.remote_input_control_off_or_keys_held)
+                                    Some(t().features.remote_input_control_not_ready)
                                 } else {
                                     None
                                 };

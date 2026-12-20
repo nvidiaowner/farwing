@@ -225,6 +225,56 @@ fn diagnostics_button(
     start
 }
 
+impl super::port_mapping::DeviceTool {
+    /// Identical availability and activity cues in the device list and details.
+    pub(super) fn button(
+        self,
+        ui: &mut egui::Ui,
+        device: &DeviceInfo,
+        controller: &str,
+        logout: bool,
+        width: Option<f32>,
+    ) -> bool {
+        let text = &t().center;
+        let id = &device.device_id;
+        let online = device.is_connected() && device.controllable && device.controlled_support;
+        let (label, glyph, available, active) = match self {
+            Self::Files => (
+                text.file_transfer,
+                Glyph::Files,
+                online,
+                crate::features::file_transfer::service::is_transferring(controller, id),
+            ),
+            Self::Ports => {
+                let service = crate::features::port_mapping::service::status(controller, id);
+                (
+                    text.port_forwarding,
+                    Glyph::PortMapping,
+                    online || service.is_some(),
+                    service.is_some_and(|s| s.enabled),
+                )
+            }
+        };
+        let width = width.unwrap_or_else(|| {
+            ui.painter()
+                .layout_no_wrap(label.into(), FontId::proportional(theme::BODY), text_color())
+                .size()
+                .x
+                + 45.0
+        });
+        detail_button(
+            ui,
+            label,
+            glyph,
+            available && !logout,
+            vec2(width, theme::CONTROL_HEIGHT),
+            if active { ButtonTone::Primary } else { ButtonTone::Normal },
+        )
+        .on_disabled_hover_text(text.offline_or_not_allowed)
+        .clicked()
+    }
+}
+
 /// A footer button's width: at least 144, enough for its glyph and label.
 fn footer_width(ui: &egui::Ui, label: &str) -> f32 {
     let label = ui

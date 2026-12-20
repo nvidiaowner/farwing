@@ -7,7 +7,6 @@ pub(crate) enum Icon {
     Back,
     Forward,
     Up,
-    Search,
     Refresh,
     Pause,
     Resume,
@@ -15,107 +14,6 @@ pub(crate) enum Icon {
     Collapse,
     Expand,
     Computer,
-}
-
-// Fixed slots deliberately do not advance the parent's cursor. A breadcrumb's
-// child layout must never move the adjacent search/refresh buttons.
-pub(crate) fn icon_at(ui: &mut Ui, rect: Rect, icon: Icon, label: &str, enabled: bool) -> Response {
-    let response = ui.interact(
-        rect,
-        ui.id().with(label),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    if enabled && response.hovered() {
-        ui.painter()
-            .rect_filled(rect, theme::CONTROL_RADIUS, theme::hover_color());
-    }
-    paint_icon(
-        ui.painter(),
-        rect,
-        icon,
-        if !enabled {
-            theme::disabled_color()
-        } else if response.hovered() {
-            theme::text_color()
-        } else {
-            theme::muted_color()
-        },
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    response.on_hover_text(label)
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ButtonStyle {
-    Quiet,
-    Secondary,
-    Primary,
-}
-
-pub(crate) fn button_at(
-    ui: &mut Ui,
-    rect: Rect,
-    label: &str,
-    enabled: bool,
-    style: ButtonStyle,
-) -> Response {
-    let response = ui.interact(
-        rect,
-        ui.id()
-            .with((label, rect.min.x.to_bits(), rect.min.y.to_bits())),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let fill = match style {
-        ButtonStyle::Primary if enabled => theme::accent_color(),
-        ButtonStyle::Primary | ButtonStyle::Secondary => theme::surface_color(),
-        ButtonStyle::Quiet => Color32::TRANSPARENT,
-    };
-    let fill = if response.hovered() && enabled && !matches!(style, ButtonStyle::Primary) {
-        theme::hover_color()
-    } else {
-        fill
-    };
-    let stroke = if matches!(style, ButtonStyle::Secondary) {
-        Stroke::new(1., theme::line_color())
-    } else {
-        Stroke::NONE
-    };
-    ui.painter().rect(
-        rect,
-        theme::CONTROL_RADIUS,
-        fill,
-        stroke,
-        egui::StrokeKind::Inside,
-    );
-    let color = if !enabled {
-        theme::disabled_color()
-    } else if matches!(style, ButtonStyle::Primary) {
-        Color32::WHITE
-    } else {
-        theme::text_color()
-    };
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        label.into(),
-        FontId::proportional(theme::COMPACT_TEXT),
-        color,
-    );
-    job.wrap.max_width = (rect.width() - 12.).max(0.);
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    let galley = ui.fonts_mut(|f| f.layout_job(job));
-    ui.painter()
-        .with_clip_rect(rect.intersect(ui.clip_rect()))
-        .galley(rect.center() - galley.size() / 2., galley, color);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    response
 }
 
 pub(crate) fn icon(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> Response {
@@ -158,10 +56,6 @@ pub(crate) fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color
             line(vec2(0., 6.), vec2(0., -6.));
             line(vec2(0., -6.), vec2(-5., -1.));
             line(vec2(0., -6.), vec2(5., -1.));
-        }
-        Icon::Search => {
-            p.circle_stroke(c - vec2(2., 2.), 5., s);
-            line(vec2(2., 2.), vec2(7., 7.));
         }
         Icon::Refresh => {
             let points = (0..25)
@@ -210,7 +104,7 @@ pub(crate) fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color
 pub(crate) fn text(ui: &Ui, rect: Rect, value: &str, color: Color32, right: bool) {
     let mut job = egui::text::LayoutJob::simple_singleline(
         value.into(),
-        FontId::proportional(theme::SMALL),
+        FontId::proportional(theme::COMPACT_TEXT),
         color,
     );
     job.wrap.max_width = rect.width().max(0.);
@@ -235,7 +129,7 @@ pub(crate) fn panel(ui: &Ui, rect: Rect, active: bool) {
     ui.painter().rect(
         rect,
         theme::CONTROL_RADIUS,
-        theme::sidebar_color(),
+        theme::surface_color(),
         Stroke::new(
             1.,
             if active {
@@ -268,11 +162,19 @@ pub(crate) fn divider(ui: &mut Ui, rect: Rect, id: egui::Id, vertical: bool) -> 
     response
 }
 
+pub(crate) fn checkbox(ui: &mut Ui, row: Rect, checked: bool, partial: bool) -> Response {
+    let mut value = checked;
+    ui.place(
+        Rect::from_center_size(row.left_center() + vec2(14., 0.), vec2(24., 24.)),
+        egui::Checkbox::without_text(&mut value).indeterminate(partial),
+    )
+}
+
 pub(crate) fn file_columns(rect: Rect) -> [Rect; 3] {
     let size_x = rect.right() - theme::FILES_SIZE_WIDTH;
     let date_x = size_x - theme::FILES_DATE_WIDTH;
     [
-        Rect::from_min_max(rect.min, pos2(date_x, rect.bottom())),
+        Rect::from_min_max(rect.min + vec2(26., 0.), pos2(date_x, rect.bottom())),
         Rect::from_min_max(pos2(date_x, rect.top()), pos2(size_x, rect.bottom())),
         Rect::from_min_max(pos2(size_x, rect.top()), rect.max),
     ]
@@ -303,7 +205,7 @@ pub(crate) fn file_row(
         );
     }
     let cols = file_columns(r);
-    let ir = Rect::from_center_size(r.left_center() + vec2(15., 0.), vec2(18., 18.));
+    let ir = Rect::from_center_size(cols[0].left_center() + vec2(15., 0.), vec2(18., 18.));
     super::file_icons::paint(ui.painter(), ir, name, entry_type, icon_type);
     let mut name_rect = cols[0];
     name_rect.min.x += 32.;

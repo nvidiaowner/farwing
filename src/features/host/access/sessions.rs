@@ -87,9 +87,8 @@ pub(super) fn disconnect_session(state: &mut Ownership, expected: &str, managed:
     if managed {
         if !state
             .status
-            .connections
+            .participants()
             .iter()
-            .chain(state.status.connection.iter())
             .any(|c| c.session_id == expected && !c.observation_lost)
         {
             return false;
@@ -121,7 +120,7 @@ pub(super) fn block_control(state: &mut Ownership, expected: &str, blocked: bool
     if managed {
         if !state
             .status
-            .connections
+            .participants()
             .iter()
             .any(|c| c.session_id == expected && !c.observation_lost)
         {
@@ -212,6 +211,7 @@ pub(super) fn clear_session(state: &mut Ownership) {
     state.connected_since = None;
     state.status.connection = None;
     state.status.connections.clear();
+    state.status.controller = None;
     state.participants.clear();
     state.update_notice = None;
     if state.status.connected {
