@@ -18,6 +18,10 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 linux_host_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+echo "==> Chinese UI translations (Qt/LXQt/pcmanfm-qt)"
+sudo apt-get install -y --no-install-recommends \
+    pcmanfm-qt-l10n libfm-qt-l10n qt6-translations-l10n liblxqt-l10n
+
 echo "==> uinput permission for native touch"
 printf '%s\n' 'KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' \
     | sudo tee /etc/udev/rules.d/60-farwing-uinput.rules >/dev/null
