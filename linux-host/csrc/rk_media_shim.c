@@ -1,5 +1,7 @@
 #include "rk_media_shim.h"
 
+#include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -124,10 +126,10 @@ static int apply_rc_cfg(RkEncoder *enc, uint32_t bitrate_bps, uint32_t fps) {
     mpp_enc_cfg_set_s32(enc->cfg, "rc:bps_target", (int32_t)bps_target);
     mpp_enc_cfg_set_s32(enc->cfg, "rc:bps_max", (int32_t)bps_max);
     mpp_enc_cfg_set_s32(enc->cfg, "rc:bps_min", (int32_t)bps_min);
-    mpp_enc_cfg_set_s32(enc->cfg, "rc:fps_in_flex", 1);
+    mpp_enc_cfg_set_s32(enc->cfg, "rc:fps_in_flex", 0);
     mpp_enc_cfg_set_s32(enc->cfg, "rc:fps_in_num", (int32_t)fps);
     mpp_enc_cfg_set_s32(enc->cfg, "rc:fps_in_denorm", 1);
-    mpp_enc_cfg_set_s32(enc->cfg, "rc:fps_out_flex", 1);
+    mpp_enc_cfg_set_s32(enc->cfg, "rc:fps_out_flex", 0);
     mpp_enc_cfg_set_s32(enc->cfg, "rc:fps_out_num", (int32_t)fps);
     mpp_enc_cfg_set_s32(enc->cfg, "rc:fps_out_denorm", 1);
     /* Long GOP (4 seconds); PLI triggers instant IDR on demand. */
@@ -569,6 +571,26 @@ static int cpu_rgbx_to_nv12(RkEncoder *enc, const uint8_t *src,
     return 0;
 }
 
+/* Wait for implicit GPU write fences (dma_resv DMA_RESV_USAGE_WRITE) on the
+ * exported GBM DMA-BUF before RKMPP or RGA3 reads it. wlroots wlr-screencopy
+ * sends Ready immediately after glFlush() while Mali-G610 (Panthor) is still
+ * flushing tiles to DDR; without this wait, dual-core VEPU580 races Mali and
+ * tears moving windows along the x=width/2 tile boundary.
+ */
+static void wait_dmabuf_ready(int fd) {
+    if (fd < 0) return;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    for (;;) {
+        int rc = poll(&pfd, 1, 50);
+        if (rc >= 0 || errno != EINTR) {
+            break;
+        }
+    }
+}
+
 /* Try direct zero-copy DMA-BUF RGBX -> RKMPP (no RGA copy, no 1-frame delay, exact BT.709).
  * Returns 0 on success, 1 if direct path is inapplicable/unavailable (caller uses RGA), -1 on encode error.
  */
@@ -602,6 +624,7 @@ int rk_enc_encode_dmabuf(RkEncoder *enc, int src_fd,
     if (!enc || src_fd < 0 || !out_pkt || src_w == 0 || src_h == 0) return -1;
     if ((src_stride_bytes % 4) != 0 || src_stride_bytes < src_w * 4) return -1;
     if (ensure_clean_encoder(enc) != 0) return -1;
+    wait_dmabuf_ready(src_fd);
 
     int direct = try_direct_dmabuf(enc, src_fd, src_w, src_h, src_stride_bytes,
                                    src_pix_fmt, y_invert, force_idr, out_pkt);
@@ -632,6 +655,7 @@ int rk_enc_pipeline_dmabuf(RkEncoder *enc, int src_fd,
     if (!enc || src_fd < 0 || !out_pkt || src_w == 0 || src_h == 0) return -1;
     if ((src_stride_bytes % 4) != 0 || src_stride_bytes < src_w * 4) return -1;
     if (ensure_clean_encoder(enc) != 0) return -1;
+    wait_dmabuf_ready(src_fd);
 
     /* Fast path: 1:1 non-inverted DMA-BUF feeds directly into VEPU580 hardware CSC + encoder!
      * Saves 45.6 MB/frame DDR traffic, skips RGA completely, and avoids 1-frame pipeline delay.

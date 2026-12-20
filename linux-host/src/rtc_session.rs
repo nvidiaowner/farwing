@@ -429,6 +429,11 @@ type Refusal = (&'static str, &'static str);
 
 // =========================================================== HOST SESSION
 
+enum DisplayOpRequest {
+    SetMode(Size),
+    SetScale(u32),
+}
+
 struct StreamRuntimeState {
     settings: StreamSettings,
     active_codec: HwCodec,
@@ -439,7 +444,8 @@ struct StreamRuntimeState {
     screen_width: u32,
     screen_height: u32,
     screen_refresh: u32,
-    resize: Option<(Size, tokio::sync::oneshot::Sender<Result<()>>)>,
+    screen_scale: u32,
+    display_op: Option<(DisplayOpRequest, tokio::sync::oneshot::Sender<Result<()>>)>,
     capturing: bool,
     displays_rev: u64,
     stream_rev: u64,
@@ -457,10 +463,11 @@ struct StreamRuntimeState {
 }
 
 impl StreamRuntimeState {
-    fn set_output(&mut self, (width, height, refresh): (u32, u32, u32)) {
+    fn set_output(&mut self, (width, height, refresh): (u32, u32, u32), scale: u32) {
         self.screen_width = width;
         self.screen_height = height;
         self.screen_refresh = refresh;
+        self.screen_scale = scale;
     }
 
     fn can_resize(&self) -> bool {
@@ -742,7 +749,8 @@ impl HostSession {
                 screen_width: 0,
                 screen_height: 0,
                 screen_refresh: 0,
-                resize: None,
+                screen_scale: 100,
+                display_op: None,
                 capturing: true,
                 displays_rev: 0,
                 stream_rev: 0,
@@ -1412,23 +1420,23 @@ impl HostSession {
         }
     }
 
-    async fn resize(&self, size: Size) -> Result<(), Refusal> {
+    async fn apply_display_op(&self, op: DisplayOpRequest) -> Result<(), Refusal> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let mut st = self.state.lock().unwrap();
             if !self.media_cfg.headless || !st.can_resize() {
                 return Err((error_code::FORBIDDEN, "not_allowed"));
             }
-            if st.resize.is_some() {
+            if st.display_op.is_some() {
                 return Err((error_code::BUSY, "updating"));
             }
-            st.resize = Some((size, tx));
+            st.display_op = Some((op, tx));
         }
         let failed = (error_code::UNAVAILABLE, "failed");
         tokio::select! {
             _ = self.cancel.cancelled() => Err(failed),
             result = rx => result.map_err(|_| failed)?.map_err(|e| {
-                tracing::warn!(error = %e, "headless mode change failed");
+                tracing::warn!(error = %e, "headless display config change failed");
                 failed
             }),
         }
@@ -1445,13 +1453,29 @@ impl HostSession {
     }
 
     async fn configure_display(&self, request: wire::DisplayRequest) -> Result<(), Refusal> {
-        let Some(wire::DisplayOp::SetMode(mode)) = request.op else {
-            return Err((error_code::UNSUPPORTED, "unsupported_mode"));
-        };
-        if mode.id != 0 || !(320..=3840).contains(&mode.width) || !(200..=2160).contains(&mode.height) {
-            return Err((error_code::BAD_REQUEST, "invalid"));
+        match request.op {
+            Some(wire::DisplayOp::SetMode(mode)) => {
+                if mode.id != 0
+                    || !(320..=3840).contains(&mode.width)
+                    || !(200..=2160).contains(&mode.height)
+                {
+                    return Err((error_code::BAD_REQUEST, "invalid"));
+                }
+                self.apply_display_op(DisplayOpRequest::SetMode(Size {
+                    width: mode.width,
+                    height: mode.height,
+                }))
+                .await
+            }
+            Some(wire::DisplayOp::SetScale(scale)) => {
+                if scale.id != 0 || !crate::wayland::SUPPORTED_SCALES.contains(&scale.scale) {
+                    return Err((error_code::BAD_REQUEST, "invalid"));
+                }
+                self.apply_display_op(DisplayOpRequest::SetScale(scale.scale))
+                    .await
+            }
+            _ => Err((error_code::UNSUPPORTED, "unsupported_mode")),
         }
-        self.resize(Size { width: mode.width, height: mode.height }).await
     }
 
     fn configure_stream(&self, req: wire::StreamRequest) -> Result<(), Refusal> {
@@ -1684,9 +1708,13 @@ impl HostSession {
                 modes,
                 preferred: Some(current),
                 initial: None,
-                scale: 100,
-                recommended_scale: 100,
-                scales: vec![100],
+                scale: st.screen_scale,
+                recommended_scale: crate::wayland::recommended_scale_for(st.screen_height),
+                scales: if self.media_cfg.headless {
+                    crate::wayland::SUPPORTED_SCALES.to_vec()
+                } else {
+                    vec![st.screen_scale]
+                },
                 track,
                 mirror: false,
                 quarter_turns: 0,
@@ -2030,7 +2058,8 @@ impl HostSession {
             };
 
             let mut output = wl.output_size();
-            s.state.lock().unwrap().set_output(output);
+            let mut scale = wl.output_scale();
+            s.state.lock().unwrap().set_output(output, scale);
 
             // The channels can finish HELLO before Wayland reports its first mode.
             let ready = Arc::clone(&s);
@@ -2043,31 +2072,53 @@ impl HostSession {
             let mut next_pace_at = Instant::now();
 
             while !s.cancel.is_cancelled() && !s.capture_cancel.load(Ordering::Acquire) {
-                // Mode changes run between frames, even when capture is paused.
+                // Display mode & scale changes run between frames, even when capture is paused.
                 let request = {
                     let mut st = s.state.lock().unwrap();
-                    let request = st.resize.take();
+                    let request = st.display_op.take();
                     request.filter(|_| st.can_resize())
                 };
-                let reply = request.map(|(size, tx)| {
-                    let result = if (size.width, size.height) == (output.0, output.1) {
-                        Ok(())
-                    } else {
-                        wl.discard_prefetch();
-                        wl.set_headless_mode(size.width, size.height)
+                let reply = request.map(|(op, tx)| {
+                    let result = match op {
+                        DisplayOpRequest::SetMode(size) => {
+                            if (size.width, size.height) == (output.0, output.1) {
+                                Ok(())
+                            } else {
+                                wl.discard_prefetch();
+                                wl.set_headless_mode(size.width, size.height, scale)
+                            }
+                        }
+                        DisplayOpRequest::SetScale(next_scale) => {
+                            if next_scale == scale {
+                                Ok(())
+                            } else {
+                                wl.set_headless_scale(next_scale)
+                            }
+                        }
                     };
                     (tx, result)
                 });
-                let changed = output != wl.output_size();
-                if changed {
-                    wl.discard_prefetch();
+                let size_changed = output != wl.output_size();
+                let scale_changed = scale != wl.output_scale();
+                if size_changed || scale_changed {
                     output = wl.output_size();
-                    s.state.lock().unwrap().set_output(output);
-                    encoder = None;
+                    scale = wl.output_scale();
+                    s.state.lock().unwrap().set_output(output, scale);
+                    if size_changed {
+                        wl.discard_prefetch();
+                        encoder = None;
+                    }
+                    // Remember the controller's display resolution & HiDPI scale across restarts.
+                    s.host.save_last_display(output.0, output.1, scale);
                 }
                 if let Some((tx, result)) = reply {
+                    if result.is_ok() {
+                        s.host.save_last_display(output.0, output.1, scale);
+                    }
                     let _ = tx.send(result);
-                } else if changed && s.streaming_enabled.load(Ordering::Acquire) {
+                } else if (size_changed || scale_changed)
+                    && s.streaming_enabled.load(Ordering::Acquire)
+                {
                     // Another participant changed the shared Wayland output.
                     let _ = rt.block_on(s.send_state(0, SessionBody::Displays(s.build_displays_snapshot())));
                     let _ = rt.block_on(s.send_state(0, SessionBody::Stream(s.build_stream_state_snapshot())));

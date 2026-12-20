@@ -78,6 +78,71 @@ pub enum CapturedFrame<'a> {
     },
 }
 
+/// Supported HiDPI scale percentages (100%..=250%, matching Windows display settings).
+pub const SUPPORTED_SCALES: [u32; 7] = [100, 125, 150, 175, 200, 225, 250];
+
+pub fn recommended_scale_for(height: u32) -> u32 {
+    if height >= 2160 {
+        150
+    } else if height >= 1440 {
+        125
+    } else {
+        100
+    }
+}
+
+fn format_scale_arg(scale_pct: u32) -> String {
+    let clamped = scale_pct.clamp(100, 300);
+    format!("{:.2}", f64::from(clamped) / 100.0)
+}
+
+fn nearest_supported_scale(scale_f: f64) -> u32 {
+    let pct = (scale_f * 100.0).round().clamp(100.0, 250.0) as u32;
+    SUPPORTED_SCALES
+        .into_iter()
+        .min_by_key(|s| s.abs_diff(pct))
+        .unwrap_or(100)
+}
+
+/// Best-effort sync of XSettings/Xft DPI for XFCE & XWayland apps when Wayland scale changes.
+pub fn sync_desktop_dpi(scale_pct: u32) {
+    let dpi = ((96 * scale_pct) / 100).clamp(96, 288);
+    let dpi_str = dpi.to_string();
+    let _ = Command::new("xfconf-query")
+        .args(["-c", "xsettings", "-p", "/Xft/DPI", "-n", "-t", "int", "-s", &dpi_str])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// Read the active fractional scale of `HEADLESS-1` via `wlr-randr`.
+fn query_wlr_randr_scale(runtime_dir: Option<&str>, wayland_display: Option<&str>) -> Option<u32> {
+    let mut cmd = Command::new("wlr-randr");
+    if let Some(dir) = runtime_dir {
+        cmd.env("XDG_RUNTIME_DIR", dir);
+    }
+    if let Some(disp) = wayland_display {
+        cmd.env("WAYLAND_DISPLAY", disp);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Scale:") {
+            if let Ok(v) = rest.trim().parse::<f64>()
+                && v.is_finite()
+                && v >= 0.5
+            {
+                return Some(nearest_supported_scale(v));
+            }
+        }
+    }
+    None
+}
+
 /// Optional child headless `labwc` compositor managed by `farwing-linux-host`.
 pub struct HeadlessCompositor {
     child: Child,
@@ -91,6 +156,7 @@ impl HeadlessCompositor {
         width: u32,
         height: u32,
         fps: u32,
+        scale_pct: u32,
         render_node: &str,
     ) -> Result<Self> {
         let uid = unsafe { libc::getuid() };
@@ -146,21 +212,30 @@ impl HeadlessCompositor {
             std::thread::sleep(Duration::from_millis(50));
         };
 
-        // Configure requested mode (e.g. 1920x1080@60Hz) via wlr-randr.
+        // Configure requested mode & HiDPI scale (e.g. 3840x2160@60Hz @ 150%) via wlr-randr.
         let mode = format!("{width}x{height}@{fps}Hz");
-        let output_name = wlr_randr_output_name(&runtime_dir, &wayland_display)
+        let output_name = wlr_randr_output_name(Some(&runtime_dir), Some(&wayland_display))
             .unwrap_or_else(|| "HEADLESS-1".to_owned());
+        let scale_arg = format_scale_arg(scale_pct);
         let status = Command::new("wlr-randr")
-            .args(["--output", &output_name, "--custom-mode", &mode])
+            .args([
+                "--output",
+                &output_name,
+                "--custom-mode",
+                &mode,
+                "--scale",
+                &scale_arg,
+            ])
             .env("XDG_RUNTIME_DIR", &runtime_dir)
             .env("WAYLAND_DISPLAY", &wayland_display)
             .status();
         match status {
             Ok(s) if s.success() => {
-                tracing::info!(%compositor, %wayland_display, %runtime_dir, %mode, %render_node, "headless compositor ready");
+                sync_desktop_dpi(scale_pct);
+                tracing::info!(%compositor, %wayland_display, %runtime_dir, %mode, scale_pct, %render_node, "headless compositor ready");
             }
             Ok(s) => {
-                tracing::warn!(%compositor, %wayland_display, %mode, code = ?s.code(), "wlr-randr custom-mode failed (using compositor default)");
+                tracing::warn!(%compositor, %wayland_display, %mode, scale_pct, code = ?s.code(), "wlr-randr custom-mode failed (using compositor default)");
             }
             Err(e) => {
                 tracing::warn!(%compositor, %wayland_display, error = %e, "wlr-randr unavailable");
@@ -183,12 +258,18 @@ impl Drop for HeadlessCompositor {
     }
 }
 
-fn wlr_randr_output_name(runtime_dir: &str, wayland_display: &str) -> Option<String> {
-    let output = Command::new("wlr-randr")
-        .env("XDG_RUNTIME_DIR", runtime_dir)
-        .env("WAYLAND_DISPLAY", wayland_display)
-        .output()
-        .ok()?;
+fn wlr_randr_output_name(
+    runtime_dir: Option<&str>,
+    wayland_display: Option<&str>,
+) -> Option<String> {
+    let mut cmd = Command::new("wlr-randr");
+    if let Some(dir) = runtime_dir {
+        cmd.env("XDG_RUNTIME_DIR", dir);
+    }
+    if let Some(disp) = wayland_display {
+        cmd.env("WAYLAND_DISPLAY", disp);
+    }
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -352,6 +433,7 @@ struct WlState {
     output_width: u32,
     output_height: u32,
     output_refresh_hz: u32,
+    output_scale_pct: u32,
 
     // Per-frame screencopy negotiation state
     dmabuf_offer: Option<DmaBufOffer>,
@@ -376,6 +458,7 @@ impl Default for WlState {
             output_width: 1920,
             output_height: 1080,
             output_refresh_hz: 60,
+            output_scale_pct: 100,
             dmabuf_offer: None,
             shm_offer: None,
             buffer_done: false,
@@ -467,22 +550,30 @@ impl Dispatch<wl_output::WlOutput, ()> for WlState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Mode {
-            flags,
-            width,
-            height,
-            refresh,
-        } = event
-        {
-            if let WEnum::Value(f) = flags {
-                if f.contains(wl_output::Mode::Current) && width > 0 && height > 0 {
-                    state.output_width = width as u32;
-                    state.output_height = height as u32;
-                    if refresh > 0 {
-                        state.output_refresh_hz = ((refresh as u32) + 500) / 1000;
+        match event {
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                refresh,
+            } => {
+                if let WEnum::Value(f) = flags {
+                    if f.contains(wl_output::Mode::Current) && width > 0 && height > 0 {
+                        state.output_width = width as u32;
+                        state.output_height = height as u32;
+                        if refresh > 0 {
+                            state.output_refresh_hz = ((refresh as u32) + 500) / 1000;
+                        }
                     }
                 }
             }
+            wl_output::Event::Scale { factor } if factor > 0 => {
+                // Integer fallback; fractional scale is queried accurately via wlr-randr.
+                if state.output_scale_pct == 100 || state.output_scale_pct % 100 == 0 {
+                    state.output_scale_pct = ((factor as u32) * 100).clamp(100, 250);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -705,10 +796,14 @@ impl WaylandBackend {
         };
 
         queue.roundtrip(&mut state)?;
+        if let Some(scale) = query_wlr_randr_scale(None, None) {
+            state.output_scale_pct = scale;
+        }
         tracing::info!(
             width = state.output_width,
             height = state.output_height,
             refresh_hz = state.output_refresh_hz,
+            scale_pct = state.output_scale_pct,
             has_dmabuf = state.dmabuf.is_some() && gbm.is_some(),
             has_vptr = vptr.is_some(),
             has_vkbd = vkbd.is_some(),
@@ -743,19 +838,51 @@ impl WaylandBackend {
         )
     }
 
-    pub fn set_headless_mode(&mut self, width: u32, height: u32) -> Result<()> {
+    pub fn output_scale(&self) -> u32 {
+        self.state.output_scale_pct
+    }
+
+    pub fn set_headless_mode(&mut self, width: u32, height: u32, scale_pct: u32) -> Result<()> {
         let mode = format!("{width}x{height}@{}Hz", self.output_size().2);
+        let output_name =
+            wlr_randr_output_name(None, None).unwrap_or_else(|| "HEADLESS-1".to_owned());
+        let scale_arg = format_scale_arg(scale_pct);
         let status = Command::new("wlr-randr")
-            .args(["--output", "HEADLESS-1", "--custom-mode", &mode])
+            .args([
+                "--output",
+                &output_name,
+                "--custom-mode",
+                &mode,
+                "--scale",
+                &scale_arg,
+            ])
             .status()?;
         if !status.success() {
-            bail!("wlr-randr {mode} failed: {status}");
+            bail!("wlr-randr {mode} scale={scale_arg} failed: {status}");
         }
         self.queue.roundtrip(&mut self.state)?;
         let (w, h, _) = self.output_size();
         if (w, h) != (width, height) {
             bail!("requested {mode}, compositor reported {w}x{h}");
         }
+        self.state.output_scale_pct = query_wlr_randr_scale(None, None).unwrap_or(scale_pct);
+        sync_desktop_dpi(self.state.output_scale_pct);
+        Ok(())
+    }
+
+    pub fn set_headless_scale(&mut self, scale_pct: u32) -> Result<()> {
+        let output_name =
+            wlr_randr_output_name(None, None).unwrap_or_else(|| "HEADLESS-1".to_owned());
+        let scale_arg = format_scale_arg(scale_pct);
+        let status = Command::new("wlr-randr")
+            .args(["--output", &output_name, "--scale", &scale_arg])
+            .status()?;
+        if !status.success() {
+            bail!("wlr-randr --scale {scale_arg} failed: {status}");
+        }
+        self.queue.roundtrip(&mut self.state)?;
+        self.state.output_scale_pct = query_wlr_randr_scale(None, None).unwrap_or(scale_pct);
+        sync_desktop_dpi(self.state.output_scale_pct);
         Ok(())
     }
 

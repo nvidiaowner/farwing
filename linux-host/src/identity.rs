@@ -54,6 +54,18 @@ pub struct ServerAccount {
     pub access_token: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedDisplaySettings {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default = "default_saved_scale")]
+    pub scale: u32,
+}
+
+fn default_saved_scale() -> u32 {
+    100
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PersistedState {
     pub installation_id: String,
@@ -70,6 +82,8 @@ pub struct PersistedState {
     pub friend_devices: Vec<CachedFriendDevice>,
     #[serde(default)]
     pub trusted_devices: Vec<TrustedDevice>,
+    #[serde(default)]
+    pub last_display: Option<SavedDisplaySettings>,
 }
 
 // Existing trust records without explicit permissions predate clipboard and display access.
@@ -136,6 +150,7 @@ impl HostIdentity {
                 own_devices: Vec::new(),
                 friend_devices: Vec::new(),
                 trusted_devices: Vec::new(),
+                last_display: None,
             };
             save_state(&path, &state)?;
             state
@@ -165,6 +180,24 @@ impl HostIdentity {
 
     pub fn snapshot(&self) -> PersistedState {
         self.state.read().unwrap().clone()
+    }
+
+    pub fn last_display(&self) -> Option<SavedDisplaySettings> {
+        self.state.read().unwrap().last_display
+    }
+
+    pub fn save_last_display(&self, width: u32, height: u32, scale: u32) {
+        let next = SavedDisplaySettings {
+            width,
+            height,
+            scale,
+        };
+        if self.last_display() == Some(next) {
+            return;
+        }
+        if let Err(error) = self.update(|s| s.last_display = Some(next)) {
+            tracing::warn!(%error, width, height, scale, "failed to persist display settings");
+        }
     }
 
     pub fn update<F>(&self, f: F) -> Result<()>

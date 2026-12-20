@@ -268,11 +268,23 @@ async fn main() -> Result<()> {
             let _compositor = if existing_wayland {
                 None
             } else {
+                let (init_w, init_h, init_scale) = if let Some(saved) = host.last_display() {
+                    tracing::info!(
+                        width = saved.width,
+                        height = saved.height,
+                        scale = saved.scale,
+                        "restoring saved controller display settings"
+                    );
+                    (saved.width, saved.height, saved.scale)
+                } else {
+                    (width, height, wayland::recommended_scale_for(height))
+                };
                 let comp = wayland::HeadlessCompositor::spawn(
                     &compositor,
-                    width,
-                    height,
+                    init_w,
+                    init_h,
                     fps,
+                    init_scale,
                     &render_node,
                 )?;
                 unsafe {
@@ -354,7 +366,7 @@ fn run_selftest(
         encoder::backend_description()
     );
     println!("Render node: {render_node} (compositor: {compositor})");
-    let comp = wayland::HeadlessCompositor::spawn(compositor, width, height, 60, &render_node)?;
+    let comp = wayland::HeadlessCompositor::spawn(compositor, width, height, 60, 100, &render_node)?;
     unsafe {
         std::env::set_var("XDG_RUNTIME_DIR", &comp.runtime_dir);
         std::env::set_var("WAYLAND_DISPLAY", &comp.wayland_display);
