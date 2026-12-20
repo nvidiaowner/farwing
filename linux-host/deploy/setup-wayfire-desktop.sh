@@ -63,7 +63,7 @@ cat > "$HOME/.local/bin/allinboom-wayfire" <<'SH'
 set -eu
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-export LANG=zh_CN.UTF-8 LC_ALL=zh_CN.UTF-8
+export LANG=zh_CN.UTF-8 LC_ALL=zh_CN.UTF-8 LANGUAGE=zh_CN:zh LC_MESSAGES=zh_CN.UTF-8
 export XDG_CURRENT_DESKTOP=XFCE XDG_SESSION_TYPE=wayland XDG_SESSION_DESKTOP=wayfire
 export GTK_THEME=Fluent-round-Light-compact
 export XCURSOR_THEME=farwing-blank XCURSOR_SIZE=24
