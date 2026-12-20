@@ -1,178 +1,229 @@
 #!/usr/bin/env bash
-# Run as the desktop user. Only the Farwing profile is regenerated on rerun.
-# Trixie: wayfire waybar fuzzel foot chromium swaylock htop python3 wl-clipboard wlr-randr.
-# Export FAI_EYE_BIN in the host environment if fai-eye isn't on PATH.
-# For the user service, replace --compositor wayfire with the printed wrapper path.
+# Install the unified AllinBoom RK3588 Win11 desktop session for Farwing:
+#   - one Wayfire session (headless,libinput with no monitor; drm,libinput when
+#     an HDMI/DP connector is connected), driven by ~/.config/wayfire.ini
+#   - one Farwing host service that attaches to that session (--attach-wayland)
+#   - one display-hotplug watcher that restarts the session between the two modes
+#   - native uinput multi-touch (requires /dev/uinput for group input)
+#   - Chromium launchers use the native Wayland wrapper
+#
+# Run as the desktop user (not root); sudo is used only for the udev rule.
+# The Win11 XFCE/Wayfire theme files in ~/.config, ~/.themes and ~/.icons are
+# user data and are preserved; this script only adds the required config bits.
 set -euo pipefail
 
-profile="${XDG_CONFIG_HOME:-$HOME/.config}/farwing-linux-host/desktop"
-mkdir -p "$profile"/{bin,applications,icons/FarwingBlank/cursors}
-cat > "$profile/start-wayfire" <<'SH'
+if [ "$(id -u)" -eq 0 ]; then
+    echo "Run as the desktop user, not root." >&2
+    exit 1
+fi
+linux_host_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+echo "==> uinput permission for native touch"
+printf '%s\n' 'KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' \
+    | sudo tee /etc/udev/rules.d/60-farwing-uinput.rules >/dev/null
+sudo udevadm control --reload-rules
+if [ -e /dev/uinput ]; then
+    sudo chgrp input /dev/uinput
+    sudo chmod 660 /dev/uinput
+fi
+if ! id -nG | tr ' ' '\n' | grep -qx input; then
+    echo "WARNING: add this user to group 'input' (sudo usermod -aG input $USER), then re-login." >&2
+fi
+
+echo "==> Chromium native Wayland launcher"
+mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
+cat > "$HOME/.local/bin/chromium" <<'SH'
 #!/bin/sh
-set -eu
-export FW_DESKTOP="$(dirname "$0")"
-export PATH="$FW_DESKTOP/bin:$PATH"
-export XDG_DATA_DIRS="$FW_DESKTOP:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-export XDG_CURRENT_DESKTOP=Wayfire XDG_SESSION_TYPE=wayland
-export XCURSOR_THEME=FarwingBlank XCURSOR_SIZE=24 XCURSOR_PATH="$FW_DESKTOP/icons"
-exec wayfire -c "$FW_DESKTOP/wayfire.ini"
+exec /usr/bin/chromium \
+  --ozone-platform=wayland \
+  --enable-wayland-ime \
+  --disable-features=Vulkan \
+  --enable-gpu-rasterization \
+  --enable-zero-copy \
+  --ignore-gpu-blocklist \
+  --enable-smooth-scrolling \
+  "$@"
 SH
-
-# Xcursor file: single image, nominal size 24, one transparent ARGB pixel.
-python3 - "$profile/icons/FarwingBlank/cursors" <<'PY'
-import struct
-import sys
+chmod +x "$HOME/.local/bin/chromium"
+python3 - <<'PY'
 from pathlib import Path
-
-image = 0xfffd0002
-cursor = struct.pack("<17I", 0x72756358, 16, 0x10000, 1, image, 24, 28,
-                     36, image, 24, 1, 1, 1, 0, 0, 0, 0)
-names = """left_ptr default arrow top_left_arrow pointer hand hand1 hand2 text xterm
-ibeam vertical-text cross crosshair plus watch wait progress left_ptr_watch help
-question_arrow move all-scroll grab grabbing openhand closedhand not-allowed
-forbidden no-drop copy alias context-menu zoom-in zoom-out cell dnd-move dnd-copy
-dnd-none sb_h_double_arrow sb_v_double_arrow size_all size_ver size_hor size_bdiag
-size_fdiag top_side bottom_side left_side right_side top_left_corner top_right_corner
-bottom_left_corner bottom_right_corner n-resize s-resize e-resize w-resize ne-resize
-nw-resize se-resize sw-resize ns-resize ew-resize nwse-resize nesw-resize col-resize
-row-resize"""
-for name in names.split():
-    (Path(sys.argv[1]) / name).write_bytes(cursor)
+src = Path('/usr/share/applications/chromium.desktop').read_text(encoding='utf-8').splitlines()
+out = []
+for line in src:
+    if line.startswith('Exec='):
+        line = f'Exec={Path.home()}/.local/bin/chromium %U'
+    out.append(line)
+dst = Path.home() / '.local/share/applications/chromium.desktop'
+dst.write_text('\n'.join(out) + '\n', encoding='utf-8')
 PY
 
-cat > "$profile/wayfire.ini" <<'INI'
-[core]
-plugins = autostart command move resize place decoration animate scale wm-actions switcher grid session-lock foreign-toplevel
-background_color = 0.035 0.063 0.11 1.0
-close_top_view = <alt> KEY_F4
-vwidth = 1
-vheight = 1
-
-[autostart]
-autostart_wf_shell = false
-panel = waybar -c "$FW_DESKTOP/waybar.json" -s "$FW_DESKTOP/waybar.css"
-
-[decoration]
-active_color = 0.13 0.19 0.29 0.95
-inactive_color = 0.08 0.11 0.17 0.9
-font = Sans 10
-
-[wm-actions]
-toggle_showdesktop = <super> KEY_D
-
-[scale]
-toggle = <super> KEY_W
-
-[command]
-binding_lock = <super> KEY_L
-command_lock = swaylock -c 09101c
-binding_monitor = <super> KEY_ESC
-command_monitor = fw-foot -e htop
-binding_terminal = <super> KEY_ENTER
-command_terminal = fw-foot
-binding_launcher = <super> KEY_SPACE
-command_launcher = fw-launch
-binding_browser = <super> KEY_B
-command_browser = fw-chromium
-binding_eye = <super> KEY_F
-command_eye = fw-eye
-INI
-
-cat > "$profile/bin/fw-launch" <<'SH'
+echo "==> unified Wayfire session wrapper (DRM when monitor connected, headless otherwise)"
+cat > "$HOME/.local/bin/allinboom-wayfire" <<'SH'
 #!/bin/sh
-exec fuzzel --config="$FW_DESKTOP/fuzzel.ini"
+set -eu
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export LANG=zh_CN.UTF-8 LC_ALL=zh_CN.UTF-8
+export XDG_CURRENT_DESKTOP=XFCE XDG_SESSION_TYPE=wayland XDG_SESSION_DESKTOP=wayfire
+export GTK_THEME=Fluent-round-Light-compact
+export XCURSOR_THEME=farwing-blank XCURSOR_SIZE=24
+export QT_QPA_PLATFORM="wayland;xcb" QT_QPA_PLATFORMTHEME=lxqt
+export GDK_BACKEND=wayland,x11
+export MOZ_ENABLE_WAYLAND=1 ELECTRON_OZONE_PLATFORM_HINT=wayland
+export GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx XMODIFIERS=@im=fcitx SDL_IM_MODULE=fcitx
+export WLR_RENDER_DRM_DEVICE=/dev/dri/renderD130
+export WLR_LIBINPUT_NO_DEVICES=1
+export LIBSEAT_BACKEND=seatd
+connected=0
+for s in /sys/class/drm/card0-*/status; do
+    [ -e "$s" ] || continue
+    case "${s##*/}" in *Writeback*) continue ;; esac
+    if [ "$(cat "$s")" = "connected" ]; then connected=1; fi
+done
+if [ "$connected" = "1" ]; then
+    export WLR_BACKENDS=drm,libinput
+    export WLR_DRM_DEVICES=/dev/dri/card0
+else
+    export WLR_BACKENDS=headless,libinput
+fi
+exec /usr/bin/wayfire "$@"
 SH
-cat > "$profile/bin/fw-foot" <<'SH'
-#!/bin/sh
-exec foot -c "$FW_DESKTOP/foot.ini" "$@"
-SH
-cat > "$profile/bin/fw-chromium" <<'SH'
-#!/bin/sh
-exec chromium --user-data-dir="$HOME/.config/farwing-linux-host/chromium" \
-    --ozone-platform=wayland --use-gl=angle --use-angle=gles \
-    --enable-gpu-rasterization --enable-zero-copy "$@"
-SH
-cat > "$profile/bin/fw-eye" <<'SH'
-#!/bin/sh
-exec "${FAI_EYE_BIN:-fai-eye}" --ozone-platform=wayland --use-gl=angle --use-angle=gles \
-    --enable-gpu-rasterization --enable-zero-copy "$@"
-SH
-chmod +x "$profile/start-wayfire" "$profile"/bin/fw-{launch,foot,chromium,eye}
+chmod +x "$HOME/.local/bin/allinboom-wayfire"
 
-for app in chromium eye foot; do
-    case "$app" in
-        chromium) name='Chromium GPU'; icon=chromium ;;
-        eye) name='FAI EYE GPU'; icon=fai-eye ;;
-        foot) name='Foot'; icon=utilities-terminal ;;
-    esac
-    cat > "$profile/applications/fw-$app.desktop" <<ENTRY
-[Desktop Entry]
-Type=Application
-Name=$name
-Exec=fw-$app
-Icon=$icon
-Categories=Utility;
-ENTRY
+cat > "$HOME/.local/bin/allinboom-display-watch" <<'SH'
+#!/bin/sh
+set -eu
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+state() {
+    for s in /sys/class/drm/card0-*/status; do
+        [ -e "$s" ] || continue
+        case "${s##*/}" in *Writeback*) continue ;; esac
+        if [ "$(cat "$s")" = "connected" ]; then echo display; return; fi
+    done
+    echo headless
+}
+prev=$(state)
+while sleep 1; do
+    cur=$(state)
+    if [ "$cur" != "$prev" ]; then
+        echo "display mode: $prev -> $cur; restarting unified Wayfire session"
+        prev=$cur
+        systemctl --user restart allinboom-wayfire.service || true
+    fi
+done
+SH
+chmod +x "$HOME/.local/bin/allinboom-display-watch"
+
+echo "==> wayfire.ini: headless/NOOP output and decoration ignore rules"
+python3 - <<'PY'
+from pathlib import Path
+p = Path.home() / '.config/wayfire.ini'
+if not p.exists():
+    raise SystemExit("missing ~/.config/wayfire.ini (Win11 theme config)")
+lines = p.read_text(encoding='utf-8').splitlines()
+out = []
+for line in lines:
+    if line.startswith('ignore_views ='):
+        line = ('ignore_views = app_id is "chromium" | app_id is "Chromium" | '
+                'app_id is "chromium-browser" | app_id is "fai-eye" | '
+                'app_id is "opencode" | app_id is "OpenCode" | '
+                'app_id contains "wrapper" | title contains "wrapper"')
+    out.append(line)
+text = '\n'.join(out) + '\n'
+for header, mode in [('[output:HEADLESS-1]', '3840x2160@60000'), ('[output:NOOP-1]', '3840x2160@60000')]:
+    if header not in text:
+        text += f'\n{header}\nmode = {mode}\nposition = 0,0\nscale = 2.000000\n'
+p.write_text(text, encoding='utf-8')
+PY
+
+echo "==> systemd user units"
+mkdir -p "$HOME/.config/systemd/user"
+cat > "$HOME/.config/systemd/user/allinboom-wayfire.service" <<'UNIT'
+[Unit]
+Description=AllinBoom unified Win11 Wayfire desktop (DRM or headless)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/allinboom-wayfire
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+KillMode=control-group
+
+[Install]
+WantedBy=default.target
+UNIT
+cat > "$HOME/.config/systemd/user/allinboom-display-watch.service" <<'UNIT'
+[Unit]
+Description=AllinBoom display hotplug watcher
+After=allinboom-wayfire.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/allinboom-display-watch
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+UNIT
+cat > "$HOME/.config/systemd/user/farwing-linux-host.service" <<'UNIT'
+[Unit]
+Description=Farwing Linux Host (attached to unified AllinBoom Wayfire desktop)
+After=network-online.target allinboom-wayfire.service
+Wants=network-online.target
+Requires=allinboom-wayfire.service
+PartOf=allinboom-wayfire.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/farwing-linux-host run --attach-wayland --width 3840 --height 2160 --fps 60 --bitrate-kbps 40000
+Restart=always
+RestartSec=3
+TimeoutStopSec=5
+KillMode=control-group
+Environment=RUST_LOG=info
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=LANG=zh_CN.UTF-8
+Environment=LC_ALL=zh_CN.UTF-8
+Environment=XDG_CURRENT_DESKTOP=XFCE
+
+[Install]
+WantedBy=default.target
+UNIT
+
+echo "==> retiring legacy X11/VNC desktop scripts"
+mkdir -p "$HOME/.local/share/allinboom-retired"
+systemctl --user stop allinboom-desktop.service 2>/dev/null || true
+for f in "$HOME/.local/bin/allinboom-connect" "$HOME/.local/bin/allinboom-desktop" \
+         "$HOME/.config/systemd/user/allinboom-desktop.service"; do
+    [ -e "$f" ] && mv -f "$f" "$HOME/.local/share/allinboom-retired/"
+done
+for d in "$HOME/.config/labwc" "$HOME/.config/labwc.pre-win11.bak" \
+         "$HOME/.config/farwing-linux-host/desktop"; do
+    [ -e "$d" ] && mv -f "$d" "$HOME/.local/share/allinboom-retired/"
 done
 
-cat > "$profile/waybar.json" <<'JSON'
-{
-  "layer": "top", "position": "top", "height": 36,
-  "margin": "8 12 0 12", "spacing": 4,
-  "modules-left": ["custom/apps", "custom/terminal", "custom/web", "custom/eye"],
-  "modules-center": ["wlr/taskbar"],
-  "modules-right": ["cpu", "memory", "clock", "custom/lock"],
-  "custom/apps": {"format": "◆   Apps", "on-click": "fw-launch"},
-  "custom/terminal": {"format": "Terminal", "on-click": "fw-foot"},
-  "custom/web": {"format": "Chromium", "on-click": "fw-chromium"},
-  "custom/eye": {"format": "FAI EYE", "on-click": "fw-eye"},
-  "wlr/taskbar": {"format": "{icon}", "icon-size": 20, "on-click": "activate", "on-click-middle": "close"},
-  "cpu": {"format": "CPU  {usage}%", "on-click": "fw-foot -e htop"},
-  "memory": {"format": "RAM  {percentage}%"},
-  "clock": {"format": "{:%a  %m/%d   %H:%M}"},
-  "custom/lock": {"format": "Lock", "on-click": "swaylock -c 09101c"}
-}
-JSON
-cat > "$profile/waybar.css" <<'CSS'
-* { font: 13px "Sans"; border: none; box-shadow: none; }
-window#waybar { background: rgba(20, 30, 48, 0.82); color: #e4edf9;
-  border: 1px solid rgba(172, 209, 255, 0.18); border-radius: 13px; }
-label, #taskbar button { padding: 0 10px; border-radius: 9px; }
-#custom-apps, #custom-eye { color: #80ebdb; font-weight: bold; }
-#cpu, #memory { color: #a8c9ef; }
-label:hover, #taskbar button:hover, #taskbar button.active { background: rgba(116, 182, 255, 0.2); }
-CSS
-cat > "$profile/fuzzel.ini" <<'INI'
-[main]
-font=Sans:size=12
-prompt=Run >
-width=42
-lines=9
-horizontal-pad=22
-vertical-pad=18
-terminal=fw-foot -e
-[colors]
-background=111c2bee
-text=e4edf9ff
-match=80ebdbff
-selection=29456aff
-selection-text=ffffffff
-selection-match=80ebdbff
-border=57789acc
-[border]
-width=1
-radius=16
-INI
-cat > "$profile/foot.ini" <<'INI'
-[main]
-font=monospace:size=11
-pad=12x10
-[colors]
-alpha=0.89
-background=0d1624
-foreground=e4edf9
-regular4=86bfff
-regular6=80ebdb
-INI
+echo "==> installing farwing-linux-host"
+if [ -x "$linux_host_dir/target/release/farwing-linux-host" ]; then
+    sudo install -m 0755 "$linux_host_dir/target/release/farwing-linux-host" /usr/local/bin/farwing-linux-host
+fi
 
-printf 'Start: farwing-linux-host run --compositor "%s/start-wayfire"\n' "$profile"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+[ -S "$XDG_RUNTIME_DIR/bus" ] && export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+systemctl --user stop farwing-linux-host.service 2>/dev/null || true
+pkill -f '/usr/local/bin/farwing-linux-host' 2>/dev/null || true
+pkill -x wayfire 2>/dev/null || true
+sleep 1
+rm -f "$XDG_RUNTIME_DIR"/wayland-*
+systemctl --user daemon-reload
+systemctl --user enable allinboom-wayfire.service allinboom-display-watch.service farwing-linux-host.service >/dev/null
+systemctl --user restart allinboom-wayfire.service
+sleep 3
+systemctl --user restart allinboom-display-watch.service
+systemctl --user restart farwing-linux-host.service
+sleep 3
+systemctl --user is-active allinboom-wayfire.service allinboom-display-watch.service farwing-linux-host.service

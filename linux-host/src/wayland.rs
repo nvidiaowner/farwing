@@ -172,7 +172,9 @@ impl HeadlessCompositor {
 
         let mut cmd = Command::new(compositor);
         cmd.env("XDG_RUNTIME_DIR", &runtime_dir)
-            .env("WLR_BACKENDS", "headless")
+            // Include libinput so a hotplugged uinput touchscreen (native
+            // touch/pen) is picked up by the headless wlroots compositor.
+            .env("WLR_BACKENDS", "headless,libinput")
             .env("WLR_LIBINPUT_NO_DEVICES", "1")
             .env("GDK_BACKEND", "wayland,x11")
             .env("QT_QPA_PLATFORM", "wayland;xcb")
@@ -282,6 +284,73 @@ fn wlr_randr_output_name(
             }
             line.split_whitespace().next().map(str::to_owned)
         })
+}
+
+/// Wait for an existing Wayland session socket (`--attach-wayland`).
+pub fn find_existing_wayland_display(timeout: std::time::Duration) -> Result<String> {
+    use std::os::unix::fs::FileTypeExt;
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .context("XDG_RUNTIME_DIR is not set")?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(display) = std::env::var("WAYLAND_DISPLAY")
+            && runtime.join(&display).exists()
+        {
+            return Ok(display);
+        }
+        if let Ok(entries) = std::fs::read_dir(&runtime) {
+            let mut names: Vec<String> = entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let name = e.file_name().into_string().ok()?;
+                    if !name.starts_with("wayland-") || name.ends_with(".lock") {
+                        return None;
+                    }
+                    e.file_type().ok()?.is_socket().then_some(name)
+                })
+                .collect();
+            names.sort();
+            if let Some(display) = names.into_iter().next() {
+                return Ok(display);
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!("no existing Wayland socket in {}", runtime.display());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Apply a mode/scale to the first output of an already running wlroots compositor.
+/// Retries while the compositor is still creating its NOOP-1 fallback output.
+pub fn apply_output_mode(width: u32, height: u32, fps: u32, scale_pct: u32) -> Result<()> {
+    let mode = format!("{width}x{height}@{fps}Hz");
+    let scale = format_scale_arg(scale_pct);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut last_error = None;
+    loop {
+        let Some(output_name) = wlr_randr_output_name(None, None) else {
+            last_error = Some("no Wayland output yet".to_owned());
+            if Instant::now() >= deadline {
+                bail!("no Wayland output found for saved display settings");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        match Command::new("wlr-randr")
+            .args(["--output", &output_name, "--custom-mode", &mode, "--scale", &scale])
+            .status()
+        {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => last_error = Some(format!("wlr-randr {output_name} {mode} scale={scale} failed: {status}")),
+            Err(error) => last_error = Some(format!("run wlr-randr: {error}")),
+        }
+        if Instant::now() >= deadline {
+            bail!("{}", last_error.unwrap_or_else(|| "display mode change failed".to_owned()));
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
 }
 
 /// Find the Panthor GPU render node (or fall back to renderD128).
@@ -430,10 +499,13 @@ struct WlState {
     vkbd_mgr: Option<zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
     seat: Option<wl_seat::WlSeat>,
     output: Option<wl_output::WlOutput>,
+    output_name: Option<u32>,
     output_width: u32,
     output_height: u32,
     output_refresh_hz: u32,
     output_scale_pct: u32,
+    /// Bumped on output hotplug (NOOP-1 <-> DRM connector).
+    output_epoch: u64,
 
     // Per-frame screencopy negotiation state
     dmabuf_offer: Option<DmaBufOffer>,
@@ -455,10 +527,12 @@ impl Default for WlState {
             vkbd_mgr: None,
             seat: None,
             output: None,
+            output_name: None,
             output_width: 1920,
             output_height: 1080,
             output_refresh_hz: 60,
             output_scale_pct: 100,
+            output_epoch: 0,
             dmabuf_offer: None,
             shm_offer: None,
             buffer_done: false,
@@ -477,13 +551,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlState {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            match interface.as_str() {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
                 "wl_shm" => {
                     state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
                 }
@@ -532,11 +605,39 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlState {
                 "wl_seat" if state.seat.is_none() => {
                     state.seat = Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), qh, ()));
                 }
-                "wl_output" if state.output.is_none() => {
-                    state.output = Some(registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ()));
+                "wl_output" => {
+                    // Follow the newest output: on monitor hotplug Wayfire
+                    // replaces NOOP-1 with the DRM connector and back.
+                    if let Some(old) = state.output.take() {
+                        old.release();
+                    }
+                    state.output = Some(registry.bind::<wl_output::WlOutput, _, _>(
+                        name,
+                        version.min(4),
+                        qh,
+                        (),
+                    ));
+                    state.output_name = Some(name);
+                    state.output_width = 0;
+                    state.output_height = 0;
+                    state.output_refresh_hz = 0;
+                    state.output_epoch = state.output_epoch.wrapping_add(1);
                 }
                 _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                if state.output_name == Some(name) {
+                    if let Some(old) = state.output.take() {
+                        old.release();
+                    }
+                    state.output_name = None;
+                    state.output_width = 0;
+                    state.output_height = 0;
+                    state.output_refresh_hz = 0;
+                    state.output_epoch = state.output_epoch.wrapping_add(1);
+                }
             }
+            _ => {}
         }
     }
 }
@@ -715,6 +816,7 @@ pub struct WaylandBackend {
     gbm: Option<GbmDevice<File>>,
     dmabuf_slots: [Option<DmabufSlot>; 2],
     prefetched: Option<(bool, PendingCapture)>,
+    prefetch_epoch: u64,
     shm_slot: Option<ShmSlot>,
     dmabuf_disabled: bool,
 
@@ -818,6 +920,7 @@ impl WaylandBackend {
             gbm,
             dmabuf_slots: [None, None],
             prefetched: None,
+            prefetch_epoch: 0,
             shm_slot: None,
             dmabuf_disabled: false,
             vptr,
@@ -828,6 +931,28 @@ impl WaylandBackend {
             mods_locked: 0,
             started: Instant::now(),
         })
+    }
+
+    fn output_ready(&self) -> bool {
+        self.state.output.is_some() && self.state.output_width > 0 && self.state.output_height > 0
+    }
+
+    /// Pump Wayland events briefly while Wayfire swaps NOOP-1 and a physical
+    /// DRM output after monitor hotplug.
+    fn wait_for_output(&mut self, cancel: &AtomicBool) -> bool {
+        if self.output_ready() {
+            return true;
+        }
+        for _ in 0..12 {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = self.dispatch_with_cancel(cancel, Duration::from_millis(20));
+            if self.output_ready() {
+                return true;
+            }
+        }
+        self.output_ready()
     }
 
     pub fn output_size(&self) -> (u32, u32, u32) {
@@ -1071,6 +1196,9 @@ impl WaylandBackend {
         cancel: &AtomicBool,
         damage_wait: Option<Duration>,
     ) -> Result<Option<CapturedFrame<'_>>> {
+        if self.prefetch_epoch != self.state.output_epoch {
+            self.prefetched = None;
+        }
         let pending = match self.prefetched.take() {
             // Reuse a prefetched capture when its cursor and damage modes match.
             Some((overlay, frame))
@@ -1102,6 +1230,7 @@ impl WaylandBackend {
         // The compositor writes the alternate RGB buffer while MPP encodes this one.
         let pending = self.begin_capture(overlay_cursor, cancel, damage_wait, 1 - current_slot)?;
         self.prefetched = Some((overlay_cursor, pending));
+        self.prefetch_epoch = self.state.output_epoch;
         Ok(())
     }
 
@@ -1112,6 +1241,7 @@ impl WaylandBackend {
         damage_wait: Option<Duration>,
         slot: usize,
     ) -> Result<PendingCapture> {
+        let _ = self.wait_for_output(cancel);
         let mgr = self
             .state
             .screencopy_mgr

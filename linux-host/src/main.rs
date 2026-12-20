@@ -119,6 +119,9 @@ enum Command {
         /// Reuse an already-running WAYLAND_DISPLAY instead of spawning a headless compositor
         #[arg(long)]
         existing_wayland: bool,
+        /// Attach to the unified Wayfire session (DRM/NOOP-1 auto output) and manage its display
+        #[arg(long)]
+        attach_wayland: bool,
         /// Headless Wayland compositor binary to spawn (e.g. wayfire or labwc)
         #[arg(long, default_value = "labwc")]
         compositor: String,
@@ -256,6 +259,7 @@ async fn main() -> Result<()> {
             code,
             lan_only,
             existing_wayland,
+            attach_wayland,
             compositor,
             render_node,
         } => {
@@ -265,8 +269,9 @@ async fn main() -> Result<()> {
             let render_node =
                 render_node.unwrap_or_else(wayland::detect_panthor_render_node);
 
-            // Spawn headless Wayland compositor on Panthor GPU unless user provides WAYLAND_DISPLAY.
-            let _compositor = if existing_wayland {
+            // Attach to the unified session-level Wayfire (DRM with NOOP-1
+            // fallback output), or spawn a private headless compositor.
+            let _compositor = if existing_wayland || attach_wayland {
                 None
             } else {
                 let (init_w, init_h, init_scale) = if let Some(saved) = host.last_display() {
@@ -294,6 +299,25 @@ async fn main() -> Result<()> {
                 }
                 Some(comp)
             };
+            if attach_wayland {
+                let wayland_display = wayland::find_existing_wayland_display(
+                    std::time::Duration::from_secs(12),
+                )?;
+                unsafe {
+                    std::env::set_var("WAYLAND_DISPLAY", &wayland_display);
+                }
+                tracing::info!(wayland_display = %wayland_display, "attached to existing Wayland session");
+                if let Some(saved) = host.last_display()
+                    && let Err(error) = wayland::apply_output_mode(
+                        saved.width,
+                        saved.height,
+                        fps,
+                        saved.scale,
+                    )
+                {
+                    tracing::warn!(%error, "applying saved display settings to existing compositor failed");
+                }
+            }
 
             let preferred_codec = match codec {
                 CodecArg::Auto => Some(HwCodec::preferred()),
@@ -308,7 +332,7 @@ async fn main() -> Result<()> {
                 CodecArg::H264 => Some(HwCodec::H264),
             };
             let media_cfg = HostMediaConfig {
-                headless: !existing_wayland,
+                headless: !existing_wayland || attach_wayland,
                 render_node: render_node.clone(),
                 preferred_codec,
                 default_fps: fps,

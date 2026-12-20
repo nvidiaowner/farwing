@@ -20,16 +20,25 @@ controllers and they fall back to H.264.
 ## Touch and pen input
 
 `farwing-linux-host` advertises `touch` and `pen` in `HELLO.features`. Native
-Windows controllers and touch browsers then send `TOUCH` / `PEN` frames, which
-the host translates onto the headless compositor's virtual pointer:
+Windows controllers and touch browsers then send `TOUCH` / `PEN` frames.
 
-- single finger or pen tip: absolute pointer, left button, drag and tap
-- pen barrel button: right click; eraser/tip keeps the left button
-- two fingers: scroll wheel from the centroid movement
-- malformed frames and lost control cancel every emulated button/contact
+Each session opens a `uinput` multi-touch device named **Farwing Virtual
+Touchscreen** (protocol B slots, pressure, `INPUT_PROP_DIRECT`). The wlroots
+compositor must include the `libinput` backend (headless/DRM sessions in
+`deploy/setup-wayfire-desktop.sh` use `headless,libinput` or `drm,libinput`) so
+the hotplugged device reaches Wayfire and applications as native touch events.
 
-Wayland exposes no standard virtual-touch protocol, so Linux hosts emulate
-touch through the pointer rather than injecting native multi-touch contacts.
+`/dev/uinput` must be writable by the service user (group `input`). Install the
+udev rule used by the setup scripts:
+
+```bash
+echo 'KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' \
+  | sudo tee /etc/udev/rules.d/60-farwing-uinput.rules
+```
+
+Without uinput permission the host falls back to pointer emulation (single
+finger drag/click, pen tip/barrel, two-finger scroll wheel). Malformed frames
+and lost control always release every contact and synthetic button.
 
 ## Ubuntu quick start (x86_64)
 
@@ -91,8 +100,20 @@ default). Pass it to the host with:
 farwing-linux-host run --compositor "$HOME/.config/farwing-linux-host/desktop/start-labwc"
 ```
 
-On RK3588, `./deploy/setup-wayfire-desktop.sh` creates the equivalent Wayfire
-desktop profile; see `deploy/farwing-linux-host.service` for a generic unit file.
+On RK3588, `./deploy/setup-wayfire-desktop.sh` installs the unified AllinBoom
+Win11 Wayfire session: `allinboom-wayfire.service` runs Wayfire with
+`headless,libinput` when no monitor is connected and `drm,libinput` when an
+HDMI/DP connector is live; `allinboom-display-watch.service` restarts the
+session on monitor hotplug. `farwing-linux-host.service` uses
+`--attach-wayland` to connect to that running session and manage its output
+via `wlr-randr`. The script also installs the uinput rule and makes the
+Chromium launcher use the native Wayland wrapper; legacy X11/VNC desktop
+scripts are moved to `~/.local/share/allinboom-retired/`.
+
+`--attach-wayland` discovers the existing Wayland socket, applies saved
+resolution/scale to its first output, and keeps `DISPLAY_CONFIG` enabled.
+`--existing-wayland` remains the passive variant that does not manage display
+settings.
 
 ## RK3588 hardware build
 

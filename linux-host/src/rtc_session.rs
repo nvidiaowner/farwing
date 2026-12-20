@@ -780,7 +780,7 @@ impl HostSession {
             streaming_enabled: Arc::new(AtomicBool::new(false)),
             input_ready,
             input_tx,
-            pointers: Mutex::new(PointerEmulator::default()),
+            pointers: Mutex::new(PointerEmulator::new()),
             next_req_id: AtomicU32::new(1),
             participant_num_id,
             joined_ms,
@@ -2164,11 +2164,14 @@ impl HostSession {
                     };
                     (tx, result)
                 });
-                let size_changed = output != wl.output_size();
-                let scale_changed = scale != wl.output_scale();
+                let current_output = wl.output_size();
+                let current_scale = wl.output_scale();
+                let output_valid = current_output.0 > 0 && current_output.1 > 0;
+                let size_changed = output_valid && output != current_output;
+                let scale_changed = output_valid && scale != current_scale;
                 if size_changed || scale_changed {
-                    output = wl.output_size();
-                    scale = wl.output_scale();
+                    output = current_output;
+                    scale = current_scale;
                     s.state.lock().unwrap().set_output(output, scale);
                     if size_changed {
                         wl.discard_prefetch();
