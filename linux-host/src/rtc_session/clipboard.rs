@@ -216,6 +216,114 @@ fn has_file_format(formats: &[Format]) -> bool {
         .any(|f| f.name.eq_ignore_ascii_case("FileGroupDescriptorW") || f.id == 15)
 }
 
+const HTML_FORMAT_NAME: &str = "HTML Format";
+const RTF_FORMAT_NAME: &str = "Rich Text Format";
+
+fn html_wire_format() -> Format {
+    Format {
+        id: 0,
+        name: HTML_FORMAT_NAME.into(),
+    }
+}
+
+fn rtf_wire_format() -> Format {
+    Format {
+        id: 0,
+        name: RTF_FORMAT_NAME.into(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RichKind {
+    Html,
+    Rtf,
+}
+
+fn is_html_format_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("HTML Format") || name.eq_ignore_ascii_case("text/html")
+}
+
+fn is_rtf_format_name(name: &str) -> bool {
+    ["Rich Text Format", "Rich Text Format Without Objects", "text/rtf", "application/rtf"]
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// Choose the richest text representation offered by the controller.
+fn pick_rich_format(formats: &[Format]) -> Option<(Format, RichKind)> {
+    for (name, kind) in [
+        ("HTML Format", RichKind::Html),
+        ("text/html", RichKind::Html),
+        ("Rich Text Format", RichKind::Rtf),
+        ("Rich Text Format Without Objects", RichKind::Rtf),
+        ("text/rtf", RichKind::Rtf),
+        ("application/rtf", RichKind::Rtf),
+    ] {
+        if let Some(format) = formats
+            .iter()
+            .find(|format| format.name.eq_ignore_ascii_case(name))
+        {
+            return Some((format.clone(), kind));
+        }
+    }
+    None
+}
+
+/// Build Windows `HTML Format` (CF_HTML) bytes with byte-offset headers.
+fn cf_html(html: &str) -> Vec<u8> {
+    let prefix = "<html><body>\r\n<!--StartFragment-->";
+    let suffix = "<!--EndFragment-->\r\n</body></html>";
+    let start_html = 105usize;
+    let start_fragment = start_html + prefix.len();
+    let end_fragment = start_fragment + html.len();
+    let end_html = end_fragment + suffix.len();
+    let header = format!(
+        "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n"
+    );
+    let mut out = Vec::with_capacity(end_html);
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(prefix.as_bytes());
+    out.extend_from_slice(html.as_bytes());
+    out.extend_from_slice(suffix.as_bytes());
+    out
+}
+
+fn parse_cf_html(bytes: &[u8]) -> Option<String> {
+    let head = &bytes[..bytes.len().min(1024)];
+    let text = String::from_utf8_lossy(head);
+    let offset = |key: &str| -> Option<usize> {
+        text.lines()
+            .find_map(|line| line.strip_prefix(key))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+    };
+    let start = offset("StartFragment:")?;
+    let end = offset("EndFragment:")?;
+    if start > end || end > bytes.len() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes[start..end]).into_owned())
+}
+
+fn offer_formats(local: &LocalClip) -> Vec<Format> {
+    if local.files.is_some() {
+        return file_formats();
+    }
+    if local.image_png.is_some() {
+        return image_formats();
+    }
+    let mut formats = Vec::new();
+    if local.html.is_some() {
+        formats.push(html_wire_format());
+    }
+    if local.rtf.is_some() {
+        formats.push(rtf_wire_format());
+    }
+    if local.text.is_some() {
+        formats.push(unicode_text());
+    }
+    formats
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ImageKind {
     Png,
@@ -440,6 +548,8 @@ async fn copy_png(png: &[u8]) -> Result<()> {
 #[derive(Clone, Default, PartialEq)]
 struct LocalClip {
     text: Option<String>,
+    html: Option<String>,
+    rtf: Option<String>,
     files: Option<Vec<PathBuf>>,
     image_png: Option<Vec<u8>>,
 }
@@ -476,11 +586,41 @@ async fn read_local() -> Result<LocalClip> {
             }
         }
     }
-    let text = paste_text().await?;
-    Ok(LocalClip {
-        text,
-        ..Default::default()
-    })
+    let mut clip = LocalClip::default();
+    let plain_offered = types.iter().any(|t| {
+        let lower = t.to_ascii_lowercase();
+        lower == "text/plain"
+            || lower.starts_with("text/plain;")
+            || lower == "utf8_string"
+            || lower == "string"
+            || lower == "text"
+    });
+    if plain_offered {
+        if let Ok(Some(bytes)) = paste_bytes("text", WINDOW).await {
+            if let Ok(text) = String::from_utf8(bytes) {
+                clip.text = Some(text);
+            }
+        }
+    }
+    if let Some(kind) = types
+        .iter()
+        .find(|t| t.to_ascii_lowercase().starts_with("text/html"))
+    {
+        if let Ok(Some(bytes)) = paste_bytes(kind, WINDOW).await {
+            clip.html = Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+    if let Some(kind) = types.iter().find(|t| {
+        t.eq_ignore_ascii_case("text/rtf") || t.eq_ignore_ascii_case("application/rtf")
+    }) {
+        if let Ok(Some(bytes)) = paste_bytes(kind, WINDOW).await {
+            clip.rtf = Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+    if clip.text.is_none() && clip.html.is_none() && clip.rtf.is_none() {
+        clip.text = paste_text().await?;
+    }
+    Ok(clip)
 }
 
 fn fragments(flags: u8, request_id: u32, body: Body) -> Vec<Vec<u8>> {
@@ -581,6 +721,7 @@ enum Waiting {
     #[default]
     None,
     TextFetch,
+    RichFetch(RichKind),
     ImageFetch(ImageKind),
     FileList {
         request_id: u32,
@@ -990,16 +1131,7 @@ impl Clipboard {
         if !manual && (!auto || self.local == local) {
             return Ok(());
         }
-        let formats = if local.files.is_some() {
-            file_formats()
-        } else if local.image_png.is_some() {
-            image_formats()
-        } else {
-            match &local.text {
-                Some(_) => vec![unicode_text()],
-                None => Vec::new(),
-            }
-        };
+        let formats = offer_formats(&local);
         let offer = self.offer.wrapping_add(1).max(1);
         let flags = if manual { flags::RESPONSE } else { 0 };
         send_frames(
@@ -1031,6 +1163,25 @@ impl Clipboard {
                     "format_unavailable",
                 ))
                 .await;
+        }
+        if let Some(html) = self.local.html.clone()
+            && self.local.image_png.is_none()
+            && self.local.files.is_none()
+            && is_html_format_name(&format.name)
+        {
+            let bytes = if format.name.eq_ignore_ascii_case("HTML Format") {
+                cf_html(&html)
+            } else {
+                html.into_bytes()
+            };
+            return respond_bulk_data(s, &self.streams, id, req.stream, bytes).await;
+        }
+        if let Some(rtf) = self.local.rtf.clone()
+            && self.local.image_png.is_none()
+            && self.local.files.is_none()
+            && is_rtf_format_name(&format.name)
+        {
+            return respond_bulk_data(s, &self.streams, id, req.stream, rtf.into_bytes()).await;
         }
         if let Some(text) = self.local.text.clone()
             && self.local.image_png.is_none()
@@ -1411,6 +1562,19 @@ impl Clipboard {
             self.pending = Some(Pending::new(id, id));
             return Ok(());
         }
+        if let Some((format, kind)) = pick_rich_format(&o.formats) {
+            let id = s.next_req_id.fetch_add(1, Ordering::Relaxed);
+            let fetch = Fetch {
+                offer: o.offer,
+                format: Some(format),
+                stream: id,
+            };
+            self.waiting = Waiting::RichFetch(kind);
+            self.last_activity = Some(Instant::now());
+            send_frames(s, fragments(0, id, Body::Fetch(fetch))).await?;
+            self.pending = Some(Pending::new(id, id));
+            return Ok(());
+        }
         if o.formats.contains(&unicode_text()) {
             let id = s.next_req_id.fetch_add(1, Ordering::Relaxed);
             let fetch = Fetch {
@@ -1455,6 +1619,34 @@ impl Clipboard {
                 self.remote = true;
                 self.exported = None;
             }
+            Waiting::RichFetch(kind) => match kind {
+                RichKind::Html => {
+                    let html = if bytes.starts_with(b"Version:") {
+                        parse_cf_html(&bytes)
+                            .context("remote clipboard CF_HTML header is invalid")?
+                    } else {
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    };
+                    ensure!(!html.is_empty(), "remote clipboard HTML is empty");
+                    copy_typed("text/html", html.as_bytes()).await?;
+                    self.local = LocalClip {
+                        html: Some(html),
+                        ..Default::default()
+                    };
+                    self.remote = true;
+                    self.exported = None;
+                }
+                RichKind::Rtf => {
+                    ensure!(!bytes.is_empty(), "remote clipboard RTF is empty");
+                    copy_typed("text/rtf", &bytes).await?;
+                    self.local = LocalClip {
+                        rtf: Some(String::from_utf8_lossy(&bytes).into_owned()),
+                        ..Default::default()
+                    };
+                    self.remote = true;
+                    self.exported = None;
+                }
+            },
             Waiting::ImageFetch(kind) => {
                 let png = match kind {
                     ImageKind::Png => {
@@ -1529,7 +1721,10 @@ impl Clipboard {
                 matches!(&self.waiting, Waiting::FileList { request_id } if *request_id == id);
             let is_data = matches!(
                 self.waiting,
-                Waiting::TextFetch | Waiting::FileRead | Waiting::ImageFetch(_)
+                Waiting::TextFetch
+                    | Waiting::RichFetch(_)
+                    | Waiting::FileRead
+                    | Waiting::ImageFetch(_)
             ) && self
                 .pending
                 .as_ref()
@@ -1782,6 +1977,46 @@ mod tests {
             Some((png, ImageKind::Png))
         );
         assert!(pick_image_format(&[webp]).is_none());
+    }
+
+    #[test]
+    fn cf_html_round_trip_and_offsets() {
+        let html = "<p>你好 <b>rich</b></p>";
+        let bytes = cf_html(html);
+        assert!(bytes.starts_with(b"Version:0.9\r\n"));
+        assert_eq!(bytes[..105].len(), 105);
+        assert_eq!(parse_cf_html(&bytes).as_deref(), Some(html));
+        assert!(parse_cf_html(b"<p>fragment only</p>").is_none());
+    }
+
+    #[test]
+    fn rich_text_formats_are_offered_and_picked_in_priority() {
+        let html = html_wire_format();
+        let rtf = rtf_wire_format();
+        let plain = unicode_text();
+        let local = LocalClip {
+            text: Some("plain".into()),
+            html: Some("<b>rich</b>".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            offer_formats(&local),
+            vec![html.clone(), plain.clone()]
+        );
+        let local = LocalClip {
+            rtf: Some(r"{\rtf1 x}".into()),
+            ..Default::default()
+        };
+        assert_eq!(offer_formats(&local), vec![rtf.clone()]);
+        assert_eq!(
+            pick_rich_format(&[plain.clone(), rtf.clone(), html.clone()]),
+            Some((html.clone(), RichKind::Html))
+        );
+        assert_eq!(
+            pick_rich_format(&[plain.clone(), rtf.clone()]),
+            Some((rtf, RichKind::Rtf))
+        );
+        assert!(pick_rich_format(&[plain]).is_none());
     }
 
     #[test]

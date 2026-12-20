@@ -197,6 +197,29 @@ result to `POST /api/v2/power/{request_id}/result`, then run
 deduplicated by UUID, serialized to one at a time, and `wake` requests for an
 online host are rejected with code `-1`.
 
+## Remote diagnostics bundle
+
+The SESSION channel answers `DIAGNOSTICS` v2 (`Status`, `Request`, `Cancel`)
+when the session holds `caps::DIAGNOSTICS`. The host builds an in-memory
+standard ZIP (stored entries) containing `README.txt`, `summary.json`
+(version, OS, grants, video/audio state, capabilities) and up to 4 MiB of the
+recent `farwing-linux-host` service journal with local home paths redacted. It
+never includes state files, tokens, clipboard data, screenshots or arbitrary
+remote paths. `Ready{size, sha256, logs, warnings}` is answered on SESSION and
+the archive streams as `TRANSFER{kind: DIAGNOSTICS}` on BULK, paced by the
+controller's `FLOW{kind: DIAGNOSTICS}` credits; cancellation and concurrent
+requests (`BUSY`) are handled while preparing or sending.
+
+## Rich text clipboard
+
+The clipboard offer includes `HTML Format` (Windows CF_HTML with byte-offset
+headers) when the Wayland clipboard provides `text/html`, `Rich Text Format`
+when it provides `text/rtf`, and plain Unicode text when present. Incoming
+controller offers prefer rich text over plain text: `HTML Format`/`text/html`
+is converted to HTML and placed on the Wayland clipboard as `text/html`;
+`Rich Text Format`/`text/rtf` is placed as `text/rtf`. Images and clipboard
+files retain their existing priority.
+
 ## RK3588 hardware build
 
 The RK3588 path is unchanged and remains the default on Linux aarch64:

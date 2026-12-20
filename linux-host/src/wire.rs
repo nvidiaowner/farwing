@@ -600,6 +600,82 @@ pub struct PortDatagram {
     pub data: Vec<u8>,
 }
 
+// ============================================================== DIAGNOSTICS
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DiagnosticsMessage {
+    #[prost(oneof = "DiagnosticsBody", tags = "1, 2, 3, 4, 5, 6")]
+    pub body: Option<DiagnosticsBody>,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum DiagnosticsBody {
+    #[prost(message, tag = "1")]
+    Status(DiagnosticsStatus),
+    #[prost(message, tag = "2")]
+    Request(DiagnosticsRequest),
+    #[prost(message, tag = "3")]
+    Progress(DiagnosticsProgress),
+    #[prost(message, tag = "4")]
+    Ready(DiagnosticsReady),
+    #[prost(message, tag = "5")]
+    Cancel(DiagnosticsCancel),
+    #[prost(message, tag = "6")]
+    Failed(DiagnosticsFailed),
+}
+
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct DiagnosticsStatus {
+    #[prost(bool, tag = "1")]
+    pub allowed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct DiagnosticsRequest {
+    #[prost(uint32, tag = "1")]
+    pub stream: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DiagnosticsProgress {
+    #[prost(uint32, tag = "1")]
+    pub stream: u32,
+    #[prost(string, tag = "2")]
+    pub stage: String,
+    #[prost(uint64, tag = "3")]
+    pub completed: u64,
+    #[prost(uint64, tag = "4")]
+    pub total: u64,
+    #[prost(uint32, tag = "5")]
+    pub index: u32,
+    #[prost(uint32, tag = "6")]
+    pub count: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DiagnosticsReady {
+    #[prost(uint64, tag = "1")]
+    pub size: u64,
+    #[prost(string, tag = "2")]
+    pub sha256: String,
+    #[prost(uint32, tag = "3")]
+    pub logs: u32,
+    #[prost(uint32, tag = "4")]
+    pub warnings: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct DiagnosticsCancel {
+    #[prost(uint32, tag = "1")]
+    pub stream: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct DiagnosticsFailed {
+    #[prost(uint32, tag = "1")]
+    pub stream: u32,
+}
+
 // ================================================== PERMISSIONS / PARTICIPANTS
 
 #[derive(Clone, PartialEq, prost::Message)]

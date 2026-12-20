@@ -101,6 +101,7 @@ pub fn default_full_grants() -> Vec<String> {
         caps::PORTS,
         caps::AUDIO,
         caps::DISPLAY,
+        caps::DIAGNOSTICS,
     ])
 }
 

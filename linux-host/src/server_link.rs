@@ -489,9 +489,16 @@ async fn run_presence_once(
         Arc::clone(&host),
     )?);
     api.sync_clock().await?;
-    let _ = api.init_device().await;
-    let _ = api.update_policy(&account.access_token).await;
-    let _ = api.refresh_access_caches(&account.access_token).await;
+    if let Err(error) = api.init_device().await {
+        tracing::warn!(error = %format!("{error:#}"), "device init failed");
+    }
+    match api.update_policy(&account.access_token).await {
+        Ok(()) => tracing::info!("device policy updated (control, files, ports, power)"),
+        Err(error) => tracing::warn!(error = %format!("{error:#}"), "device policy update failed"),
+    }
+    if let Err(error) = api.refresh_access_caches(&account.access_token).await {
+        tracing::warn!(error = %format!("{error:#}"), "access cache refresh failed");
+    }
 
     let ticket = api.presence_ticket(&account.access_token).await?;
     let ws_url = ticket

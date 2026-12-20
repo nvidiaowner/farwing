@@ -11,6 +11,7 @@
 
 mod audio;
 mod clipboard_image;
+mod diagnostics;
 mod direct;
 mod encoder;
 mod files;

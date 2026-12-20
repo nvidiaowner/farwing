@@ -471,6 +471,7 @@ pub struct HostSession {
     control_dc: RwLock<Option<Arc<RTCDataChannel>>>,
     clipboard_tx: mpsc::Sender<Bytes>,
     files_tx: mpsc::Sender<Bytes>,
+    diag_tx: mpsc::Sender<Bytes>,
     ports: Arc<crate::ports::Ports>,
     bulk_dc: RwLock<Option<Arc<RTCDataChannel>>>,
     session_dc: RwLock<Option<Arc<RTCDataChannel>>>,
@@ -693,6 +694,7 @@ impl HostSession {
 
         let (clipboard_tx, clipboard_rx) = mpsc::channel(16);
         let (files_tx, files_rx) = mpsc::channel(128);
+        let (diag_tx, diag_rx) = mpsc::channel(128);
         let ports = crate::ports::Ports::new();
         let session = Arc::new(Self {
             session_id,
@@ -719,6 +721,7 @@ impl HostSession {
             control_dc: RwLock::new(None),
             clipboard_tx,
             files_tx,
+            diag_tx,
             ports,
             bulk_dc: RwLock::new(None),
             session_dc: RwLock::new(None),
@@ -767,6 +770,7 @@ impl HostSession {
         session.spawn_key_watchdog();
         clipboard::spawn(&session, clipboard_rx);
         crate::files::spawn(&session, files_rx);
+        crate::diagnostics::spawn(&session, diag_rx);
         Ok(session)
     }
 
@@ -833,9 +837,11 @@ impl HostSession {
                     peer::channel::BULK => {
                         let clip_tx = s.clipboard_tx.clone();
                         let file_tx = s.files_tx.clone();
+                        let diag_tx = s.diag_tx.clone();
                         dc.on_message(Box::new(move |msg: DataChannelMessage| {
                             let clip_tx = clip_tx.clone();
                             let file_tx = file_tx.clone();
+                            let diag_tx = diag_tx.clone();
                             Box::pin(async move {
                                 let Ok((h, body)) = peer::decode(&msg.data) else {
                                     return;
@@ -852,6 +858,9 @@ impl HostSession {
                                             Some(2) => {
                                                 let _ = clip_tx.send(msg.data).await;
                                             }
+                                            Some(4) => {
+                                                let _ = diag_tx.send(msg.data).await;
+                                            }
                                             _ => {}
                                         }
                                     }
@@ -865,6 +874,9 @@ impl HostSession {
                                             }
                                             Some(2) => {
                                                 let _ = clip_tx.send(msg.data).await;
+                                            }
+                                            Some(4) => {
+                                                let _ = diag_tx.send(msg.data).await;
                                             }
                                             _ => {}
                                         }
@@ -1133,6 +1145,62 @@ impl HostSession {
         );
         dc.send(&Bytes::from(bytes)).await?;
         Ok(())
+    }
+
+    pub(crate) fn session_channel_open(&self) -> bool {
+        self.session_dc
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|dc| dc.ready_state() == RTCDataChannelState::Open)
+    }
+
+    pub(crate) fn diagnostics_allowed(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.initial_published && st.grants.iter().any(|g| g == caps::DIAGNOSTICS)
+    }
+
+    pub(crate) fn diagnostics_summary(&self) -> serde_json::Value {
+        let st = self.state.lock().unwrap();
+        let audio = self.audio_state();
+        let os = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix("PRETTY_NAME=").map(str::to_owned))
+            })
+            .unwrap_or_else(|| "Linux".to_owned())
+            .trim_matches('"')
+            .to_owned();
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        serde_json::json!({
+            "product": "farwing-linux-host",
+            "version": env!("CARGO_PKG_VERSION"),
+            "platform": "linux",
+            "architecture": std::env::consts::ARCH,
+            "os": os,
+            "kernel": kernel,
+            "headless": self.media_cfg.headless,
+            "force_relay": self.incoming.force_relay,
+            "grants": st.grants.clone(),
+            "features": host_features(self.media_cfg.headless),
+            "video": {
+                "codec": format!("{:?}", st.active_codec),
+                "bitrate_kbps": st.active_bitrate_kbps,
+                "fps": st.active_fps,
+                "width": st.screen_width,
+                "height": st.screen_height,
+                "scale": st.screen_scale,
+            },
+            "audio": {
+                "revision": audio.revision,
+                "kbps": audio.kbps,
+                "effective_bps": audio.effective_bps,
+            },
+        })
     }
 
     fn audio_state(&self) -> wire::AudioState {
@@ -1647,6 +1715,10 @@ impl HostSession {
         }
         if hdr.frame_type() == Some(FrameType::File) {
             let _ = self.files_tx.send(Bytes::copy_from_slice(bytes)).await;
+            return;
+        }
+        if hdr.frame_type() == Some(FrameType::Diagnostics) {
+            let _ = self.diag_tx.send(Bytes::copy_from_slice(bytes)).await;
             return;
         }
         if hdr.frame_type() == Some(FrameType::Audio) {
