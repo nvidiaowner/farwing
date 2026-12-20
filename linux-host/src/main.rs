@@ -337,15 +337,22 @@ fn run_selftest(
         let mut dmabuf_frames = 0u32;
         let mut shm_frames = 0u32;
         let mut rtp_pkts_total = 0usize;
+        let mut encoded_frames = 0u32;
         let mut h264_payloader = webrtc::rtp::codecs::h264::H264Payloader::default();
         let cancel = std::sync::atomic::AtomicBool::new(false);
 
-        for i in 0..frames {
+        let pipeline = ow >= 3840 && oh >= 2160 && wl.using_dmabuf();
+        for i in 0..frames + u32::from(pipeline) {
             let force_idr = i == 0;
-            let frame = wl.capture_frame(true, &cancel)?;
-            let encoded = match frame {
+            let encoded = if i == frames {
+                wl.discard_prefetch();
+                enc.flush_pending()?
+            } else {
+                let frame = wl.capture_frame(true, &cancel)?;
+                match frame {
                 wayland::CapturedFrame::DmaBuf {
                     fd,
+                    slot,
                     width,
                     height,
                     stride,
@@ -353,7 +360,14 @@ fn run_selftest(
                     y_invert,
                 } => {
                     dmabuf_frames += 1;
-                    enc.encode_dmabuf(fd, width, height, stride, format, y_invert, force_idr)?
+                    if pipeline {
+                        if i + 1 < frames {
+                            wl.prefetch_next(true, &cancel, slot)?;
+                        }
+                        enc.pipeline_dmabuf(fd, width, height, stride, format, y_invert, force_idr)?
+                    } else {
+                        Some(enc.encode_dmabuf(fd, width, height, stride, format, y_invert, force_idr)?)
+                    }
                 }
                 wayland::CapturedFrame::Shm {
                     data,
@@ -364,9 +378,12 @@ fn run_selftest(
                     y_invert,
                 } => {
                     shm_frames += 1;
-                    enc.encode_shm(data, width, height, stride, format, y_invert, force_idr)?
+                    Some(enc.encode_shm(data, width, height, stride, format, y_invert, force_idr)?)
+                }
                 }
             };
+            let Some(encoded) = encoded else { continue };
+            encoded_frames += 1;
             total_bytes += encoded.data.len();
             if encoded.is_idr {
                 idr_count += 1;
@@ -380,6 +397,7 @@ fn run_selftest(
             };
             rtp_pkts_total += pkts.len();
         }
+        anyhow::ensure!(encoded_frames == frames, "expected {frames} packets, encoded {encoded_frames}");
         let elapsed = t0.elapsed().as_secs_f64();
         let fps = f64::from(frames) / elapsed.max(0.001);
         println!(

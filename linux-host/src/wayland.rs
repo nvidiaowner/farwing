@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use wayland_client::protocol::{
     wl_buffer, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
 };
@@ -61,6 +61,7 @@ pub enum InputCommand {
 pub enum CapturedFrame<'a> {
     DmaBuf {
         fd: i32,
+        slot: usize,
         width: u32,
         height: u32,
         stride: u32,
@@ -310,6 +311,7 @@ struct ShmSlot {
 }
 
 struct WlState {
+    active_screencopy: Option<wayland_client::backend::ObjectId>,
     shm: Option<wl_shm::WlShm>,
     dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
     screencopy_mgr: Option<zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1>,
@@ -333,6 +335,7 @@ struct WlState {
 impl Default for WlState {
     fn default() -> Self {
         Self {
+            active_screencopy: None,
             shm: None,
             dmabuf: None,
             screencopy_mgr: None,
@@ -458,12 +461,15 @@ impl Dispatch<wl_output::WlOutput, ()> for WlState {
 impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for WlState {
     fn event(
         state: &mut Self,
-        _: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
+        proxy: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
         event: zwlr_screencopy_frame_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if state.active_screencopy.as_ref() != Some(&proxy.id()) {
+            return;
+        }
         match event {
             zwlr_screencopy_frame_v1::Event::LinuxDmabuf {
                 format,
@@ -565,11 +571,19 @@ fn wl_shm_to_pixfmt(fmt: u32) -> Option<PixelFormat> {
     }
 }
 
-struct FrameGuard<'a>(&'a zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1);
-impl Drop for FrameGuard<'_> {
+struct FrameGuard(zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1);
+impl Drop for FrameGuard {
     fn drop(&mut self) {
         self.0.destroy();
     }
+}
+
+struct PendingCapture {
+    _frame: FrameGuard,
+    slot: usize,
+    used_dmabuf: bool,
+    deadline: Instant,
+    damage_wait: Option<Duration>,
 }
 
 /// Dedicated Wayland screencopy + virtual input session bound to one compositor.
@@ -579,7 +593,8 @@ pub struct WaylandBackend {
     qh: QueueHandle<WlState>,
     state: WlState,
     gbm: Option<GbmDevice<File>>,
-    dmabuf_slot: Option<DmabufSlot>,
+    dmabuf_slots: [Option<DmabufSlot>; 2],
+    prefetched: Option<(bool, PendingCapture)>,
     shm_slot: Option<ShmSlot>,
     dmabuf_disabled: bool,
 
@@ -672,7 +687,8 @@ impl WaylandBackend {
             qh,
             state,
             gbm,
-            dmabuf_slot: None,
+            dmabuf_slots: [None, None],
+            prefetched: None,
             shm_slot: None,
             dmabuf_disabled: false,
             vptr,
@@ -713,7 +729,7 @@ impl WaylandBackend {
         !self.dmabuf_disabled && self.state.dmabuf.is_some() && self.gbm.is_some()
     }
 
-    fn ensure_dmabuf_slot(&mut self, offer: DmaBufOffer) -> Result<bool> {
+    fn ensure_dmabuf_slot(&mut self, offer: DmaBufOffer, slot: usize) -> Result<bool> {
         if self.dmabuf_disabled {
             return Ok(false);
         }
@@ -723,13 +739,13 @@ impl WaylandBackend {
         let Some(dmabuf_mgr) = self.state.dmabuf.as_ref() else {
             return Ok(false);
         };
-        if self.dmabuf_slot.as_ref().is_some_and(|slot| slot.offer == offer) {
+        if self.dmabuf_slots[slot].as_ref().is_some_and(|slot| slot.offer == offer) {
             return Ok(true);
         }
         let Some(pixel_format) = drm_fourcc_to_pixfmt(offer.format) else {
             return Ok(false);
         };
-        if let Some(old) = self.dmabuf_slot.take() {
+        if let Some(old) = self.dmabuf_slots[slot].take() {
             old.wl_buf.destroy();
         }
 
@@ -772,7 +788,7 @@ impl WaylandBackend {
             "allocated linear GBM DMA-BUF capture buffer"
         );
 
-        self.dmabuf_slot = Some(DmabufSlot {
+        self.dmabuf_slots[slot] = Some(DmabufSlot {
             _bo: bo,
             fd,
             wl_buf,
@@ -894,6 +910,32 @@ impl WaylandBackend {
         cancel: &AtomicBool,
         damage_wait: Option<Duration>,
     ) -> Result<Option<CapturedFrame<'_>>> {
+        let pending = match self.prefetched.take() {
+            // An immediate prefetch is not evidence of damage. Recheck when the lease expires.
+            Some((overlay, frame)) if overlay == overlay_cursor && damage_wait.is_none() => frame,
+            _ => self.begin_capture(overlay_cursor, cancel, damage_wait, 0)?,
+        };
+        self.finish_capture(pending, overlay_cursor, cancel)
+    }
+
+    pub fn discard_prefetch(&mut self) {
+        self.prefetched = None;
+    }
+
+    pub fn prefetch_next(&mut self, overlay_cursor: bool, cancel: &AtomicBool, current_slot: usize) -> Result<()> {
+        // The compositor writes the alternate RGB buffer while MPP encodes this one.
+        let pending = self.begin_capture(overlay_cursor, cancel, None, 1 - current_slot)?;
+        self.prefetched = Some((overlay_cursor, pending));
+        Ok(())
+    }
+
+    fn begin_capture(
+        &mut self,
+        overlay_cursor: bool,
+        cancel: &AtomicBool,
+        damage_wait: Option<Duration>,
+        slot: usize,
+    ) -> Result<PendingCapture> {
         let mgr = self
             .state
             .screencopy_mgr
@@ -916,7 +958,8 @@ impl WaylandBackend {
         self.state.frame_state = FrameState::Pending;
 
         let frame = mgr.capture_output(i32::from(overlay_cursor), &output, &self.qh, ());
-        let _guard = FrameGuard(&frame);
+        self.state.active_screencopy = Some(frame.id());
+        let guard = FrameGuard(frame.clone());
 
         while self.state.frame_state == FrameState::Pending {
             let offer_ready = if v3 {
@@ -938,11 +981,11 @@ impl WaylandBackend {
 
         // Prefer zero-copy linear DMA-BUF if offered and supported.
         let used_dmabuf = match self.state.dmabuf_offer {
-            Some(offer) => self.ensure_dmabuf_slot(offer)?,
+            Some(offer) => self.ensure_dmabuf_slot(offer, slot)?,
             None => false,
         };
         let buffer = if used_dmabuf {
-            &self.dmabuf_slot.as_ref().unwrap().wl_buf
+            &self.dmabuf_slots[slot].as_ref().unwrap().wl_buf
         } else {
             let offer = self.state.shm_offer.context("neither dmabuf nor shm buffer offered")?;
             self.ensure_shm_slot(offer)?;
@@ -954,7 +997,23 @@ impl WaylandBackend {
             frame.copy(buffer);
         }
 
-        let deadline = Instant::now() + damage_wait.unwrap_or(Duration::from_secs(2));
+        self.queue.flush()?;
+        Ok(PendingCapture {
+            _frame: guard,
+            slot,
+            used_dmabuf,
+            deadline: Instant::now() + damage_wait.unwrap_or(Duration::from_secs(2)),
+            damage_wait,
+        })
+    }
+
+    fn finish_capture(
+        &mut self,
+        pending: PendingCapture,
+        overlay_cursor: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Option<CapturedFrame<'_>>> {
+        let PendingCapture { _frame, slot, used_dmabuf, deadline, damage_wait } = pending;
         while self.state.frame_state == FrameState::Pending {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() || !self.dispatch_with_cancel(cancel, left)? {
@@ -964,7 +1023,7 @@ impl WaylandBackend {
                 bail!("wayland screencopy timed out");
             }
         }
-        drop(_guard);
+        drop(_frame);
 
         if self.state.frame_state == FrameState::Failed {
             if used_dmabuf {
@@ -976,9 +1035,11 @@ impl WaylandBackend {
         }
 
         if used_dmabuf {
-            let slot = self.dmabuf_slot.as_ref().unwrap();
+            let index = slot;
+            let slot = self.dmabuf_slots[index].as_ref().unwrap();
             Ok(Some(CapturedFrame::DmaBuf {
                 fd: slot.fd.as_raw_fd(),
+                slot: index,
                 width: slot.offer.width,
                 height: slot.offer.height,
                 stride: slot.stride,

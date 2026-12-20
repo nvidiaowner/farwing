@@ -1909,12 +1909,14 @@ impl HostSession {
                     let result = if (size.width, size.height) == (output.0, output.1) {
                         Ok(())
                     } else {
+                        wl.discard_prefetch();
                         wl.set_headless_mode(size.width, size.height)
                     };
                     (tx, result)
                 });
                 let changed = output != wl.output_size();
                 if changed {
+                    wl.discard_prefetch();
                     output = wl.output_size();
                     s.state.lock().unwrap().set_output(output);
                     encoder = None;
@@ -1927,6 +1929,7 @@ impl HostSession {
                     let _ = rt.block_on(s.send_state(0, SessionBody::Stream(s.build_stream_state_snapshot())));
                 }
                 if !s.streaming_enabled.load(Ordering::Acquire) {
+                    wl.discard_prefetch();
                     std::thread::sleep(Duration::from_millis(20));
                     continue;
                 }
@@ -1947,6 +1950,7 @@ impl HostSession {
                 };
 
                 if !capturing {
+                    wl.discard_prefetch();
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
@@ -2034,6 +2038,7 @@ impl HostSession {
                 let (used_dmabuf, encoded) = match captured {
                     Ok(Some(CapturedFrame::DmaBuf {
                         fd,
+                        slot,
                         width,
                         height,
                         stride,
@@ -2044,6 +2049,11 @@ impl HostSession {
                         recently_changed = true;
                         if damage_wait.is_some() {
                             fast_until = Instant::now() + Duration::from_millis(150);
+                        }
+                        if width >= 3840 && height >= 2160 && fps >= 50 && Instant::now() < fast_until {
+                            if let Err(error) = wl.prefetch_next(overlay_cursor, &s.capture_cancel, slot) {
+                                tracing::debug!(%error, "Wayland prefetch skipped");
+                            }
                         }
                         (true, enc.pipeline_dmabuf(fd, width, height, stride, format, y_invert, force_idr))
                     }
