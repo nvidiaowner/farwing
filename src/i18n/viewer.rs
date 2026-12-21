@@ -431,6 +431,14 @@ pub(crate) struct Viewer {
     pub tool_ellipse: &'static str,
     pub tool_eraser: &'static str,
     pub clear_annotations: &'static str,
+    // Remote terminal (`terminal/ui.rs`)
+    pub terminal: &'static str,
+    pub terminal_open: &'static str,
+    pub terminal_placeholder: &'static str,
+    pub terminal_unavailable: &'static str,
+    pub terminal_connecting: &'static str,
+    pub terminal_exited: &'static str,
+    pub terminal_reopen: &'static str,
 }
 
 pub(crate) const ZH_CN: Viewer = Viewer {
@@ -810,6 +818,13 @@ pub(crate) const ZH_CN: Viewer = Viewer {
     tool_ellipse: "椭圆",
     tool_eraser: "整笔擦除",
     clear_annotations: "清空批注",
+    terminal: "远程终端",
+    terminal_open: "打开远程终端",
+    terminal_placeholder: "输入命令，回车发送",
+    terminal_unavailable: "此设备不支持远程终端，或没有控制权限",
+    terminal_connecting: "正在打开终端…",
+    terminal_exited: "终端已退出",
+    terminal_reopen: "重新打开",
 };
 
 pub(crate) const EN: Viewer = Viewer {
@@ -1193,4 +1208,11 @@ pub(crate) const EN: Viewer = Viewer {
     tool_ellipse: "Ellipse",
     tool_eraser: "Stroke eraser",
     clear_annotations: "Clear annotations",
+    terminal: "Remote terminal",
+    terminal_open: "Open remote terminal",
+    terminal_placeholder: "Type a command and press Enter",
+    terminal_unavailable: "This device does not support the remote terminal, or control is not allowed",
+    terminal_connecting: "Opening terminal…",
+    terminal_exited: "Terminal exited",
+    terminal_reopen: "Reopen",
 };

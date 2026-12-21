@@ -105,6 +105,8 @@ fn host_features(headless: bool) -> BTreeMap<String, u32> {
         // virtual pointer (see `pointer_input.rs`).
         peer::feature::TOUCH,
         peer::feature::PEN,
+        // Remote terminal over the session channel (`terminal.rs`).
+        peer::feature::TERMINAL,
     ]
     .into_iter()
     .filter(|name| headless || *name != peer::feature::DISPLAY_CONFIG)
@@ -879,6 +881,7 @@ pub struct HostSession {
     clipboard_tx: mpsc::Sender<Bytes>,
     files_tx: mpsc::Sender<Bytes>,
     diag_tx: mpsc::Sender<Bytes>,
+    terminal_tx: mpsc::Sender<Bytes>,
     ports: Arc<crate::ports::Ports>,
     bulk_dc: RwLock<Option<Arc<RTCDataChannel>>>,
     session_dc: RwLock<Option<Arc<RTCDataChannel>>>,
@@ -1106,6 +1109,7 @@ impl HostSession {
         let (clipboard_tx, clipboard_rx) = mpsc::channel(16);
         let (files_tx, files_rx) = mpsc::channel(128);
         let (diag_tx, diag_rx) = mpsc::channel(128);
+        let (terminal_tx, terminal_rx) = mpsc::channel(128);
         let ports = crate::ports::Ports::new();
         let session = Arc::new(Self {
             session_id,
@@ -1133,6 +1137,7 @@ impl HostSession {
             clipboard_tx,
             files_tx,
             diag_tx,
+            terminal_tx,
             ports,
             bulk_dc: RwLock::new(None),
             session_dc: RwLock::new(None),
@@ -1186,6 +1191,7 @@ impl HostSession {
         clipboard::spawn(&session, clipboard_rx);
         crate::files::spawn(&session, files_rx);
         crate::diagnostics::spawn(&session, diag_rx);
+        crate::terminal::spawn(&session, terminal_rx);
         Ok(session)
     }
 
@@ -1585,6 +1591,14 @@ impl HostSession {
     pub(crate) fn diagnostics_allowed(&self) -> bool {
         let st = self.state.lock().unwrap();
         st.initial_published && st.grants.iter().any(|g| g == caps::DIAGNOSTICS)
+    }
+
+    pub(crate) fn terminal_allowed(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        // Control may open a terminal as soon as it sees TERMINAL in our HELLO;
+        // initial state publishing can still be in flight, so do not wait for
+        // initial_published here (the effective grants are already known).
+        st.grants.iter().any(|g| g == caps::CONTROL)
     }
 
     pub(crate) fn diagnostics_summary(&self) -> serde_json::Value {
@@ -2205,6 +2219,10 @@ impl HostSession {
         }
         if hdr.frame_type() == Some(FrameType::Diagnostics) {
             let _ = self.diag_tx.send(Bytes::copy_from_slice(bytes)).await;
+            return;
+        }
+        if hdr.frame_type() == Some(FrameType::Terminal) {
+            let _ = self.terminal_tx.send(Bytes::copy_from_slice(bytes)).await;
             return;
         }
         if hdr.frame_type() == Some(FrameType::Audio) {

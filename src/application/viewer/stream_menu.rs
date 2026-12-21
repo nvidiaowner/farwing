@@ -75,6 +75,7 @@ pub(super) struct StreamControlUi {
     format_confirm: Option<(i32, StreamControlSettings)>,
     /// A running "Get remote clipboard": the number of formats or the error.
     clipboard_pull: Option<std::sync::Arc<std::sync::Mutex<Option<Result<usize, String>>>>>,
+    pub(super) terminal: crate::terminal::ui::TerminalUi,
 }
 
 pub(super) struct LocalViewSettings {
@@ -989,6 +990,15 @@ pub(super) fn show_stream_control_window(
                                 section_separator(ui);
                                 if menu_row(ui, t().viewer.advanced_settings, "", None, true, true).clicked() {
                                     state.page = Page::Advanced;
+                                }
+                                let terminal_ok = handle.peer_supports(farwing_protocol::peer::feature::TERMINAL)
+                                    && granted(handle, farwing_protocol::caps::CONTROL);
+                                let terminal = menu_row(ui, t().viewer.terminal_open, "", None, terminal_ok, true);
+                                if !terminal_ok {
+                                    terminal.on_disabled_hover_text(t().viewer.terminal_unavailable);
+                                } else if terminal.clicked() {
+                                    state.terminal.open = true;
+                                    state.open = false;
                                 }
                                 let audio = handle.audio();
                                 let mut audio_settings = audio.settings();

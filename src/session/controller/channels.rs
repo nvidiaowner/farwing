@@ -83,6 +83,7 @@ impl ControlEndpoints {
             drag_drop: Default::default(),
             files: Arc::new(crate::features::file_transfer::Transport::default()),
             diagnostics: Default::default(),
+            terminal: Default::default(),
             mouse: Default::default(),
             audio: crate::media::audio::AudioPlayback::new(),
         }
@@ -315,6 +316,11 @@ async fn route_message(
             .receive(data)
             .map(drop)
             .map_err(|error| ("diagnostics", error)),
+        Controller::Terminal => stream_control
+            .terminal()
+            .receive(data)
+            .map(drop)
+            .map_err(|error| ("terminal", error)),
         Controller::Clipboard => receive_clipboard(stream_control, data),
         Controller::Session => stream_control
             .handle_protocol_message(data)

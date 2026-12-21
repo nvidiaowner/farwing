@@ -68,6 +68,9 @@ Farwing.exe devices                                      # 列出账号设备与
 Farwing.exe connect --device-id <设备ID>                 # 打开观看窗口
 Farwing.exe connect --device-id <设备ID> --transport relay   # 强制经 TURN 中继
 Farwing.exe connect --device-id <设备ID> --audio-only        # 仅接收声音
+Farwing.exe terminal --device-id <设备ID>                       # 远程终端（逐行输入，Ctrl+C 退出）
+Farwing.exe terminal --device-id <设备ID> --command "whoami"    # 执行一条命令后退出
+Farwing.exe terminal --device-id <设备ID> --shell cmd           # Windows 被控端选 cmd（默认 PowerShell）
 Farwing.exe host --allow                                 # 无窗口被控：开启“允许连接本机”并保持在线，Ctrl+C 退出
 Farwing.exe host --allow --allow-ports                   # 同时允许端口转发
 Farwing.exe host --allow --access-code <访问码>          # 同时开启访问码，输出短号
@@ -95,6 +98,8 @@ Farwing.exe host --serverless --allow [--access-code <访问码>]   # 不登录�
 `--profile <名称>` 可用于任意命令（见第 7 节）。`host` 启动时会先预检本机采集与编码能力（首次约 10 秒），然后上线，避免第一次连接超时。
 
 观看窗口默认“仅观看”，需要键鼠控制时在窗口菜单中开启。剪贴板（含文件）在控制时默认双向同步；密码管理器等声明“不同步”的剪贴板内容不会被发送。不自动同步时（仅观看、关闭了“剪贴板同步”，或多人会话中没有键鼠控制权），可以用窗口菜单“获取被控剪贴板”把被控端当前的剪贴板复制到本机（需要“剪贴板”权限，内容在粘贴时才传输）。
+
+远程终端复用会话通道（需要 `control` 授权，且被控端声明 `terminal` 能力）：观看窗口菜单“打开远程终端”会弹出终端面板；命令行用 `Farwing.exe terminal`。它是行式终端（输入一行命令、回车发送，显示清洁后的文本输出），不是全屏 TUI 模拟器；Windows 被控端默认启动 Windows PowerShell，`--shell cmd` 改用命令提示符，Linux 被控端启动 bash。终端进程运行在被控端 Farwing 服务的账号身份下。
 
 观看窗口标题栏的“小窗”按钮（或快捷键，默认 Ctrl+Alt+Shift+M）把窗口缩成置顶的小窗，只显示画面：进入时释放键鼠控制，码流与画质不变；拖动小窗任意位置移动它，拖边缘调整大小（保持画面比例）；鼠标移到小窗上时右上角出现“退出小窗”和“关闭”，双击小窗也会还原。还原后窗口回到进入前的位置、大小与最大化状态。小窗的位置和宽度会记住，下次进入时沿用；那块屏幕已不存在时放回当前屏幕右下角。
 

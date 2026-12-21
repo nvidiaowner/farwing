@@ -67,6 +67,8 @@ pub mod feature {
     /// Ctrl+Alt+Del (`SystemCommand::Sas`): the host can send the secure
     /// attention sequence.
     pub const INPUT_SAS: &str = "input.sas";
+    /// Remote terminal (`TERMINAL` frames on the session channel).
+    pub const TERMINAL: &str = "terminal";
 }
 
 /// Frame types.
@@ -97,6 +99,8 @@ pub enum FrameType {
     Permissions = 0x0901,
     Participants = 0x0902,
     Flow = 0x0A01,
+    /// Remote terminal (`crate::terminal`).
+    Terminal = 0x0B01,
 }
 
 impl FrameType {
@@ -122,6 +126,7 @@ impl FrameType {
             0x0901 => Self::Permissions,
             0x0902 => Self::Participants,
             0x0A01 => Self::Flow,
+            0x0B01 => Self::Terminal,
             _ => return None,
         })
     }
@@ -148,6 +153,7 @@ impl FrameType {
             Self::Permissions => "PERMISSIONS",
             Self::Participants => "PARTICIPANTS",
             Self::Flow => "FLOW",
+            Self::Terminal => "TERMINAL",
         }
     }
 }

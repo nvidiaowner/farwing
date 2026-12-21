@@ -221,7 +221,22 @@ enum Commands {
     },
     /// 以适合脚本处理的文本格式列出设备
     Devices,
+    /// 通过 Farwing 会话在设备上打开远程终端
     #[cfg(feature = "controller")]
+    Terminal {
+        /// 账号或好友共享的设备
+        #[arg(long)]
+        device_id: Option<String>,
+        /// 直连地址（已配对或本账号设备）
+        #[arg(long)]
+        direct: Option<String>,
+        /// 只执行这一条命令后退出（省略则进入交互模式）
+        #[arg(long)]
+        command: Option<String>,
+        /// 指定 shell（Windows 默认 PowerShell，可填 cmd；Linux 为 bash）
+        #[arg(long, default_value = "")]
+        shell: String,
+    },
     /// 打开指定设备的观看窗口，关闭窗口或按 Ctrl+C 退出
     Connect {
         /// 设备的完整名称（必须唯一且完全匹配）
@@ -1122,6 +1137,18 @@ fn main() -> Result<()> {
         }
         Commands::Sessions { revoke } => tokio::runtime::Runtime::new()?
             .block_on(farwing::application::cli::auth_sessions(revoke)),
+        #[cfg(feature = "controller")]
+        Commands::Terminal {
+            device_id,
+            direct,
+            command,
+            shell,
+        } => tokio::runtime::Runtime::new()?.block_on(farwing::application::cli::terminal(
+            device_id,
+            direct,
+            command,
+            shell,
+        )),
         #[cfg(feature = "controller")]
         Commands::Connect {
             device,

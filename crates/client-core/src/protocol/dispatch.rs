@@ -11,6 +11,7 @@ pub enum Controller {
     Drag { bulk: bool },
     File,
     Diagnostics,
+    Terminal,
     Port,
     Datagram,
     Unhandled(FrameType),
@@ -39,6 +40,7 @@ pub fn controller(label: &str, data: &[u8]) -> Result<Controller> {
             Some(other) => Controller::UnknownStream(other),
         },
         FrameType::Diagnostics => Controller::Diagnostics,
+        FrameType::Terminal => Controller::Terminal,
         FrameType::Clipboard => Controller::Clipboard,
         FrameType::Hello
         | FrameType::Session
@@ -62,6 +64,7 @@ pub enum Host {
     Annotation,
     File,
     Diagnostics,
+    Terminal,
     Ignore,
 }
 
@@ -78,6 +81,7 @@ pub fn host(label: &str, data: &[u8]) -> Result<Host> {
             _ => Host::Ignore,
         },
         Some(FrameType::Diagnostics) => Host::Diagnostics,
+        Some(FrameType::Terminal) if label == channel::SESSION => Host::Terminal,
         Some(FrameType::File) => Host::File,
         _ if label != channel::SESSION => Host::Ignore,
         Some(FrameType::Drag) => Host::Drag,

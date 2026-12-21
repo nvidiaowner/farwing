@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "farwing-linux-host"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "anyhow",
  "async-trait",

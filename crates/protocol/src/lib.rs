@@ -26,6 +26,8 @@ pub mod wallpaper;
 pub mod crypto;
 #[cfg(feature = "peer")]
 pub mod peer;
+#[cfg(feature = "peer")]
+pub mod terminal;
 
 pub use error::{ErrorBody, ErrorCode, ErrorEnvelope};
 

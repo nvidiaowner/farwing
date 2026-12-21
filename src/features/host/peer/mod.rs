@@ -626,6 +626,11 @@ impl Peer {
             connected.clone(),
             cancel.clone(),
         );
+        let channel_terminal = crate::terminal::Host::start(
+            handle.clone(),
+            connected.clone(),
+            cancel.clone(),
+        );
         core.on_channel(Box::new(move |channel| {
             let screens = channel_screens.clone();
             let stop = channel_cancel.clone();
@@ -640,6 +645,7 @@ impl Peer {
             let annotation = channel_annotation.clone();
             let control = channel_control.clone();
             let diagnostics = channel_diagnostics.clone();
+            let terminal = channel_terminal.clone();
             Box::pin(async move {
                 bind_channel(
                     channel,
@@ -656,6 +662,7 @@ impl Peer {
                     annotation,
                     control,
                     diagnostics,
+                    terminal,
                 )
                 .await;
             })

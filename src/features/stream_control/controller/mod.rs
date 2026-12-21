@@ -108,6 +108,7 @@ pub(crate) struct ControlEndpoints {
     pub drag_drop: crate::features::drag_drop::controller::Controller,
     pub files: Arc<crate::features::file_transfer::Transport>,
     pub diagnostics: crate::diagnostics::remote::Controller,
+    pub terminal: crate::terminal::Controller,
     pub mouse: crate::features::remote_input::RemoteInput,
     pub audio: crate::media::audio::AudioPlayback,
 }
@@ -230,6 +231,7 @@ impl StreamControlHandle {
     ) {
         let (outgoing, receiver) = mpsc::unbounded_channel();
         let (echo_responses, echo_receiver) = mpsc::unbounded_channel();
+        endpoints.terminal.attach_sender(outgoing.clone());
         let settings = default_settings(profile);
         let cursor = crate::features::remote_cursor::RemoteCursorState::default();
         let state = StreamControlState {
@@ -402,6 +404,10 @@ impl StreamControlHandle {
 
     pub(crate) fn diagnostics(&self) -> &crate::diagnostics::remote::Controller {
         &self.endpoints.diagnostics
+    }
+
+    pub fn terminal(&self) -> &crate::terminal::Controller {
+        &self.endpoints.terminal
     }
 
     pub fn snapshot(&self) -> StreamControlSnapshot {

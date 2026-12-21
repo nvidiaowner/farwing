@@ -628,6 +628,7 @@ impl ThreadedWindowsApp {
                 crate::application::viewer::stream_menu::menu_style,
                 egui::vec2(-148.0 - menu_inset, 52.0),
             );
+            self.stream_control_ui.terminal.show(&ctx, &self.stream_control);
             let size = window.inner_size();
             let top = title_bar_height_pixels(window);
             // The picture's rectangle in points, for overlays.

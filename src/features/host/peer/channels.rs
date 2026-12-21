@@ -62,6 +62,7 @@ pub(super) async fn bind_channel(
     annotation: crate::features::host::annotation::Receiver,
     control_ingress: farwing_net::fct::ControlReceiver,
     diagnostics: crate::diagnostics::remote::Host,
+    terminal: crate::terminal::Host,
 ) {
     if cancel.is_cancelled() {
         return;
@@ -82,6 +83,7 @@ pub(super) async fn bind_channel(
     }
     if text {
         annotation.bind(&channel);
+        terminal.attach(&channel);
     }
     if text || file {
         files.bind(&channel);
@@ -252,6 +254,7 @@ pub(super) async fn bind_channel(
         let files = files.clone();
         let clipboard = clipboard.clone();
         let diagnostics = diagnostics.clone();
+        let terminal = terminal.clone();
         let business = business.clone();
         let annotations = annotations.clone();
         let annotation = annotation.clone();
@@ -284,6 +287,11 @@ pub(super) async fn bind_channel(
                 Host::Diagnostics => {
                     if let Err(error) = diagnostics.receive(&message) {
                         tracing::warn!(%error, "diagnostics message rejected");
+                    }
+                }
+                Host::Terminal => {
+                    if let Err(error) = terminal.receive(&message) {
+                        tracing::warn!(%error, "terminal message rejected");
                     }
                 }
                 Host::File => {

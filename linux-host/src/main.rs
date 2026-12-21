@@ -25,6 +25,7 @@ mod power;
 mod rkmpp;
 mod rtc_session;
 mod server_link;
+mod terminal;
 mod transport;
 mod wayland;
 mod wire;

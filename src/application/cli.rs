@@ -5,7 +5,7 @@ use crate::account::server::ProfileServer as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 use crate::account::auth::CredentialStores;
 use crate::account::client::AuthenticatedClient;
@@ -1535,6 +1535,234 @@ pub fn trusted_grant(device_id: &str, grants: &str) -> Result<()> {
         caps_line(&crate::transport::direct::store::with_view(&caps))
     );
     Ok(())
+}
+
+#[cfg(feature = "controller")]
+fn clean_terminal_output(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\u{1b}' => match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == '\u{7}' {
+                            break;
+                        }
+                        if next == '\u{1b}' {
+                            if matches!(chars.peek(), Some('\\')) {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\r' => {
+                if !matches!(chars.peek(), Some('\n')) {
+                    out.push('\n');
+                }
+            }
+            '\n' | '\t' => out.push(ch),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(feature = "controller")]
+/// `terminal`: open the remote terminal over a real controller session.
+/// With `--command` runs one command and prints its output, then exits;
+/// without it reads lines from stdin until the shell exits or Ctrl+C.
+pub async fn terminal(
+    device_id: Option<String>,
+    direct: Option<String>,
+    command: Option<String>,
+    shell: String,
+) -> Result<()> {
+    use crate::protocol::peer::feature;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let run = |connection: crate::session::controller::ControllerConnection,
+               command: Option<String>,
+               shell: String| async move {
+        let handle = connection.stream_control_handle();
+        let term = handle.terminal().clone();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if handle.peer_supports(feature::TERMINAL) {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "被控端不支持远程终端（未声明 terminal 能力）"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        term.open(&shell, 120, 32)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let snapshot = term.snapshot();
+            if snapshot.opened {
+                break;
+            }
+            if let Some(error) = &snapshot.error {
+                anyhow::bail!("远程终端打开失败：{error}");
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "远程终端打开超时"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        println!("远程终端已打开");
+        let result = if let Some(command) = command {
+            const MARKER: &str = "__FARWING_TERMINAL_DONE__";
+            // The marker must be produced by the shell but not appear verbatim
+            // in the command echo, or the wait would finish before the
+            // preceding command has run.
+            let shell_lower = shell.trim().to_ascii_lowercase();
+            let marker_command = match shell_lower.as_str() {
+                "cmd" | "cmd.exe" => "echo __FARWING_^TERMINAL_DONE__",
+                _ => "echo \"__FARWING_$()TERMINAL_DONE__\"",
+            };
+            let prompt_deadline = std::time::Instant::now() + Duration::from_secs(8);
+            while term.snapshot().output.is_empty()
+                && std::time::Instant::now() < prompt_deadline
+            {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            let payload = format!("{command}\r{marker_command}\r");
+            term.input(payload.as_bytes())?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                let snapshot = term.snapshot();
+                if let Some(error) = &snapshot.error {
+                    anyhow::bail!("远程终端错误：{error}");
+                }
+                if snapshot.exited.is_some() || snapshot.output.contains(MARKER) {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "远程终端执行命令超时"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let snapshot = term.snapshot();
+            let output = clean_terminal_output(&snapshot.output)
+                .lines()
+                .map(str::trim_end)
+                .filter(|line| !line.trim().is_empty() && !line.contains(MARKER))
+                .collect::<Vec<_>>()
+                .join("\n");
+            println!("{output}");
+            if let Some(code) = snapshot.exited {
+                println!("[terminal exited {code}]");
+            }
+            Ok(())
+        } else {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                let stdin = std::io::stdin();
+                for line in stdin.lock().lines() {
+                    match line {
+                        Ok(line) => {
+                            if tx.send(line).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            let mut printed = 0usize;
+            let mut input_done = false;
+            let mut exit_deadline: Option<std::time::Instant> = None;
+            loop {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => break,
+                    line = rx.recv(), if !input_done => match line {
+                        Some(line) => {
+                            if let Err(error) = term.input_line(&line) {
+                                eprintln!("{error:#}");
+                                break;
+                            }
+                        }
+                        None => {
+                            input_done = true;
+                            let _ = term.input_line("exit");
+                            exit_deadline = Some(std::time::Instant::now() + Duration::from_secs(8));
+                        }
+                    },
+                    _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+                }
+                let snapshot = term.snapshot();
+                let visible = clean_terminal_output(&snapshot.output);
+                if visible.len() > printed {
+                    print!("{}", &visible[printed..]);
+                    printed = visible.len();
+                    use std::io::Write;
+                    let _ = std::io::stdout().flush();
+                }
+                if let Some(error) = &snapshot.error {
+                    anyhow::bail!("远程终端错误：{error}");
+                }
+                if snapshot.exited.is_some() {
+                    break;
+                }
+                if exit_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    break;
+                }
+            }
+            Ok(())
+        };
+        term.close();
+        let closed = connection.close().await;
+        if let Err(error) = closed {
+            tracing::debug!(%error, "terminal connection close");
+        }
+        result
+    };
+
+    if let Some(address) = direct {
+        let request = crate::session::controller::direct::DirectRequest::parse(&address, None, false)?;
+        let options = crate::media::ConnectionMediaOptions::default();
+        let (connection, host) =
+            crate::session::controller::direct::connect_headless(&request, options, &cancel)
+                .await
+                .context("直连被控端失败")?;
+        println!("被控端：{}（{}）", host.name, host.device_id);
+        return run(connection, command, shell).await;
+    }
+    let device_id = device_id.context("需要 --device-id 或 --direct")?;
+    with_client(|client| async move {
+        let device = account_device(&client, &device_id).await?;
+        let options = crate::media::ConnectionMediaOptions::default();
+        let policy = client.feature_catalog().policy_for(&device);
+        let connection = crate::session::controller::ControllerConnection::connect_headless(
+            &client, &device, policy, options, &cancel,
+        )
+        .await
+        .context("连接设备失败")?;
+        println!("被控端：{}（{}）", device.alias, device.device_id);
+        run(connection, command, shell).await
+    })
+    .await
 }
 
 #[cfg(feature = "controller")]
