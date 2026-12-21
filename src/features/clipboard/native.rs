@@ -4,7 +4,6 @@
 use super::formats::{self, Format};
 use farwing_client_core::features::clipboard::exchange::safe_name;
 use super::*;
-use anyhow::Context;
 use std::{
     cell::{Cell, RefCell},
     io::{Read, Seek, SeekFrom},
@@ -36,22 +35,179 @@ unsafe extern "system" {
 fn is_current(object: &IDataObject) -> bool {
     unsafe { ole_is_current(object.as_raw()) == S_OK }
 }
+const RETRY_BACKOFF_MS: &[u64] = &[10, 15, 20, 25, 35, 45, 60, 80, 100];
+const TIMER_DEBOUNCE: usize = 1;
+const TIMER_RETRY_OFFER: usize = 2;
+const DEBOUNCE_MS: u32 = 40;
+const RETRY_OFFER_MS: u32 = 200;
+const MAX_DEFERRED_OFFER_RETRIES: u8 = 3;
+const INBOUND_ECHO_TTL: Duration = Duration::from_secs(4);
+const MAX_TEXT_FINGERPRINT_BYTES: usize = 1024 * 1024;
+const MAX_DIB_FINGERPRINT_PREFIX: usize = 64 * 1024;
+
+fn is_transient_hresult(code: HRESULT) -> bool {
+    matches!(
+        code.0 as u32,
+        0x8004_01D0 // CLIPBRD_E_CANT_OPEN
+            | 0x8004_01D1 // CLIPBRD_E_CANT_EMPTY
+            | 0x8004_01D2 // CLIPBRD_E_CANT_SET
+            | 0x8007_000E // E_OUTOFMEMORY (transient OLE/clipboard proxy error)
+            | 0x8001_0001 // RPC_E_CALL_REJECTED
+            | 0x8001_010A // RPC_E_SERVERCALL_RETRYLATER
+    )
+}
+
 fn clipboard_retry<T>(
     mut action: impl FnMut() -> windows::core::Result<T>,
 ) -> windows::core::Result<T> {
-    for attempt in 0..10 {
+    for &delay_ms in RETRY_BACKOFF_MS {
         match action() {
-            Err(error) if error.code() == HRESULT(0x800401D0u32 as i32) && attempt < 9 => {
-                std::thread::sleep(Duration::from_millis(10))
+            Err(error) if is_transient_hresult(error.code()) => {
+                std::thread::sleep(Duration::from_millis(delay_ms));
             }
             result => return result,
         }
     }
-    unreachable!()
+    action()
+}
+
+struct ClipboardLock;
+impl Drop for ClipboardLock {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+fn open_clipboard_retry(hwnd: Option<HWND>) -> Result<ClipboardLock> {
+    for &delay_ms in RETRY_BACKOFF_MS {
+        if unsafe { OpenClipboard(hwnd) }.is_ok() {
+            return Ok(ClipboardLock);
+        }
+        std::thread::sleep(Duration::from_millis(delay_ms));
+    }
+    match unsafe { OpenClipboard(hwnd) } {
+        Ok(()) => Ok(ClipboardLock),
+        Err(error) => Err(anyhow!("剪贴板正在被其他程序占用：{error}")),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ContentFingerprint {
+    format_id: u32,
+    len: usize,
+    hash: u64,
+    recorded: std::time::Instant,
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn fingerprint_bytes(format_id: u32, bytes: &[u8]) -> Option<ContentFingerprint> {
+    match format_id {
+        13 => {
+            if bytes.is_empty() || bytes.len() > MAX_TEXT_FINGERPRINT_BYTES {
+                return None;
+            }
+            let mut end = bytes.len() & !1;
+            while end >= 2 && bytes[end - 2] == 0 && bytes[end - 1] == 0 {
+                end -= 2;
+            }
+            if end == 0 {
+                return None;
+            }
+            Some(ContentFingerprint {
+                format_id,
+                len: end,
+                hash: fnv1a64(&bytes[..end]),
+                recorded: std::time::Instant::now(),
+            })
+        }
+        8 | 17 => {
+            if bytes.is_empty() {
+                return None;
+            }
+            let prefix = &bytes[..bytes.len().min(MAX_DIB_FINGERPRINT_PREFIX)];
+            Some(ContentFingerprint {
+                format_id,
+                len: bytes.len(),
+                hash: fnv1a64(prefix),
+                recorded: std::time::Instant::now(),
+            })
+        }
+        _ => None,
+    }
+}
+
+static LAST_INBOUND_ECHO: OnceLock<Mutex<Option<ContentFingerprint>>> = OnceLock::new();
+
+fn record_inbound_echo(format_id: u32, bytes: &[u8]) {
+    if let Some(fingerprint) = fingerprint_bytes(format_id, bytes) {
+        *lock(LAST_INBOUND_ECHO.get_or_init(|| Mutex::new(None))) = Some(fingerprint);
+    }
+}
+
+fn clear_inbound_echo() {
+    *lock(LAST_INBOUND_ECHO.get_or_init(|| Mutex::new(None))) = None;
+}
+
+fn current_inbound_echo() -> Option<ContentFingerprint> {
+    let mut slot = lock(LAST_INBOUND_ECHO.get_or_init(|| Mutex::new(None)));
+    if slot
+        .as_ref()
+        .is_some_and(|fingerprint| fingerprint.recorded.elapsed() <= INBOUND_ECHO_TTL)
+    {
+        *slot
+    } else {
+        *slot = None;
+        None
+    }
+}
+
+struct BurstGuard {
+    window_start: std::time::Instant,
+    count: u32,
+    cooldown_until: Option<std::time::Instant>,
+}
+
+impl BurstGuard {
+    fn new() -> Self {
+        Self {
+            window_start: std::time::Instant::now(),
+            count: 0,
+            cooldown_until: None,
+        }
+    }
+    fn allow(&mut self, limit: u32, window: Duration, cooldown: Duration) -> bool {
+        let now = std::time::Instant::now();
+        if self.cooldown_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        self.cooldown_until = None;
+        if now.duration_since(self.window_start) > window {
+            self.window_start = now;
+            self.count = 0;
+        }
+        self.count += 1;
+        if self.count > limit {
+            self.cooldown_until = Some(now + cooldown);
+            self.count = 0;
+            return false;
+        }
+        true
+    }
 }
 
 // Shared by all profiles: no instance may echo another one's remote copy.
 const REMOTE_MARKER: &str = "Farwing.Clipboard.Remote";
+/// Marker placed on inbound clipboard data by NetEase UU Remote 4.51+.
+const OFFICIAL_INBOUND_MARKER: &str = "UURemote.InboundClipboard.v1";
+const OFFICIAL_INBOUND_PAYLOAD: &[u8] = b"uuyc-inbound-v1\0";
 const WAKE: u32 = WM_APP + 73;
 pub(super) enum Command {
     Activate(Weak<Inner>),
@@ -77,6 +233,63 @@ struct Worker {
 }
 static WORKER: OnceLock<std::result::Result<Worker, String>> = OnceLock::new();
 thread_local! {static STATE:RefCell<Option<State>>=const{RefCell::new(None)};static WRITING:Cell<bool>=const{Cell::new(false)};}
+thread_local! {
+    static RENDER_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static DEFERRED_CHANGE: Cell<bool> = const { Cell::new(false) };
+    static DEFERRED_RETRY_OFFER: Cell<bool> = const { Cell::new(false) };
+    static DEFERRED_WAKE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct RenderGuard;
+impl RenderGuard {
+    fn new() -> Self {
+        RENDER_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+impl Drop for RenderGuard {
+    fn drop(&mut self) {
+        let remaining = RENDER_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            next
+        });
+        if remaining == 0
+            && let Some(hwnd) = worker_hwnd()
+        {
+            if DEFERRED_WAKE.with(|flag| flag.replace(false)) {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WAKE, WPARAM(0), LPARAM(0));
+                }
+            }
+            if DEFERRED_CHANGE.with(|flag| flag.replace(false)) {
+                arm_timer(hwnd, TIMER_DEBOUNCE, DEBOUNCE_MS);
+            }
+            if DEFERRED_RETRY_OFFER.with(|flag| flag.replace(false)) {
+                arm_timer(hwnd, TIMER_RETRY_OFFER, RETRY_OFFER_MS);
+            }
+        }
+    }
+}
+
+fn worker_hwnd() -> Option<HWND> {
+    WORKER
+        .get()
+        .and_then(|worker| worker.as_ref().ok())
+        .map(|worker| HWND(worker.hwnd as _))
+}
+
+fn arm_timer(hwnd: HWND, id: usize, ms: u32) {
+    unsafe {
+        let _ = SetTimer(Some(hwnd), id, ms, None);
+    }
+}
+
+fn disarm_timer(hwnd: HWND, id: usize) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), id);
+    }
+}
 struct Writing(bool);
 impl Writing {
     fn new() -> Self {
@@ -96,7 +309,9 @@ struct State {
     /// File lists the peer is reading, by session and offer.
     tasks: HashMap<(u64, u32), Arc<LocalFiles>>,
     owner: Option<(IDataObject, Arc<RemoteOffer>)>,
+    pending_offer: Option<(IDataObject, Arc<RemoteOffer>, u8)>,
     sequence: u32,
+    local_burst: BurstGuard,
 }
 pub(super) fn start() -> Result<()> {
     WORKER
@@ -126,7 +341,9 @@ pub(super) fn start() -> Result<()> {
                                 published: HashMap::new(),
                                 tasks: HashMap::new(),
                                 owner: None,
+                                pending_offer: None,
                                 sequence: 0,
+                                local_burst: BurstGuard::new(),
                             })
                         });
                         let hwnd = CreateWindowExW(
@@ -224,6 +441,13 @@ pub(super) fn shutdown() {
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
         WM_CLOSE => {
+            disarm_timer(hwnd, TIMER_DEBOUNCE);
+            disarm_timer(hwnd, TIMER_RETRY_OFFER);
+            STATE.with(|s| {
+                if let Some(s) = s.borrow_mut().as_mut() {
+                    s.pending_offer = None;
+                }
+            });
             for s in sessions() {
                 s.active.store(false, Ordering::Release);
                 s.cancel_pending();
@@ -233,13 +457,48 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             true
         }
         WM_CLIPBOARDUPDATE => {
-            if let Err(e) = local_change() {
-                set_error_all(e.to_string());
+            if WRITING.with(Cell::get) {
+                return true;
+            }
+            if RENDER_DEPTH.with(Cell::get) > 0 {
+                DEFERRED_CHANGE.with(|flag| flag.set(true));
+            } else {
+                arm_timer(hwnd, TIMER_DEBOUNCE, DEBOUNCE_MS);
             }
             true
         }
+        WM_TIMER => match w.0 {
+            TIMER_DEBOUNCE => {
+                disarm_timer(hwnd, TIMER_DEBOUNCE);
+                if RENDER_DEPTH.with(Cell::get) > 0 {
+                    DEFERRED_CHANGE.with(|flag| flag.set(true));
+                } else if let Err(error) = local_change() {
+                    tracing::warn!(%error, "local clipboard change sync failed");
+                    set_error_all(error.to_string());
+                }
+                true
+            }
+            TIMER_RETRY_OFFER => {
+                disarm_timer(hwnd, TIMER_RETRY_OFFER);
+                if RENDER_DEPTH.with(Cell::get) > 0 {
+                    DEFERRED_RETRY_OFFER.with(|flag| flag.set(true));
+                } else {
+                    retry_pending_offer();
+                }
+                true
+            }
+            _ => false,
+        },
         WAKE => {
+            if RENDER_DEPTH.with(Cell::get) > 0 {
+                DEFERRED_WAKE.with(|flag| flag.set(true));
+                return true;
+            }
             for _ in 0..64 {
+                if RENDER_DEPTH.with(Cell::get) > 0 {
+                    DEFERRED_WAKE.with(|flag| flag.set(true));
+                    break;
+                }
                 let command =
                     STATE.with(|s| s.borrow().as_ref().and_then(|s| s.receiver.try_recv().ok()));
                 let Some(command) = command else {
@@ -290,39 +549,33 @@ fn retire_owner(clear: bool) {
     }
 }
 fn retain_rendered(offer: &RemoteOffer) -> Result<()> {
-    let hwnd = WORKER
-        .get()
-        .and_then(|w| w.as_ref().ok())
-        .map(|w| HWND(w.hwnd as _))
-        .ok_or_else(|| anyhow!("{}", t().features.clipboard_window_closed))?;
+    let hwnd = worker_hwnd().ok_or_else(|| anyhow!("{}", t().features.clipboard_window_closed))?;
     let cache = lock(&offer.cached).clone();
-    let mut opened = false;
-    for _ in 0..10 {
-        if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
-            opened = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    ensure!(opened, "{}", t().features.clipboard_in_use);
+    let _clipboard = open_clipboard_retry(Some(hwnd))?;
     let result = (|| -> Result<()> {
         unsafe {
             EmptyClipboard()?;
         }
-        // Preserve the local-only origin marker while retaining rendered data.
-        // Another Farwing process must not rebroadcast this cleanup as a new local copy.
-        let marker = memory_medium(&[1])?;
-        if unsafe {
-            SetClipboardData(
-                formats::register(REMOTE_MARKER),
-                Some(HANDLE(marker.u.hGlobal.0)),
-            )
-        }
-        .is_err()
-        {
-            let mut marker = marker;
-            unsafe {
-                ReleaseStgMedium(&mut marker);
+        // Preserve our marker and the official UU 4.51+ inbound marker while
+        // retaining rendered data so neither process rebroadcasts this cleanup
+        // as a new local copy.
+        for (marker_name, payload) in [
+            (REMOTE_MARKER, &[1u8][..]),
+            (OFFICIAL_INBOUND_MARKER, OFFICIAL_INBOUND_PAYLOAD),
+        ] {
+            let marker = memory_medium(payload)?;
+            if unsafe {
+                SetClipboardData(
+                    formats::register(marker_name),
+                    Some(HANDLE(marker.u.hGlobal.0)),
+                )
+            }
+            .is_err()
+            {
+                let mut marker = marker;
+                unsafe {
+                    ReleaseStgMedium(&mut marker);
+                }
             }
         }
         for (id, bytes) in cache {
@@ -344,7 +597,6 @@ fn retain_rendered(offer: &RemoteOffer) -> Result<()> {
         }
         Ok(())
     })();
-    let _ = unsafe { CloseClipboard() };
     result
 }
 fn process(command: Command) {
@@ -365,6 +617,7 @@ fn process(command: Command) {
                 let links = formats::outgoing(&ids, true);
                 let source = Arc::new(LocalSource {
                     object: None,
+                    sequence: None,
                     bitmap_dib: false,
                     webp_source: None,
                     files: true,
@@ -453,8 +706,15 @@ fn set_offer(s: Arc<Inner>, epoch: u64, offer: u32, formats: Vec<wire::Format>) 
     );
     if formats.is_empty() {
         retire_owner(false);
+        clear_pending_offer();
+        clear_inbound_echo();
         let _writing = Writing::new();
-        clipboard_retry(|| unsafe { OleSetClipboard(None::<&IDataObject>) })?;
+        if let Err(error) = clipboard_retry(|| unsafe { OleSetClipboard(None::<&IDataObject>) }) {
+            tracing::debug!(%error, "clearing clipboard on empty remote offer failed");
+            if !is_transient_hresult(error.code()) {
+                return Err(error.into());
+            }
+        }
         *lock(&s.error) = None;
         STATE.with(|v| {
             if let Some(v) = v.borrow_mut().as_mut() {
@@ -508,6 +768,7 @@ fn set_offer(s: Arc<Inner>, epoch: u64, offer: u32, formats: Vec<wire::Format>) 
         );
     } else {
         retire_owner(false);
+        clear_pending_offer();
     }
     let offer = Arc::new(RemoteOffer {
         file_operation: s.file_offers.is_some(),
@@ -537,26 +798,137 @@ fn set_offer(s: Arc<Inner>, epoch: u64, offer: u32, formats: Vec<wire::Format>) 
         return Ok(());
     }
     let object = data_object(offer.clone());
-    let _writing = Writing::new();
-    clipboard_retry(|| unsafe { OleSetClipboard(&object) })?;
-    *lock(&offer.session.error) = None;
-    STATE.with(|s| {
-        if let Some(s) = s.borrow_mut().as_mut() {
-            s.owner = Some((object, offer));
-            s.sequence = unsafe { GetClipboardSequenceNumber() };
+    let set_result = {
+        let _writing = Writing::new();
+        clipboard_retry(|| unsafe { OleSetClipboard(&object) })
+    };
+    match set_result {
+        Ok(()) => {
+            *lock(&offer.session.error) = None;
+            STATE.with(|s| {
+                if let Some(s) = s.borrow_mut().as_mut() {
+                    s.owner = Some((object, offer));
+                    s.sequence = unsafe { GetClipboardSequenceNumber() };
+                }
+            });
         }
-    });
+        Err(error) if is_transient_hresult(error.code()) => {
+            tracing::warn!(%error, "OleSetClipboard contended; scheduling deferred retry");
+            STATE.with(|s| {
+                if let Some(s) = s.borrow_mut().as_mut() {
+                    s.pending_offer = Some((object, offer, 0));
+                }
+            });
+            if let Some(hwnd) = worker_hwnd() {
+                arm_timer(hwnd, TIMER_RETRY_OFFER, RETRY_OFFER_MS);
+            }
+        }
+        Err(error) => {
+            return Err(error.into());
+        }
+    }
     Ok(())
 }
+
+fn clear_pending_offer() {
+    STATE.with(|s| {
+        if let Some(s) = s.borrow_mut().as_mut() {
+            s.pending_offer = None;
+        }
+    });
+    if let Some(hwnd) = worker_hwnd() {
+        disarm_timer(hwnd, TIMER_RETRY_OFFER);
+    }
+}
+
+fn retry_pending_offer() {
+    let pending = STATE.with(|s| s.borrow_mut().as_mut().and_then(|s| s.pending_offer.take()));
+    let Some((object, offer, attempt)) = pending else {
+        return;
+    };
+    if offer.valid().is_err() {
+        return;
+    }
+    let result = {
+        let _writing = Writing::new();
+        clipboard_retry(|| unsafe { OleSetClipboard(&object) })
+    };
+    match result {
+        Ok(()) => {
+            tracing::info!(attempt = attempt + 1, "deferred OleSetClipboard succeeded");
+            *lock(&offer.session.error) = None;
+            STATE.with(|s| {
+                if let Some(s) = s.borrow_mut().as_mut() {
+                    s.owner = Some((object, offer));
+                    s.sequence = unsafe { GetClipboardSequenceNumber() };
+                }
+            });
+        }
+        Err(error)
+            if is_transient_hresult(error.code()) && attempt + 1 < MAX_DEFERRED_OFFER_RETRIES =>
+        {
+            tracing::warn!(attempt = attempt + 1, %error, "deferred OleSetClipboard still contended");
+            STATE.with(|s| {
+                if let Some(s) = s.borrow_mut().as_mut() {
+                    s.pending_offer = Some((object, offer, attempt + 1));
+                }
+            });
+            if let Some(hwnd) = worker_hwnd() {
+                arm_timer(hwnd, TIMER_RETRY_OFFER, RETRY_OFFER_MS + 50);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "deferred OleSetClipboard failed permanently");
+            offer.session.fail(error.to_string());
+        }
+    }
+}
+fn clipboard_matches_inbound_echo(fp: ContentFingerprint) -> bool {
+    unsafe {
+        if IsClipboardFormatAvailable(fp.format_id).is_err() {
+            return false;
+        }
+        let Ok(handle) = GetClipboardData(fp.format_id) else {
+            return false;
+        };
+        let h = HGLOBAL(handle.0);
+        let size = GlobalSize(h);
+        if size == 0 {
+            return false;
+        }
+        if fp.format_id == 13 && size > MAX_TEXT_FINGERPRINT_BYTES {
+            return false;
+        }
+        let ptr = GlobalLock(h);
+        if ptr.is_null() {
+            return false;
+        }
+        let matched = match fp.format_id {
+            13 => {
+                let slice = std::slice::from_raw_parts(ptr.cast::<u8>(), size);
+                fingerprint_bytes(13, slice)
+                    .is_some_and(|cur| cur.len == fp.len && cur.hash == fp.hash)
+            }
+            8 | 17 => {
+                let prefix_len = size.min(MAX_DIB_FINGERPRINT_PREFIX);
+                let prefix = std::slice::from_raw_parts(ptr.cast::<u8>(), prefix_len);
+                size == fp.len && fnv1a64(prefix) == fp.hash
+            }
+            _ => false,
+        };
+        let _ = GlobalUnlock(h);
+        matched
+    }
+}
+
 fn local_change() -> Result<()> {
     if WRITING.with(Cell::get) {
         return Ok(());
     }
-    if WORKER
-        .get()
-        .and_then(|w| w.as_ref().ok())
-        .is_some_and(|w| unsafe { GetClipboardOwner() }.is_ok_and(|h| h.0 as isize == w.hwnd))
-    {
+    let Some(hwnd) = worker_hwnd() else {
+        return Ok(());
+    };
+    if unsafe { GetClipboardOwner() }.is_ok_and(|h| h == hwnd) {
         return Ok(());
     }
     // Only sessions with automatic sync receive local copies; the others
@@ -578,12 +950,79 @@ fn local_change() -> Result<()> {
         return Ok(());
     }
     if owner.as_ref().is_some_and(is_current) {
+        STATE.with(|v| {
+            if let Some(v) = v.borrow_mut().as_mut() {
+                v.sequence = now;
+            }
+        });
+        return Ok(());
+    }
+    let remote_marker = formats::register(REMOTE_MARKER);
+    let official_marker = formats::register(OFFICIAL_INBOUND_MARKER);
+    let mut synthetic_or_echo = false;
+    {
+        let clipboard = match open_clipboard_retry(Some(hwnd)) {
+            Ok(clipboard) => clipboard,
+            Err(error) => {
+                if unsafe { GetClipboardSequenceNumber() } != now {
+                    arm_timer(hwnd, TIMER_DEBOUNCE, 20);
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        // Empty clipboard (transient EmptyClipboard before SetClipboardData,
+        // or password-manager auto-clear): never wipe remote offers mid-copy.
+        if unsafe { CountClipboardFormats() } == 0 {
+            drop(clipboard);
+            retire_owner(false);
+            clear_pending_offer();
+            STATE.with(|v| {
+                if let Some(v) = v.borrow_mut().as_mut() {
+                    v.sequence = now;
+                }
+            });
+            return Ok(());
+        }
+        if unsafe {
+            IsClipboardFormatAvailable(remote_marker).is_ok()
+                || IsClipboardFormatAvailable(official_marker).is_ok()
+        } {
+            synthetic_or_echo = true;
+        } else if let Some(fp) = current_inbound_echo()
+            && clipboard_matches_inbound_echo(fp)
+        {
+            tracing::debug!(
+                format_id = fp.format_id,
+                len = fp.len,
+                "suppressing echoed inbound clipboard rewrite from third-party clipboard sync"
+            );
+            synthetic_or_echo = true;
+        }
+    }
+    if synthetic_or_echo {
+        STATE.with(|v| {
+            if let Some(v) = v.borrow_mut().as_mut() {
+                v.sequence = now;
+            }
+        });
+        return Ok(());
+    }
+    if unsafe { GetClipboardSequenceNumber() } != now {
+        arm_timer(hwnd, TIMER_DEBOUNCE, 20);
         return Ok(());
     }
     let object = clipboard_retry(|| unsafe { OleGetClipboard() })?;
-    let marker = format_etc(formats::register(REMOTE_MARKER), -1, TYMED_HGLOBAL.0 as u32);
-    if unsafe { object.QueryGetData(&marker) } == S_OK {
-        return Ok(());
+    for marker in [remote_marker, official_marker] {
+        let format = format_etc(marker, -1, TYMED_HGLOBAL.0 as u32);
+        if unsafe { object.QueryGetData(&format) } == S_OK {
+            STATE.with(|v| {
+                if let Some(v) = v.borrow_mut().as_mut() {
+                    v.sequence = now;
+                }
+            });
+            return Ok(());
+        }
     }
     if excluded(&object) {
         // Password managers and similar sources ask monitors not to copy
@@ -596,11 +1035,29 @@ fn local_change() -> Result<()> {
         tracing::debug!("local clipboard content excluded from remote sync by its source");
         return Ok(());
     }
-    let (source, ids) = describe(object)?;
+    let (source, ids) = describe(object, Some(now))?;
     if unsafe { GetClipboardSequenceNumber() } != now {
+        arm_timer(hwnd, TIMER_DEBOUNCE, 20);
         return Ok(());
     }
+    let burst_ok = STATE.with(|v| {
+        v.borrow_mut().as_mut().is_some_and(|v| {
+            v.local_burst
+                .allow(10, Duration::from_secs(2), Duration::from_millis(1500))
+        })
+    });
+    if !burst_ok {
+        tracing::warn!("local clipboard broadcast rate-limited to prevent echo loop");
+        STATE.with(|v| {
+            if let Some(v) = v.borrow_mut().as_mut() {
+                v.sequence = now;
+            }
+        });
+        return Ok(());
+    }
+    clear_inbound_echo();
     retire_owner(false);
+    clear_pending_offer();
     STATE.with(|v| {
         if let Some(v) = v.borrow_mut().as_mut() {
             v.sequence = now;
@@ -643,7 +1100,10 @@ fn clipboard_media(id: u32, name: &str) -> u32 {
 }
 
 /// Describe the native formats and any bitmap or WebP we can synthesize.
-fn describe(object: IDataObject) -> Result<(Arc<LocalSource>, Vec<(u32, String)>)> {
+fn describe(
+    object: IDataObject,
+    sequence: Option<u32>,
+) -> Result<(Arc<LocalSource>, Vec<(u32, String)>)> {
     let enumeration = clipboard_retry(|| unsafe { object.EnumFormatEtc(DATADIR_GET.0 as u32) })?;
     let mut ids = Vec::new();
     let mut has_files = false;
@@ -691,9 +1151,14 @@ fn describe(object: IDataObject) -> Result<(Arc<LocalSource>, Vec<(u32, String)>
     if webp_source.is_some() {
         ids.push((formats::register("image/webp"), "image/webp".into()));
     }
+    let (object, sequence) = match sequence {
+        Some(sequence) => (None, Some(sequence)),
+        None => (Some(object), None),
+    };
     let source = Arc::new(LocalSource {
         webp_source,
-        object: Some(object),
+        object,
+        sequence,
         bitmap_dib,
         files: has_files,
         prepared: None,
@@ -710,7 +1175,7 @@ fn pull(s: &Arc<Inner>, epoch: u64, id: u32) -> Result<()> {
         s.refuse(id, error_code::FORBIDDEN, super::wire::reason::EXCLUDED);
         return Ok(());
     }
-    let (source, ids) = describe(object)?;
+    let (source, ids) = describe(object, None)?;
     let links = formats::outgoing(&ids, s.file_allowed());
     let offer = s.next_offer();
     STATE.with(|v| {
@@ -877,11 +1342,35 @@ fn rich_stream_keeps_every_byte_after_source_position_changes() {
 struct LocalSource {
     webp_source: Option<(u32, String)>,
     bitmap_dib: bool,
+    /// A retained source object (explicitly offered by `Pull` and drag).
     object: Option<IDataObject>,
+    /// Sequence of the caller's clipboard at capture time. Local copies are
+    /// re-resolved on demand instead of retaining another process's OLE proxy.
+    sequence: Option<u32>,
     files: bool,
     prepared: Option<Arc<LocalFiles>>,
 }
 impl LocalSource {
+    fn object(&self) -> Result<IDataObject> {
+        if let Some(object) = &self.object {
+            return Ok(object.clone());
+        }
+        let sequence = self
+            .sequence
+            .ok_or_else(|| anyhow!("{}", t().features.clipboard_source_no_text))?;
+        ensure!(
+            unsafe { GetClipboardSequenceNumber() } == sequence,
+            "{}",
+            t().features.clipboard_offer_expired
+        );
+        let object = clipboard_retry(|| unsafe { OleGetClipboard() })?;
+        ensure!(
+            unsafe { GetClipboardSequenceNumber() } == sequence,
+            "{}",
+            t().features.clipboard_offer_expired
+        );
+        Ok(object)
+    }
     fn data(&self, format: &Format) -> Result<Vec<u8>> {
         ensure!(!formats::file_format(format.local, &format.wire.name), "{}", t().features.clipboard_files_need_request);
         if formats::webp(&format.wire.name) && let Some((id, name)) = &self.webp_source {
@@ -890,7 +1379,8 @@ impl LocalSource {
         self.native_data(format.local, &format.wire.name)
     }
     fn native_data(&self, id: u32, name: &str) -> Result<Vec<u8>> {
-        let object = self.object.as_ref().context(t().features.clipboard_source_no_text)?;
+        let object = self.object()?;
+        let object = &object;
         if self.bitmap_dib && id == 8 {
             let medium = get_medium(object, 2, -1, TYMED_GDI.0 as u32)?;
             return bitmap_dib_bytes(unsafe { medium.0.u.hBitmap });
@@ -923,10 +1413,8 @@ impl LocalSource {
         if let Some(prepared) = &self.prepared {
             return Ok(prepared.clone());
         }
-        let object = self
-            .object
-            .as_ref()
-            .ok_or_else(|| anyhow!("{}", t().features.clipboard_source_unavailable))?;
+        let object = self.object()?;
+        let object = &object;
         if let Ok(m) = get_medium(object, 15, -1, TYMED_HGLOBAL.0 as u32) {
             let drop = HDROP(unsafe { m.0.u.hGlobal.0 });
             let count = unsafe { DragQueryFileW(drop, u32::MAX, None) };
@@ -1660,6 +2148,7 @@ impl IDataObjectAsyncCapability_Impl for RemoteData_Impl {
 }
 impl IDataObject_Impl for RemoteData_Impl {
     fn GetData(&self, p: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+        let _render = RenderGuard::new();
         self.QueryGetData(p).ok()?;
         let f = unsafe { &*p };
         self.offer.valid().map_err(com_error)?;
@@ -1687,6 +2176,9 @@ impl IDataObject_Impl for RemoteData_Impl {
         }
         if id == formats::register(REMOTE_MARKER) {
             return memory_medium(&[1]);
+        }
+        if id == formats::register(OFFICIAL_INBOUND_MARKER) {
+            return memory_medium(OFFICIAL_INBOUND_PAYLOAD);
         }
         if self.offer.file_operation {
             if id == formats::register("InShellDragLoop") {
@@ -1788,6 +2280,9 @@ impl IDataObject_Impl for RemoteData_Impl {
                 pUnkForRelease: ManuallyDrop::new(None),
             });
         }
+        if matches!(id, 13 | 8 | 17) {
+            record_inbound_echo(id, &data);
+        }
         memory_medium(&data)
     }
     fn QueryGetData(&self, p: *const FORMATETC) -> HRESULT {
@@ -1807,6 +2302,7 @@ impl IDataObject_Impl for RemoteData_Impl {
                 || id == formats::register("Preferred DropEffect")
                 || lock(&self.shell).contains_key(&id));
         if id != formats::register(REMOTE_MARKER)
+            && id != formats::register(OFFICIAL_INBOUND_MARKER)
             && !self.offer.formats.iter().any(|v| v.local == id)
             && !private
         {
@@ -1943,11 +2439,13 @@ impl IDataObject_Impl for RemoteData_Impl {
                 )
             })
             .collect();
-        formats.push(format_etc(
-            formats::register(REMOTE_MARKER),
-            -1,
-            TYMED_HGLOBAL.0 as u32,
-        ));
+        for marker in [REMOTE_MARKER, OFFICIAL_INBOUND_MARKER] {
+            formats.push(format_etc(
+                formats::register(marker),
+                -1,
+                TYMED_HGLOBAL.0 as u32,
+            ));
+        }
         if self.offer.file_operation {
             for name in ["InShellDragLoop", "Preferred DropEffect"] {
                 formats.push(format_etc(
@@ -2021,6 +2519,7 @@ impl Drop for RemoteStream {
 }
 impl ISequentialStream_Impl for RemoteStream_Impl {
     fn Read(&self, p: *mut std::ffi::c_void, length: u32, read: *mut u32) -> HRESULT {
+        let _render = RenderGuard::new();
         if !read.is_null() {
             unsafe {
                 *read = 0;
@@ -2242,4 +2741,29 @@ impl IStream_Impl for RemoteStream_Impl {
         }
         .into())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn clipboard_echo_fingerprint_normalizes_text_and_dib() {
+    let text: Vec<u8> = "Hello".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let fingerprint = fingerprint_bytes(13, &text).expect("text fingerprint");
+    assert_eq!(fingerprint.len, 10);
+    let mut padded = text;
+    padded.extend_from_slice(&[0, 0, 0, 0]);
+    let padded_fingerprint = fingerprint_bytes(13, &padded).expect("padded text fingerprint");
+    assert_eq!(padded_fingerprint.len, fingerprint.len);
+    assert_eq!(padded_fingerprint.hash, fingerprint.hash);
+    assert!(fingerprint_bytes(13, &[0, 0]).is_none());
+    let mut dib = vec![0u8; 64];
+    dib[0] = 40;
+    let first = fingerprint_bytes(8, &dib).expect("DIB fingerprint");
+    dib[60] = 1; // beyond the inspected prefix? 64 < 64 KiB, so content changes hash
+    let second = fingerprint_bytes(8, &dib).expect("DIB fingerprint");
+    assert_eq!(first.len, second.len);
+    assert_ne!(first.hash, second.hash);
+    assert!(fingerprint_bytes(15, &dib).is_none());
+    assert!(is_transient_hresult(HRESULT(0x8007_000E_u32 as i32)));
+    assert!(is_transient_hresult(HRESULT(0x8004_01D0_u32 as i32)));
+    assert!(!is_transient_hresult(HRESULT(0x8004_00E4_u32 as i32)));
 }
