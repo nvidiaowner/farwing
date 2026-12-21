@@ -1641,15 +1641,28 @@ impl HostSession {
     fn apply_audio_quality(&self, kbps: u32) -> std::result::Result<wire::AudioState, Refusal> {
         {
             let st = self.state.lock().unwrap();
-            if !st.initial_published {
-                return Err((error_code::UNAVAILABLE, "not_negotiated"));
-            }
+            // A controller may answer the initial AudioState push before
+            // maybe_publish_initial sets initial_published. The audio grant is
+            // enough to accept a quality request; rejecting here leaves the
+            // controller stuck on an "audio problem" warning for the session.
             if !st.grants.iter().any(|g| g == caps::AUDIO) {
                 return Err((error_code::FORBIDDEN, "not_allowed"));
             }
         }
-        self.audio_quality.apply(kbps)?;
-        Ok(self.audio_state())
+        match self.audio_quality.apply(kbps) {
+            Ok(()) => {
+                tracing::info!(
+                    kbps,
+                    revision = self.audio_quality.revision(),
+                    "desktop audio quality updated"
+                );
+                Ok(self.audio_state())
+            }
+            Err(error) => {
+                tracing::warn!(kbps, ?error, "desktop audio quality rejected");
+                Err(error)
+            }
+        }
     }
 
     /// Whether this controller may manage and transfer files.
