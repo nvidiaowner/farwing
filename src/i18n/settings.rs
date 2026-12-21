@@ -384,6 +384,7 @@ pub(crate) struct Settings {
     // Opening tools
     pub cant_open_file_transfer: &'static str,
     pub cant_open_port_forwarding: &'static str,
+    pub cant_open_terminal: &'static str,
 }
 
 pub(crate) const ZH_CN: Settings = Settings {
@@ -750,6 +751,7 @@ pub(crate) const ZH_CN: Settings = Settings {
 
     cant_open_file_transfer: "无法打开文件传输",
     cant_open_port_forwarding: "无法打开端口转发",
+    cant_open_terminal: "无法打开远程终端",
 };
 
 pub(crate) const EN: Settings = Settings {
@@ -1141,4 +1143,5 @@ pub(crate) const EN: Settings = Settings {
 
     cant_open_file_transfer: "Can't open file transfer",
     cant_open_port_forwarding: "Can't open port forwarding",
+    cant_open_terminal: "Can't open the remote terminal",
 };

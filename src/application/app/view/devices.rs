@@ -352,6 +352,7 @@ fn own_row(
             if device.platform.is_desktop() && !controller.is_empty() {
                 for tool in [
                     super::port_mapping::DeviceTool::Ports,
+                    super::port_mapping::DeviceTool::Terminal,
                     super::port_mapping::DeviceTool::Files,
                 ] {
                     if tool.button(ui, device, controller, logout, None) {

@@ -7,6 +7,7 @@ enum Glyph {
     Camera,
     PortMapping,
     Files,
+    Terminal,
     Diagnostics,
     Power,
     Restart,
@@ -254,6 +255,12 @@ impl super::port_mapping::DeviceTool {
                     service.is_some_and(|s| s.enabled),
                 )
             }
+            Self::Terminal => (
+                text.terminal,
+                Glyph::Terminal,
+                online && device.device_id != controller,
+                crate::terminal::window::is_open(controller, id),
+            ),
         };
         let width = width.unwrap_or_else(|| {
             ui.painter()
@@ -388,6 +395,19 @@ fn paint_glyph(p: &egui::Painter, r: egui::Rect, g: Glyph, color: Color32) {
         Glyph::PortMapping => crate::ui::controls::paint_port_mapping_icon(p, r, color),
         Glyph::Diagnostics => crate::ui::controls::paint_file_icon(p, r, color, false),
         Glyph::Files => crate::ui::controls::paint_file_icon(p, r, color, true),
+        Glyph::Terminal => {
+            p.rect_stroke(
+                egui::Rect::from_center_size(c, vec2(15.0 * k, 12.0 * k)),
+                2.0 * k,
+                s,
+                egui::StrokeKind::Inside,
+            );
+            p.add(egui::Shape::line(
+                vec![q(-4.5, -2.5), q(-1.0, 0.0), q(-4.5, 2.5)],
+                s,
+            ));
+            p.line_segment([q(1.0, 3.0), q(5.0, 3.0)], s);
+        }
         Glyph::Edit => paint_icon(p, r, Icon::Edit, color),
         Glyph::System => {
             for y in [-7.0, 1.0] {
@@ -543,6 +563,7 @@ impl DeviceCenterApp {
         let reason = blocker.map(|b| b.reason());
         let mut ports = false;
         let mut files = false;
+        let mut terminal = false;
         let mut diagnostics = false;
         let controller_id = self
             .devices
@@ -559,6 +580,7 @@ impl DeviceCenterApp {
         };
         let has_files = holds(farwing_protocol::caps::FILES);
         let has_ports = holds(farwing_protocol::caps::PORTS);
+        let has_terminal = holds(farwing_protocol::caps::CONTROL);
         let has_diagnostics = holds(farwing_protocol::caps::DIAGNOSTICS)
             && device.platform == farwing_protocol::Platform::Windows;
         // Its owner lets others see its cameras, and this account may.
@@ -709,7 +731,14 @@ impl DeviceCenterApp {
             // Own devices keep diagnostics with device management below.
             let row_diagnostics = has_diagnostics && !owned;
             let power_y = card_y + card_h + 16.0;
-            let info_y = if has_power || has_ports || has_files || row_diagnostics || viewing || has_camera {
+            let info_y = if has_power
+                || has_ports
+                || has_files
+                || has_terminal
+                || row_diagnostics
+                || viewing
+                || has_camera
+            {
                 power_y + theme::CONTROL_HEIGHT + 24.0
             } else {
                 card_y + card_h + 24.0
@@ -831,9 +860,10 @@ impl DeviceCenterApp {
                 crate::account::power::PowerAction::Reboot,
             ];
             let power_count = if has_power { power_actions.len() } else { 0 };
-            // Row order: power, ports, files, diagnostics, audio only.
+            // Row order: power, ports, terminal, files, diagnostics, audio only.
             let ports_at = power_count;
-            let files_at = ports_at + usize::from(has_ports);
+            let terminal_at = ports_at + usize::from(has_ports);
+            let files_at = terminal_at + usize::from(has_terminal);
             let diagnostics_at = files_at + usize::from(has_files);
             let viewing_at = diagnostics_at + usize::from(row_diagnostics);
             let camera_at = viewing_at + usize::from(viewing);
@@ -896,6 +926,33 @@ impl DeviceCenterApp {
                         ButtonTone::Normal
                     },
                 )
+                .clicked();
+            }
+            if has_terminal {
+                let rect = egui::Rect::from_min_size(
+                    at(pad + terminal_at as f32 * (button_w + gap), power_y),
+                    vec2(button_w, theme::CONTROL_HEIGHT),
+                );
+                let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                let open = self.devices.as_ref().is_some_and(|list| {
+                    crate::terminal::window::is_open(&list.current_device.device_id, &id)
+                });
+                terminal = detail_button(
+                    &mut button_ui,
+                    text.terminal,
+                    Glyph::Terminal,
+                    !self.logout_pending
+                        && device.is_connected()
+                        && device.controllable
+                        && device.controlled_support,
+                    rect.size(),
+                    if open {
+                        ButtonTone::Primary
+                    } else {
+                        ButtonTone::Normal
+                    },
+                )
+                .on_disabled_hover_text(text.offline_or_not_allowed)
                 .clicked();
             }
             if row_diagnostics {
@@ -1153,6 +1210,9 @@ impl DeviceCenterApp {
         }
         if files {
             self.open_file_transfer(id.clone());
+        }
+        if terminal {
+            self.open_terminal(id.clone());
         }
         if connect.is_some() || audio_only {
             self.selected_device_id = Some(id);

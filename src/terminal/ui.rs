@@ -129,7 +129,7 @@ impl TerminalUi {
 }
 
 /// Drops ANSI escape sequences and normalizes line endings for display.
-fn clean_output(raw: &str) -> String {
+pub(crate) fn clean_output(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {

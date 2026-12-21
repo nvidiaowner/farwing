@@ -437,6 +437,9 @@ pub(crate) struct Viewer {
     pub terminal_placeholder: &'static str,
     pub terminal_unavailable: &'static str,
     pub terminal_connecting: &'static str,
+    pub terminal_session_connecting: &'static str,
+    pub terminal_timeout: &'static str,
+    pub terminal_retry: &'static str,
     pub terminal_exited: &'static str,
     pub terminal_reopen: &'static str,
 }
@@ -823,6 +826,9 @@ pub(crate) const ZH_CN: Viewer = Viewer {
     terminal_placeholder: "输入命令，回车发送",
     terminal_unavailable: "此设备不支持远程终端，或没有控制权限",
     terminal_connecting: "正在打开终端…",
+    terminal_session_connecting: "正在连接设备…",
+    terminal_timeout: "打开远程终端超时",
+    terminal_retry: "重新连接",
     terminal_exited: "终端已退出",
     terminal_reopen: "重新打开",
 };
@@ -1213,6 +1219,9 @@ pub(crate) const EN: Viewer = Viewer {
     terminal_placeholder: "Type a command and press Enter",
     terminal_unavailable: "This device does not support the remote terminal, or control is not allowed",
     terminal_connecting: "Opening terminal…",
+    terminal_session_connecting: "Connecting to device…",
+    terminal_timeout: "Timed out opening the remote terminal",
+    terminal_retry: "Reconnect",
     terminal_exited: "Terminal exited",
     terminal_reopen: "Reopen",
 };

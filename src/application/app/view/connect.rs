@@ -505,6 +505,7 @@ impl DeviceCenterApp {
             {
                 for tool in [
                     super::port_mapping::DeviceTool::Ports,
+                    super::port_mapping::DeviceTool::Terminal,
                     super::port_mapping::DeviceTool::Files,
                 ] {
                     if device.granted(tool.capability())

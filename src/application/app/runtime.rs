@@ -340,6 +340,24 @@ pub(super) async fn gui_worker_loop(
                         }
                     }
                 }
+                GuiCommand::Terminal {
+                    generation,
+                    device,
+                    options,
+                } => {
+                    if generation == catalog_generation
+                        && logout_task.is_none()
+                        && let Some(client) = client
+                    {
+                        if let Err(error) = crate::terminal::window::open(
+                            Arc::clone(client),
+                            device,
+                            options,
+                        ) {
+                            let _ = events.send(GuiEvent::Error(error.to_string()));
+                        }
+                    }
+                }
                 GuiCommand::Diagnostics {
                     generation,
                     device,

@@ -10,3 +10,5 @@ mod host;
 pub(crate) use host::Host;
 #[cfg(all(feature = "controller", windows))]
 pub(crate) mod ui;
+#[cfg(all(feature = "controller", windows))]
+pub(crate) mod window;
