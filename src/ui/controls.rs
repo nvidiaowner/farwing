@@ -1184,20 +1184,25 @@ pub fn screen_tab(
     let mut response = response.union(layout);
     let mut closed = false;
     if let Some(close) = close {
+        let close_label = if camera {
+            t().camera.close_tab
+        } else {
+            t().controls.close_virtual_screen
+        };
         closed = close.clicked();
         close.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
                 ui.is_enabled(),
-                t().controls.close_virtual_screen,
+                close_label,
             )
         });
-        response = response.union(close.on_hover_text(t().controls.close_virtual_screen));
+        response = response.union(close.on_hover_text(close_label));
     }
     (response, closed)
 }
 
-pub fn screen_add(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+pub fn screen_add(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
     ui.add_enabled_ui(enabled, |ui| {
         let (rect, response) = ui.allocate_exact_size(
             vec2(28.0, theme::SCREEN_TAB_HEIGHT),
@@ -1217,11 +1222,7 @@ pub fn screen_add(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
         ui.painter()
             .line_segment([center - vec2(0.0, 4.5), center + vec2(0.0, 4.5)], stroke);
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                enabled,
-                t().controls.add_virtual_screen,
-            )
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label)
         });
         response
     })

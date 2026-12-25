@@ -27,6 +27,7 @@ pub(crate) struct Controls {
     pub back_esc: &'static str,
     pub close_virtual_screen: &'static str,
     pub add_virtual_screen: &'static str,
+    pub add_tab: &'static str,
     /// Setting name
     pub undo_setting: fn(&str) -> String,
     pub stop_waiting: &'static str,
@@ -150,6 +151,7 @@ pub(crate) const ZH_CN: Controls = Controls {
     back_esc: "返回（Esc）",
     close_virtual_screen: "关闭虚拟屏",
     add_virtual_screen: "添加虚拟屏",
+    add_tab: "添加屏幕或摄像头",
     undo_setting: |name| format!("撤销修改：{name}"),
     stop_waiting: "停止等待",
     apply_setting: |name| format!("应用：{name}"),
@@ -260,6 +262,7 @@ pub(crate) const EN: Controls = Controls {
     back_esc: "Back (Esc)",
     close_virtual_screen: "Close virtual screen",
     add_virtual_screen: "Add virtual screen",
+    add_tab: "Add screen or camera",
     undo_setting: |name| format!("Undo change: {name}"),
     stop_waiting: "Stop waiting",
     apply_setting: |name| format!("Apply: {name}"),

@@ -97,6 +97,10 @@ impl ScreenPlayback {
         });
     }
 
+    pub(crate) fn camera_only(&self) -> bool {
+        self.profile.camera_only
+    }
+
     pub(crate) fn topology(&self) -> crate::features::stream_control::DisplayTopologyStatus {
         self.control.snapshot().topology
     }

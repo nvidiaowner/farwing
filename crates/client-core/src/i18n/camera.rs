@@ -45,6 +45,7 @@ pub struct Camera {
     pub focus: &'static str,
     pub zoom: &'static str,
     pub picture_in_picture: &'static str,
+    pub close_tab: &'static str,
 }
 
 pub const ZH_CN: Camera = Camera {
@@ -92,6 +93,7 @@ pub const ZH_CN: Camera = Camera {
     focus: "对焦",
     zoom: "变焦",
     picture_in_picture: "画中画",
+    close_tab: "关闭摄像头",
 };
 
 pub const EN: Camera = Camera {
@@ -148,4 +150,5 @@ pub const EN: Camera = Camera {
     focus: "Focus",
     zoom: "Zoom",
     picture_in_picture: "Picture in picture",
+    close_tab: "Close camera",
 };

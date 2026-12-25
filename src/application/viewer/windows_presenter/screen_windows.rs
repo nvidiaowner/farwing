@@ -2,7 +2,7 @@ use super::*;
 use crate::application::viewer::screens::ScreenPlayback;
 use crate::features::stream_control::RemoteScreen;
 use crate::i18n::t;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -14,6 +14,8 @@ enum TabCommand {
     Detach(i32, PhysicalPosition<i32>),
     /// Open the tab in a small window kept above the others.
     PictureInPicture(i32),
+    OpenCamera(i32),
+    CloseCamera(i32),
 }
 
 /// A picture-in-picture window's size and the least it may be resized to.
@@ -47,10 +49,118 @@ fn background_idle_requires_thirty_uninterrupted_seconds() {
     assert!(at(62, false));
 }
 
+fn initial_open_cameras(
+    catalog: &[RemoteScreen],
+    initial_screen: i32,
+    camera_only: bool,
+) -> HashSet<i32> {
+    if camera_only {
+        catalog
+            .iter()
+            .filter(|screen| screen.display.is_camera())
+            .map(|screen| screen.id)
+            .collect()
+    } else if catalog
+        .iter()
+        .any(|screen| screen.id == initial_screen && screen.display.is_camera())
+    {
+        HashSet::from([initial_screen])
+    } else {
+        HashSet::new()
+    }
+}
+
+fn tab_allowed(screen: &RemoteScreen, open_cameras: &HashSet<i32>) -> bool {
+    !screen.display.is_camera() || open_cameras.contains(&screen.id)
+}
+
+fn next_screen_after_close(tabs: &[i32], catalog: &[RemoteScreen]) -> Option<i32> {
+    tabs.iter()
+        .copied()
+        .find(|id| {
+            catalog
+                .iter()
+                .any(|screen| screen.id == *id && !screen.display.is_camera())
+        })
+        .or_else(|| tabs.first().copied())
+}
+
+#[cfg(test)]
+mod camera_tab_tests {
+    use super::*;
+    use crate::features::stream_control::{RemoteDisplayInfo, wire::DisplayKind};
+
+    fn screen(id: i32, kind: DisplayKind) -> RemoteScreen {
+        RemoteScreen {
+            id,
+            name: format!("s{id}"),
+            primary: id == 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            video_track_index: -1,
+            display: RemoteDisplayInfo {
+                kind,
+                preferred: None,
+                current: crate::features::stream_control::RemoteDisplayMode {
+                    width: 1920,
+                    height: 1080,
+                },
+                initial: None,
+                modes: Vec::new(),
+                current_dpi: 100,
+                recommended_dpi: 100,
+                dpis: Vec::new(),
+                hdr: false,
+                hdr_available: false,
+                orientation: Default::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn desktop_session_keeps_cameras_closed_until_chosen() {
+        let catalog = vec![
+            screen(0, DisplayKind::Fallback),
+            screen(100, DisplayKind::Camera),
+        ];
+        let mut open = initial_open_cameras(&catalog, 0, false);
+        assert!(open.is_empty());
+        assert!(tab_allowed(&catalog[0], &open));
+        assert!(!tab_allowed(&catalog[1], &open));
+        open.insert(100);
+        assert!(tab_allowed(&catalog[1], &open));
+    }
+
+    #[test]
+    fn camera_only_session_opens_available_cameras() {
+        let catalog = vec![
+            screen(100, DisplayKind::Camera),
+            screen(101, DisplayKind::Camera),
+        ];
+        let open = initial_open_cameras(&catalog, 100, true);
+        assert_eq!(open, HashSet::from([100, 101]));
+    }
+
+    #[test]
+    fn closing_selected_camera_prefers_desktop_tab() {
+        let catalog = vec![
+            screen(0, DisplayKind::Fallback),
+            screen(100, DisplayKind::Camera),
+            screen(101, DisplayKind::Camera),
+        ];
+        assert_eq!(next_screen_after_close(&[101, 0], &catalog), Some(0));
+        assert_eq!(next_screen_after_close(&[101], &catalog), Some(101));
+        assert_eq!(next_screen_after_close(&[], &catalog), None);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ScreenTabBar {
     pub(super) device_switch: Option<super::super::device_switch::DeviceSwitcher>,
     pub tabs: Vec<(i32, String)>,
+    open_cameras: HashSet<i32>,
+    total_windows: usize,
     selected: i32,
     pending: Option<i32>,
     error: Option<String>,
@@ -92,7 +202,7 @@ impl ScreenTabBar {
                         let selected = self.selected == *id;
                         let pending =
                             self.pending == Some(*id) || control.display_change_pending(*id);
-                        let closable = snapshot.ready
+                        let virtual_closable = snapshot.ready
                             && snapshot.dpi_settings_supported
                             && snapshot.screens.len() > 1
                             && (!snapshot.topology.pending || snapshot.topology.dismissed)
@@ -104,6 +214,8 @@ impl ScreenTabBar {
                             .screens
                             .iter()
                             .any(|s| s.id == *id && s.display.is_camera());
+                        let camera_closable = camera && self.tabs.len() > 1;
+                        let closable = virtual_closable || camera_closable;
                         let (response, close_clicked) = ui
                             .push_id(("screen-tab", *id), |ui| {
                                 crate::ui::controls::screen_tab(
@@ -119,14 +231,18 @@ impl ScreenTabBar {
                             .inner;
                         let response = response.on_hover_text(name);
                         if close_clicked {
-                            super::super::stream_menu::topology_menu::request(
-                                ui.ctx(),
-                                control,
-                                *id,
-                                crate::features::stream_control::DisplayTopologyAction::Remove {
-                                    screen_id: *id,
-                                },
-                            );
+                            if camera {
+                                self.command = Some(TabCommand::CloseCamera(*id));
+                            } else {
+                                super::super::stream_menu::topology_menu::request(
+                                    ui.ctx(),
+                                    control,
+                                    *id,
+                                    crate::features::stream_control::DisplayTopologyAction::Remove {
+                                        screen_id: *id,
+                                    },
+                                );
+                            }
                         } else if response.clicked() {
                             self.command = Some(TabCommand::Select(*id));
                         }
@@ -180,6 +296,20 @@ impl ScreenTabBar {
                                 }
                                 ui.close();
                             }
+                            if camera_closable
+                                && crate::ui::controls::menu_row(
+                                    ui,
+                                    t().camera.close_tab,
+                                    "",
+                                    None,
+                                    true,
+                                    false,
+                                )
+                                .clicked()
+                            {
+                                self.command = Some(TabCommand::CloseCamera(*id));
+                                ui.close();
+                            }
                         });
                         if response.drag_started()
                             && let Ok(handle) = window.window_handle()
@@ -222,39 +352,123 @@ impl ScreenTabBar {
                             tracing::warn!(%error, "development virtual screen not added");
                         }
                     }
-                    if snapshot.topology_support.create_visible
-                        && crate::ui::controls::screen_add(
-                            ui,
-                            snapshot.ready
-                                && snapshot.topology_support.create
-                                && (!snapshot.topology.pending || snapshot.topology.dismissed),
-                        )
-                        .on_hover_text(t().controls.add_virtual_screen)
-                        .on_disabled_hover_text(
-                            snapshot
-                                .topology_support
-                                .create_unavailable
-                                .unwrap_or(t().viewer.display_action_busy),
-                        )
-                        .clicked()
-                    {
-                        let (width, height, _) =
-                            super::super::stream_menu::topology_menu::local_parameters(
-                                ui.ctx(),
-                                control,
-                                window
-                                    .current_monitor()
-                                    .map(|m| (m.size().width, m.size().height)),
-                            );
-                        super::super::stream_menu::topology_menu::request(
-                            ui.ctx(),
-                            control,
-                            self.selected,
-                            crate::features::stream_control::DisplayTopologyAction::Create {
-                                width,
-                                height,
-                            },
-                        );
+                    let cameras: Vec<_> = snapshot
+                        .screens
+                        .iter()
+                        .filter(|s| s.id >= 0 && s.display.is_camera())
+                        .map(|s| (s.id, s.label(&snapshot.screens)))
+                        .collect();
+                    let can_add_virtual = snapshot.ready
+                        && snapshot.topology_support.create
+                        && (!snapshot.topology.pending || snapshot.topology.dismissed);
+                    let create_visible = snapshot.topology_support.create_visible;
+                    if create_visible || !cameras.is_empty() {
+                        let add_hint = match (create_visible, cameras.is_empty()) {
+                            (true, true) => t().controls.add_virtual_screen,
+                            (false, false) => t().camera.menu_title,
+                            _ => t().controls.add_tab,
+                        };
+                        let add_enabled = can_add_virtual || !cameras.is_empty();
+                        let add_response =
+                            crate::ui::controls::screen_add(ui, add_enabled, add_hint)
+                                .on_hover_text(add_hint);
+                        if cameras.is_empty() {
+                            if add_response
+                                .on_disabled_hover_text(
+                                    snapshot
+                                        .topology_support
+                                        .create_unavailable
+                                        .unwrap_or(t().viewer.display_action_busy),
+                                )
+                                .clicked()
+                            {
+                                let (width, height, _) =
+                                    super::super::stream_menu::topology_menu::local_parameters(
+                                        ui.ctx(),
+                                        control,
+                                        window
+                                            .current_monitor()
+                                            .map(|m| (m.size().width, m.size().height)),
+                                    );
+                                super::super::stream_menu::topology_menu::request(
+                                    ui.ctx(),
+                                    control,
+                                    self.selected,
+                                    crate::features::stream_control::DisplayTopologyAction::Create {
+                                        width,
+                                        height,
+                                    },
+                                );
+                            }
+                        } else {
+                            egui::Popup::menu(&add_response).show(|ui| {
+                                super::super::stream_menu::menu_style(ui);
+                                ui.set_width(crate::ui::theme::CONTEXT_MENU_WIDTH);
+                                if create_visible {
+                                    if crate::ui::controls::menu_row(
+                                        ui,
+                                        t().controls.add_virtual_screen,
+                                        "",
+                                        None,
+                                        can_add_virtual,
+                                        false,
+                                    )
+                                    .on_disabled_hover_text(
+                                        snapshot
+                                            .topology_support
+                                            .create_unavailable
+                                            .unwrap_or(t().viewer.display_action_busy),
+                                    )
+                                    .clicked()
+                                    {
+                                        let (width, height, _) =
+                                            super::super::stream_menu::topology_menu::local_parameters(
+                                                ui.ctx(),
+                                                control,
+                                                window
+                                                    .current_monitor()
+                                                    .map(|m| (m.size().width, m.size().height)),
+                                            );
+                                        super::super::stream_menu::topology_menu::request(
+                                            ui.ctx(),
+                                            control,
+                                            self.selected,
+                                            crate::features::stream_control::DisplayTopologyAction::Create {
+                                                width,
+                                                height,
+                                            },
+                                        );
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                }
+                                for (cam_id, cam_name) in &cameras {
+                                    let open = self.open_cameras.contains(cam_id);
+                                    let can_toggle = !open
+                                        || self.tabs.len() > 1
+                                        || self.total_windows > 1
+                                        || !self.tabs.iter().any(|(id, _)| id == cam_id);
+                                    if crate::ui::controls::menu_row(
+                                        ui,
+                                        cam_name,
+                                        "",
+                                        Some(open),
+                                        can_toggle,
+                                        false,
+                                    )
+                                    .on_hover_text(cam_name)
+                                    .clicked()
+                                    {
+                                        self.command = Some(if open {
+                                            TabCommand::CloseCamera(*cam_id)
+                                        } else {
+                                            TabCommand::OpenCamera(*cam_id)
+                                        });
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
                     }
                 });
             });
@@ -320,6 +534,8 @@ pub(super) struct ScreenWindows {
     generation: u64,
     next_refresh: Instant,
     catalog: Vec<RemoteScreen>,
+    open_cameras: HashSet<i32>,
+    camera_only: bool,
     topology_sequence: Option<i64>,
     topology_owner: Option<WindowId>,
     topology_focused: Option<i32>,
@@ -352,7 +568,13 @@ impl ScreenWindows {
         factory.register(Arc::clone(&session));
         let app = ThreadedWindowsApp::from_session(&window, Arc::clone(&session), connecting)?;
         let catalog = factory.screens();
-        let tabs = catalog.iter().map(|screen| screen.id).collect();
+        let camera_only = factory.camera_only();
+        let open_cameras = initial_open_cameras(&catalog, screen_id, camera_only);
+        let tabs = catalog
+            .iter()
+            .filter(|screen| tab_allowed(screen, &open_cameras))
+            .map(|screen| screen.id)
+            .collect();
         let slot = ScreenWindow {
             app: Some(app),
             pending: None,
@@ -375,6 +597,8 @@ impl ScreenWindows {
             generation,
             next_refresh: Instant::now(),
             catalog,
+            open_cameras,
+            camera_only,
             topology_sequence: None,
             topology_owner: None,
             topology_focused: None,
@@ -606,12 +830,99 @@ impl ScreenWindows {
         slot.app.take();
         if let Some(target) = self.windows.values_mut().next() {
             for screen in slot.tabs {
+                if self
+                    .catalog
+                    .iter()
+                    .any(|s| s.id == screen && s.display.is_camera())
+                {
+                    self.open_cameras.remove(&screen);
+                    continue;
+                }
                 if !target.tabs.contains(&screen) {
                     target.tabs.push(screen);
                 }
             }
             target.window.request_redraw();
         }
+    }
+
+    fn open_camera_tab(&mut self, window: WindowId, screen: i32) -> Result<()> {
+        if !self
+            .catalog
+            .iter()
+            .any(|s| s.id == screen && s.display.is_camera())
+        {
+            return Ok(());
+        }
+        self.open_cameras.insert(screen);
+        if let Some((owner_id, owner)) = self
+            .windows
+            .iter()
+            .find(|(_, slot)| slot.tabs.contains(&screen))
+        {
+            let owner_id = *owner_id;
+            if owner_id == window {
+                return self.begin_screen(window, screen);
+            }
+            owner.window.set_visible(true);
+            owner.window.focus_window();
+            return Ok(());
+        }
+        if let Some(slot) = self.windows.get_mut(&window) {
+            slot.tabs.push(screen);
+            slot.failed_screen = None;
+            return self.begin_screen(window, screen);
+        }
+        Ok(())
+    }
+
+    fn close_camera_tab(&mut self, screen: i32) -> Result<()> {
+        let Some(owner) = self
+            .windows
+            .iter()
+            .find(|(_, slot)| slot.tabs.contains(&screen))
+            .map(|(id, _)| *id)
+        else {
+            self.open_cameras.remove(&screen);
+            return Ok(());
+        };
+        let only_tab_in_window = self
+            .windows
+            .get(&owner)
+            .is_some_and(|slot| slot.tabs.len() <= 1);
+        if self.windows.len() == 1 && only_tab_in_window {
+            return Ok(());
+        }
+        self.open_cameras.remove(&screen);
+        if only_tab_in_window {
+            self.close_window(owner);
+            return Ok(());
+        }
+        let next = {
+            let slot = self.windows.get_mut(&owner).expect("owner exists");
+            slot.tabs.retain(|id| *id != screen);
+            if slot
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.id == screen)
+            {
+                slot.pending.take();
+            }
+            if slot.selected == Some(screen) {
+                if let Some(app) = slot.app.as_mut() {
+                    app.mouse.release(&slot.window);
+                }
+                slot.selected = None;
+                next_screen_after_close(&slot.tabs, &self.catalog)
+            } else {
+                slot.window.request_redraw();
+                None
+            }
+        };
+        if let Some(next) = next {
+            self.begin_screen(owner, next)?;
+        }
+        Ok(())
     }
 
     fn detach_tab(
@@ -780,6 +1091,7 @@ impl ScreenWindows {
     }
 
     fn sync_bars(&mut self) {
+        let total_windows = self.windows.len();
         for slot in self.windows.values_mut() {
             if let Some(app) = slot.app.as_mut() {
                 app.screen_tabs.device_switch = self.factory.device_switch.clone();
@@ -790,6 +1102,8 @@ impl ScreenWindows {
                     .filter_map(|id| self.catalog.iter().find(|s| s.id == *id))
                     .map(|screen| (screen.id, screen.label(&self.catalog)))
                     .collect();
+                app.screen_tabs.open_cameras = self.open_cameras.clone();
+                app.screen_tabs.total_windows = total_windows;
                 app.screen_tabs.selected = slot.selected.unwrap_or(-1);
                 app.screen_tabs.pending = slot.pending.as_ref().map(|pending| pending.id);
             }
@@ -847,9 +1161,20 @@ impl ScreenWindows {
                     .map(|(id, _)| *id)
             })
             .or_else(|| self.windows.keys().next().copied());
+        self.open_cameras
+            .retain(|id| actual.iter().any(|s| s.id == *id && s.display.is_camera()));
+        if self.camera_only
+            && self.open_cameras.is_empty()
+            && let Some(first) = actual.iter().find(|s| s.display.is_camera())
+        {
+            self.open_cameras.insert(first.id);
+        }
         for slot in self.windows.values_mut() {
-            slot.tabs
-                .retain(|id| self.catalog.iter().any(|screen| screen.id == *id));
+            slot.tabs.retain(|id| {
+                self.catalog
+                    .iter()
+                    .any(|screen| screen.id == *id && tab_allowed(screen, &self.open_cameras))
+            });
             if slot
                 .pending
                 .as_ref()
@@ -867,7 +1192,7 @@ impl ScreenWindows {
             slot.tabs.extend(
                 self.catalog
                     .iter()
-                    .filter(|s| !assigned.contains(&s.id))
+                    .filter(|s| !assigned.contains(&s.id) && tab_allowed(s, &self.open_cameras))
                     .map(|s| s.id),
             );
         }
@@ -1084,6 +1409,8 @@ impl ScreenWindows {
                 TabCommand::Select(screen) => self.begin_screen(window, screen),
                 TabCommand::Detach(screen, at) => self.detach_tab(event_loop, window, screen, at),
                 TabCommand::PictureInPicture(screen) => self.picture_in_picture(event_loop, window, screen),
+                TabCommand::OpenCamera(screen) => self.open_camera_tab(window, screen),
+                TabCommand::CloseCamera(screen) => self.close_camera_tab(screen),
             };
             if let Err(error) = result
                 && let Some(app) = self

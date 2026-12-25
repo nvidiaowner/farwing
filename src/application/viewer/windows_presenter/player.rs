@@ -629,6 +629,19 @@ impl ThreadedWindowsApp {
                 egui::vec2(-148.0 - menu_inset, 52.0),
             );
             self.stream_control_ui.terminal.show(&ctx, &self.stream_control);
+            let menu_was_open = self.stream_control_ui.open || self.plugin_menu_open;
+            // Dismiss on release: the gesture belongs to the menu, not the remote desktop.
+            if menu_was_open
+                && !ctx.any_popup_open()
+                && ctx.input(|i| i.pointer.primary_clicked())
+                && let Some(pos) = ctx.pointer_interact_pos()
+                && picture_area.contains(pos)
+                && ctx.layer_id_at(pos) == Some(ui.layer_id())
+            {
+                self.stream_control_ui.open = false;
+                self.plugin_menu_open = false;
+                ctx.request_repaint();
+            }
             let size = window.inner_size();
             let top = title_bar_height_pixels(window);
             // The picture's rectangle in points, for overlays.
@@ -660,8 +673,7 @@ impl ThreadedWindowsApp {
                 annotation_rect,
                 self.display_transition_visible
                     || self.screen_tabs.is_pending()
-                    || self.stream_control_ui.open
-                    || self.plugin_menu_open
+                    || menu_was_open
                     || self
                         .stream_control
                         .display_input_blocked(self._session.track_index, self.bound_screen),
@@ -712,7 +724,7 @@ impl ThreadedWindowsApp {
                 drag.show(&ctx);
             }
             crate::ui::controls::show_notices(&ctx);
-            if window.has_focus() && !mini && !self.stream_control_ui.open && !self.plugin_menu_open
+            if window.has_focus() && !mini && !menu_was_open
             {
                 crate::application::viewer::polling_warning::show(
                     &ctx,
