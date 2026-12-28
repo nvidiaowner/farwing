@@ -143,6 +143,7 @@ impl RenderWorker {
                 // Diagnostics of long gaps between shown pictures.
                 let mut last_shown = None::<(Instant, u64)>;
                 let mut not_ready = 0u32;
+                let mut deferred = false;
                 'render: loop {
                     // Catch-up follows the playback mode (off in cinema mode)
                     // and needs the refresh rate of the window's display.
@@ -210,14 +211,35 @@ impl RenderWorker {
                     if worker_shutdown.load(Ordering::Acquire) {
                         break;
                     }
-                    if occluded || size.width == 0 || size.height == 0 {
-                        current_frame = None;
-                        #[cfg(feature = "plugins")]
-                        if let Some(p) = presenter.as_mut() {
-                            if let Some(effects) = p.plugin.effects.as_mut() {
-                                effects.clear_history();
+                    // winit does not emit `WindowEvent::Occluded` on Windows,
+                    // and a window covered by a fullscreen foreground game is
+                    // still "visible" there. Ask the OS whether this surface
+                    // can actually be seen: presenting preview frames into a
+                    // covered window forces DWM to recompose the desktop and
+                    // stalls the foreground game for tens of milliseconds.
+                    let drawable = !occluded
+                        && size.width != 0
+                        && size.height != 0
+                        && crate::platform::graphics::drawable(windows::Win32::Foundation::HWND(
+                            hwnd as *mut std::ffi::c_void,
+                        ));
+                    if deferred != !drawable {
+                        deferred = !drawable;
+                        tracing::info!(deferred, "video presentation visibility changed");
+                    }
+                    if !drawable {
+                        // Release the picture when the window is gone (minimized
+                        // or occluded); when it is only covered, keep the last
+                        // picture so returning to the window redraws at once.
+                        if occluded || size.width == 0 || size.height == 0 {
+                            current_frame = None;
+                            #[cfg(feature = "plugins")]
+                            if let Some(p) = presenter.as_mut() {
+                                if let Some(effects) = p.plugin.effects.as_mut() {
+                                    effects.clear_history();
+                                }
+                                p.plugin.captures = plugin_video::Captures::default();
                             }
-                            p.plugin.captures = plugin_video::Captures::default();
                         }
                         let dropped = {
                             let mut queue = mutex_lock(&frame_queue);
@@ -228,8 +250,11 @@ impl RenderWorker {
                         for _ in 0..dropped {
                             performance.record_dropped_present_frame();
                         }
-                        // Continue draining on decoded-frame notifications while minimized.
-                        std::thread::park();
+                        redraw = true;
+                        // Poll visibility: the foreground can leave this window
+                        // without any decoded frame arriving (idle previews are
+                        // about a minute apart).
+                        std::thread::park_timeout(Duration::from_millis(200));
                         continue;
                     }
                     #[cfg(feature = "plugins")]

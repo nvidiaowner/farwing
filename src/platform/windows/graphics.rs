@@ -14,3 +14,5 @@ mod readiness;
 mod visibility;
 #[cfg(feature = "controller")]
 pub(crate) use presenter::*;
+#[cfg(feature = "controller")]
+pub(crate) use visibility::drawable;

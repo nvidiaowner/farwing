@@ -6,8 +6,9 @@ use windows::Win32::{
         ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
     },
     UI::WindowsAndMessaging::{
-        GW_HWNDPREV, GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-        GetWindowRect, IsIconic, IsWindowVisible, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        GA_ROOT, GW_HWNDPREV, GWL_EXSTYLE, GetAncestor, GetClientRect, GetForegroundWindow,
+        GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, WS_EX_LAYERED,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     },
 };
 
@@ -81,7 +82,14 @@ pub(crate) fn covered_by_fullscreen(window: HWND) -> bool {
     }
 }
 
-pub(super) fn drawable(window: HWND) -> bool {
-    (unsafe { IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool() })
-        && !covered_by_fullscreen(window)
+/// Whether `window` (a top-level window or a child such as the viewer's video
+/// surface) can currently be seen: visible, not minimized, and not completely
+/// covered by a fullscreen foreground window on its monitor.
+pub(crate) fn drawable(window: HWND) -> bool {
+    // A child window's occlusion and minimized state belong to its top-level
+    // ancestor; walking GW_HWNDPREV from a child would only visit siblings.
+    let root = unsafe { GetAncestor(window, GA_ROOT) };
+    let root = if root.is_invalid() { window } else { root };
+    let visible = unsafe { IsWindowVisible(window).as_bool() && !IsIconic(root).as_bool() };
+    visible && !covered_by_fullscreen(root)
 }
